@@ -165,6 +165,31 @@ To register custom browser probes before loading `/otv/collector.js`, assign syn
 <script src="/otv/collector.js"></script>
 ```
 
+## Adaptive Online Learning
+
+The optional `adaptive` subpackage (`github.com/yaklang/opentivec/adaptive`) provides pure-Go, zero-dependency online machine learning that attaches to `opentivec.Config` in one line:
+
+- **`FeatureTracker`**: Unsupervised online weighting combining per-feature stability (EMA match rate across consecutive observations of the same device) with distinctiveness (normalized Shannon entropy over a bounded frequency sketch), automatically down-weighting homogeneous fleet features (e.g., identical corporate GPU/platform images) while blending smoothly from prior profile weights.
+- **`EntityMatcher`**: Online L2-regularized Logistic Regression pairwise classifier implementing `fingerprint.Matcher`. Falls back to the base `fingerprint.Profile` until cold-start thresholds are met, and always enforces hard safety floors (`common >= MinCommon` and `stableEqual > 0`).
+- **`RiskScorer`**: Advisory, upward-only online Logistic Regression risk classifier over 8 normalized entity signals (churn, canvas noise, env mismatch, missing features, linked accounts/IPs, busy-IP new identity, prior bans), with accelerated false-positive correction on `OnLift`.
+- **`Model`**: Unified facade with bounded per-device caching, one-line `Attach(&cfg)` hook chaining (preserving existing callbacks), and JSON snapshot persistence (`MarshalJSON` / `UnmarshalJSON`).
+
+```go
+import (
+	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/adaptive"
+)
+
+model := adaptive.NewModel(nil)
+cfg := opentivec.Config{
+	Secret: secret,
+	Store:  store,
+}
+model.Attach(&cfg) // wires FingerprintMatcher and chains OnFingerprint/OnTwinSplit/OnBan/OnLift
+
+engine, _ := opentivec.NewEngine(cfg)
+```
+
 ## Testing
 
 ```bash

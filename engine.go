@@ -88,6 +88,12 @@ type Config struct {
 	// AllowedClientSignals adds extra allowed anomaly signal names on top of the built-in AllowedClientSignals.
 	AllowedClientSignals map[string]bool
 
+	// Optional lifecycle observation hooks (e.g. for adaptive online learning).
+	OnFingerprint func(ctx context.Context, owner, deviceDigest string, features fingerprint.Features, churn int)
+	OnTwinSplit   func(ctx context.Context, owner, oldDigest, newDigest string)
+	OnBan         func(ctx context.Context, ban Ban, entityID string, ids []Identifier)
+	OnLift        func(ctx context.Context, scope, entityID string)
+
 	// Now provides the current time. Defaults to time.Now.
 	Now func() time.Time
 }
@@ -122,6 +128,10 @@ type Engine struct {
 	exemptFunc        ExemptFunc
 	sharedClassifiers []SharedNetworkClassifier
 	allowedSignals    map[string]bool
+	onFingerprint     func(ctx context.Context, owner, deviceDigest string, features fingerprint.Features, churn int)
+	onTwinSplit       func(ctx context.Context, owner, oldDigest, newDigest string)
+	onBan             func(ctx context.Context, ban Ban, entityID string, ids []Identifier)
+	onLift            func(ctx context.Context, scope, entityID string)
 	nowFn             func() time.Time
 
 	linkCache   ttlCache
@@ -234,6 +244,10 @@ func NewEngine(cfg Config) (*Engine, error) {
 		exemptFunc:           cfg.ExemptFunc,
 		sharedClassifiers:    sharedClassifiers,
 		allowedSignals:       allowedSignals,
+		onFingerprint:        cfg.OnFingerprint,
+		onTwinSplit:          cfg.OnTwinSplit,
+		onBan:                cfg.OnBan,
+		onLift:               cfg.OnLift,
 		nowFn:                nowFn,
 	}, nil
 }
@@ -350,12 +364,20 @@ func (e *Engine) BanIdentifiers(ctx context.Context, ban Ban, ids []Identifier, 
 
 	all := dedupIdentifiers(ids, linked)
 	banIDs := BuildBanIdentifiers(all, sharedIP, busyEgress, ttl)
-	return e.store.PutBan(ctx, ban, banIDs, now)
+	entityID, err := e.store.PutBan(ctx, ban, banIDs, now)
+	if err == nil && entityID != "" && e.onBan != nil {
+		e.onBan(ctx, ban, entityID, banIDs)
+	}
+	return entityID, err
 }
 
 // LiftEntity lifts a ban entity and clears its associated state.
 func (e *Engine) LiftEntity(ctx context.Context, scope, entityID string) error {
-	return e.store.LiftEntity(ctx, scope, entityID, e.now())
+	err := e.store.LiftEntity(ctx, scope, entityID, e.now())
+	if err == nil && e.onLift != nil {
+		e.onLift(ctx, scope, entityID)
+	}
+	return err
 }
 
 // ListBans returns all active ban entities in scope.
@@ -420,6 +442,9 @@ func (e *Engine) RecordFingerprint(ctx context.Context, r *http.Request, deviceI
 	churn, err := e.store.StoreFingerprint(ctx, owner, deviceDigest, deviceID, features, network, e.fpMatcher, now)
 	if err != nil {
 		return 0, err
+	}
+	if e.onFingerprint != nil {
+		e.onFingerprint(ctx, owner, deviceDigest, features, churn)
 	}
 	if churn >= e.churnLimit && e.signalHandler != nil {
 		e.signalHandler(ctx, r, Signal{
@@ -605,6 +630,9 @@ func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldDeviceID s
 	from := e.deviceIdentifier(oldDeviceID)
 	to := e.deviceIdentifier(nextID)
 	_ = e.store.InheritBan(r.Context(), r.Host, e.tenant(r), from, to, now)
+	if e.onTwinSplit != nil {
+		e.onTwinSplit(r.Context(), Owner(r.Host, e.tenant(r)), from.Digest, to.Digest)
+	}
 	return e.issueDevice(w, r, nextID, "", now), nextID
 }
 
