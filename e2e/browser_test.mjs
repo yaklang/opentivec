@@ -237,7 +237,17 @@ async function probe(machine, ip, extraHeaders = {}) {
   return { status, headers, blocked: status === 403, token, deviceId: deviceIdOf(token) };
 }
 
-async function adminBan({ deviceId, apiKey, ip, reason = "e2e-test", ttlSeconds = 3600, busyEgress = false }) {
+async function adminBan({
+  deviceId,
+  apiKey,
+  ip,
+  host = HOST,
+  tenant = "",
+  tenantScope = false,
+  reason = "e2e-test",
+  ttlSeconds = 3600,
+  busyEgress = false,
+}) {
   const res = await fetch(`${BASE_URL}/admin/ban`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -245,7 +255,9 @@ async function adminBan({ deviceId, apiKey, ip, reason = "e2e-test", ttlSeconds 
       device_id: deviceId,
       api_key: apiKey,
       ip,
-      host: HOST,
+      host,
+      tenant,
+      tenant_scope: tenantScope,
       reason,
       ttl_seconds: ttlSeconds,
       busy_egress: busyEgress,
@@ -254,6 +266,13 @@ async function adminBan({ deviceId, apiKey, ip, reason = "e2e-test", ttlSeconds 
   assert.equal(res.ok, true, `/admin/ban failed with status ${res.status}`);
   const body = await res.json();
   return body.entity_id || body.id || "";
+}
+
+async function adminBans(scope = "") {
+  const q = scope ? `?scope=${encodeURIComponent(scope)}` : "";
+  const res = await fetch(`${BASE_URL}/admin/bans${q}`);
+  assert.equal(res.ok, true, `/admin/bans failed with status ${res.status}`);
+  return res.json();
 }
 
 async function adminSignals() {
@@ -268,11 +287,11 @@ async function adminAdaptive() {
   return res.json();
 }
 
-async function adminLift(entityId) {
+async function adminLift(entityId, scope = "") {
   const res = await fetch(`${BASE_URL}/admin/lift`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ entity_id: entityId, host: HOST }),
+    body: JSON.stringify({ entity_id: entityId, host: HOST, scope }),
   });
   assert.equal(res.ok, true, `/admin/lift failed with status ${res.status}`);
 }
@@ -728,6 +747,228 @@ async function main() {
       const names = new Set(sigs.filter((s) => s.IP === ip).map((s) => s.Name));
       assert.ok(sawHeaderCadence, "expected X-OTV-Signals header to include bot_cadence");
       assert.ok(names.has("bot_cadence"), `expected bot_cadence in /admin/signals, got ${[...names]}`);
+    });
+
+    // 16. Subject-backed recovery across completely different subnets (even when unbanned)
+    await runCase("16. Verified account recovers same device ID across different subnets after full storage wipe", async () => {
+      const profile = hardwareProfile(40);
+      const firstCtx = await createMachine(browser, profile);
+      const wipedCtx = await createMachine(browser, profile);
+      try {
+        const v1 = await visit(firstCtx, "198.51.120.10", { "X-Verified-User": "alice-e2e" });
+        assert.equal(v1.status, 200);
+        assert.ok(v1.deviceId);
+        // Second probe ensures device <-> subject co-occurrence link is recorded after cookie issuance.
+        const p1 = await probe(firstCtx, "198.51.120.10", { "X-Verified-User": "alice-e2e" });
+        assert.equal(p1.blocked, false);
+
+        // Fresh context (all storage wiped) on a totally different /24 subnet with the same verified account.
+        const v2 = await visit(wipedCtx, "203.0.113.50", { "X-Verified-User": "alice-e2e" });
+        assert.equal(v2.status, 200);
+        assert.equal(v2.deviceId, v1.deviceId, "verified account must recover device ID across subnets");
+      } finally {
+        await firstCtx.context.close();
+        await wipedCtx.context.close();
+      }
+    });
+
+    // 17. Tenant-scope cross-site ban blocks across tenant, spares other tenants, lifts cleanly
+    await runCase("17. Tenant-scope ban blocks same device across tenant and spares other tenants", async () => {
+      const machine = await createMachine(browser, hardwareProfile(41));
+      try {
+        const v1 = await visit(machine, "198.51.121.10", { "X-Tenant": "acme" });
+        assert.ok(v1.deviceId);
+
+        const entityId = await adminBan({
+          deviceId: v1.deviceId,
+          tenant: "acme",
+          tenantScope: true,
+          reason: "e2e-case17-tenant",
+        });
+        assert.ok(entityId);
+
+        const blockedTenant = await probe(machine, "198.51.121.11", { "X-Tenant": "acme" });
+        assert.equal(blockedTenant.blocked, true, "device must be blocked under banned tenant");
+
+        const otherTenant = await probe(machine, "198.51.121.11", { "X-Tenant": "other-org" });
+        assert.equal(otherTenant.blocked, false, "other tenant must not be affected by acme tenant ban");
+
+        await adminLift(entityId, "t:acme");
+        const afterLift = await probe(machine, "198.51.121.11", { "X-Tenant": "acme" });
+        assert.equal(afterLift.blocked, false, "device must be allowed after tenant lift");
+      } finally {
+        await machine.context.close();
+      }
+    });
+
+    // 18. 7-day repeat ban escalation doubles TTL, and manual lift resets repeat history
+    await runCase("18. Repeat ban doubles TTL (level 2) and manual lift resets escalation history", async () => {
+      const machine = await createMachine(browser, hardwareProfile(42));
+      try {
+        const v1 = await visit(machine, "198.51.122.10");
+        assert.ok(v1.deviceId);
+
+        // First short ban (2s) -> level 1.
+        const e1 = await adminBan({ deviceId: v1.deviceId, reason: "e2e-esc-1", ttlSeconds: 2 });
+        let bans = await adminBans();
+        let rec1 = bans.find((b) => b.id === e1);
+        assert.ok(rec1, "first ban record should be listed");
+        assert.equal(rec1.level, 1, "first ban should be level 1");
+
+        // Wait for first ban to expire, then ban again (60s) -> level 2 with ~120s TTL.
+        await new Promise((r) => setTimeout(r, 2300));
+        const e2 = await adminBan({ deviceId: v1.deviceId, reason: "e2e-esc-2", ttlSeconds: 60 });
+        bans = await adminBans();
+        let rec2 = bans.find((b) => b.id === e2);
+        assert.ok(rec2, "second ban record should be listed");
+        assert.equal(rec2.level, 2, "repeat ban within 7d should escalate to level 2");
+        const ttlSec2 = (Date.parse(rec2.expires_at) - Date.parse(rec2.created_at)) / 1000;
+        assert.ok(ttlSec2 >= 110 && ttlSec2 <= 130, `expected doubled TTL ~120s, got ${ttlSec2}s`);
+
+        // Lift resets repeat count -> next ban returns to level 1 (~60s).
+        await adminLift(e2);
+        const e3 = await adminBan({ deviceId: v1.deviceId, reason: "e2e-esc-3", ttlSeconds: 60 });
+        bans = await adminBans();
+        let rec3 = bans.find((b) => b.id === e3);
+        assert.ok(rec3, "third ban record should be listed");
+        assert.equal(rec3.level, 1, "manual lift must reset escalation back to level 1");
+        await adminLift(e3);
+      } finally {
+        await machine.context.close();
+      }
+    });
+
+    // 19. Device->IP spreading gets half TTL; IP ban NEVER spreads back to device
+    await runCase("19. Device ban spreads to linked IP at half TTL; IP-only ban never spreads to device", async () => {
+      const mA = await createMachine(browser, hardwareProfile(43));
+      const mB = await createMachine(browser, hardwareProfile(44));
+      try {
+        // Device A establishes device -> IP link on .10.
+        const vA = await visit(mA, "198.51.123.10");
+        assert.ok(vA.deviceId);
+        await probe(mA, "198.51.123.10");
+
+        // Ban ONLY device A (no IP passed) for 120s -> spreads to IP with half TTL (60s).
+        const eA = await adminBan({ deviceId: vA.deviceId, reason: "e2e-spread-dev", ttlSeconds: 120 });
+        const bans = await adminBans();
+        const recA = bans.find((b) => b.id === eA);
+        assert.ok(recA, "device ban entity should exist");
+        const ipId = recA.identifiers.find((id) => id.kind === "ip");
+        assert.ok(ipId && ipId.linked, "expected linked IP identifier in ban entity");
+        assert.equal(ipId.ttl_ms, 60000, `expected half TTL 60000ms for spread IP, got ${ipId.ttl_ms}`);
+
+        // Raw request from that IP without device cookie is blocked.
+        const rawFromIP = await fetch(`${BASE_URL}/`, { headers: { "X-Forwarded-For": "198.51.123.10" } });
+        assert.equal(rawFromIP.status, 403, "spread IP should block anonymous visitor");
+        await adminLift(eA);
+
+        // Device B establishes link on .20; ban ONLY IP .20 -> Device B moves to .21 and stays allowed!
+        const vB = await visit(mB, "198.51.123.20");
+        assert.ok(vB.deviceId);
+        await probe(mB, "198.51.123.20");
+        const eB = await adminBan({ ip: "198.51.123.20", reason: "e2e-ip-only", ttlSeconds: 120 });
+        const bOnOldIP = await probe(mB, "198.51.123.20");
+        assert.equal(bOnOldIP.blocked, true, "device B on banned IP should be blocked");
+        const bOnNewIP = await probe(mB, "198.51.123.21");
+        assert.equal(bOnNewIP.blocked, false, "IP ban must NEVER spread to device B on a new IP");
+        await adminLift(eB);
+      } finally {
+        await mA.context.close();
+        await mB.context.close();
+      }
+    });
+
+    // 20. Repeated dramatic fingerprint changes on same device emit fingerprint_churn
+    await runCase("20. Repeated fingerprint randomization on same device triggers fingerprint_churn", async () => {
+      const ip = "198.51.124.10";
+      const base = await createMachine(browser, hardwareProfile(50));
+      try {
+        const first = await visit(base, ip);
+        assert.ok(first.token);
+
+        // Replay the same device cookie across 4 wildly different hardware/screen/locale profiles (simulating anti-detect).
+        for (let i = 1; i <= 4; i++) {
+          const spoofed = await createMachine(browser, {
+            ...hardwareProfile(50 + i),
+            screen: { width: 1024 + i * 200, height: 768 + i * 100 },
+            dpr: 1 + i * 0.5,
+            locale: ["en-US", "de-DE", "ja-JP", "fr-FR"][i - 1],
+            timezone: ["America/New_York", "Europe/Berlin", "Asia/Tokyo", "Europe/Paris"][i - 1],
+          });
+          try {
+            await spoofed.context.addCookies([
+              { name: "otv_device", value: first.token, url: ORIGIN },
+            ]);
+            await visit(spoofed, ip);
+          } finally {
+            await spoofed.context.close();
+          }
+        }
+
+        const sigs = await adminSignals();
+        const churnSigs = sigs.filter((s) => s.Name === "fingerprint_churn" && s.DeviceID === first.deviceId);
+        assert.ok(churnSigs.length >= 1, `expected fingerprint_churn signal for device ${first.deviceId}`);
+      } finally {
+        await base.context.close();
+      }
+    });
+
+    // 21. LocalCopyEnabled=false wipes client localStorage and IndexedDB copies
+    await runCase("21. Server returning empty token wipes localStorage and IndexedDB copies", async () => {
+      const machine = await createMachine(browser, hardwareProfile(60));
+      try {
+        const v1 = await visit(machine, "198.51.125.10");
+        assert.equal(v1.storage.local, v1.token, "localStorage copy should initially exist");
+        assert.equal(v1.storage.idb, v1.token, "IndexedDB copy should initially exist");
+
+        // Visit /nocopy which uses LocalCopyEnabled=false (returns {"d":""}).
+        await machine.context.setExtraHTTPHeaders({ "X-Forwarded-For": "198.51.125.10" });
+        const page = await machine.context.newPage();
+        const done = page.waitForResponse((res) => res.url().includes("/otv-nocopy/report"), { timeout: 10000 });
+        await page.goto(`${BASE_URL}/nocopy`, { waitUntil: "load" });
+        const reportRes = await done;
+        assert.equal(reportRes.status(), 200);
+        await page.waitForTimeout(300);
+        const after = await readClientStorage(page);
+        await page.close();
+
+        assert.equal(after.local, "", "localStorage copy must be wiped when server returns empty token");
+        assert.equal(after.idb, "", "IndexedDB copy must be wiped when server returns empty token");
+      } finally {
+        await machine.context.close();
+      }
+    });
+
+    // 22. Ambiguous recovery conflict: two identical-image machines on same /24 abort recovery for a third
+    await runCase("22. Identical-image conflict on same /24 aborts recovery and avoids false merge", async () => {
+      const sharedImage = hardwareProfile(70);
+      const m1 = await createMachine(browser, sharedImage);
+      const m2 = await createMachine(browser, sharedImage);
+      const m3 = await createMachine(browser, sharedImage);
+      try {
+        const v1 = await visit(m1, "198.51.126.10");
+        const v2 = await visit(m2, "198.51.126.11");
+        assert.ok(v1.deviceId && v2.deviceId);
+        assert.notEqual(v1.deviceId, v2.deviceId, "two identical-image browsers must get distinct IDs");
+
+        // Ban M1; now M1 and M2 are BOTH on 198.51.126.0/24 with identical fingerprints.
+        const e1 = await adminBan({ deviceId: v1.deviceId, reason: "e2e-case22-conflict" });
+
+        // M3 (fresh storage, same image) arrives -> 2 matching candidates => strict abort on conflict -> fresh ID!
+        const v3 = await visit(m3, "198.51.126.12");
+        assert.equal(v3.status, 200);
+        assert.ok(v3.deviceId);
+        assert.notEqual(v3.deviceId, v1.deviceId, "conflict must abort recovery and not inherit banned M1 ID");
+        assert.notEqual(v3.deviceId, v2.deviceId, "conflict must abort recovery and not inherit M2 ID");
+        const p3 = await probe(m3, "198.51.126.12");
+        assert.equal(p3.blocked, false, "M3 must stay allowed after conflict-aborted recovery");
+
+        await adminLift(e1);
+      } finally {
+        await m1.context.close();
+        await m2.context.close();
+        await m3.context.close();
+      }
     });
   } finally {
     await browser.close();

@@ -87,6 +87,9 @@ func main() {
 		SubjectResolver: func(r *http.Request) string {
 			return strings.TrimSpace(r.Header.Get("X-Verified-User"))
 		},
+		TenantResolver: func(r *http.Request) string {
+			return strings.TrimSpace(r.Header.Get("X-Tenant"))
+		},
 		IdentifierExtractors: []opentivec.IdentifierExtractor{
 			func(r *http.Request) []opentivec.Identifier {
 				key := strings.TrimSpace(r.Header.Get("X-API-Key"))
@@ -140,19 +143,52 @@ func main() {
 	})
 
 	root := http.NewServeMux()
+	// Optional secondary engine with LocalCopyEnabled=false to test client localStorage/IDB wipe.
+	noCopyFalse := false
+	noCopyCfg := cfg
+	noCopyCfg.LocalCopyEnabled = &noCopyFalse
+	noCopyEngine, err := opentivec.NewEngine(noCopyCfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	noCopyHandler := middleware.New(noCopyEngine)
+	noCopyHandler.ScriptPath = "/otv-nocopy/collector.js"
+	noCopyHandler.ReportPath = "/otv-nocopy/report"
+	noCopyHandler.Mount(root)
+	root.HandleFunc("/nocopy", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>NoCopy</title><script src="/otv-nocopy/collector.js"></script></head><body><h1>NoCopy</h1></body></html>`))
+	})
+
+	root.HandleFunc("/admin/bans", func(w http.ResponseWriter, r *http.Request) {
+		scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+		if scope == "" {
+			scope = opentivec.SiteScope(r.Host)
+		}
+		records, err := engine.ListBans(r.Context(), scope)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(records)
+	})
+
 	root.HandleFunc("/admin/ban", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
 		var req struct {
-			DeviceID   string `json:"device_id"`
-			APIKey     string `json:"api_key"`
-			IP         string `json:"ip"`
-			Host       string `json:"host"`
-			Reason     string `json:"reason"`
-			TTLSeconds int    `json:"ttl_seconds"`
-			BusyEgress bool   `json:"busy_egress"`
+			DeviceID    string `json:"device_id"`
+			APIKey      string `json:"api_key"`
+			IP          string `json:"ip"`
+			Host        string `json:"host"`
+			Tenant      string `json:"tenant"`
+			TenantScope bool   `json:"tenant_scope"`
+			Reason      string `json:"reason"`
+			TTLSeconds  int    `json:"ttl_seconds"`
+			BusyEgress  bool   `json:"busy_egress"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -180,9 +216,11 @@ func main() {
 			ids = append(ids, opentivec.Identifier{Kind: opentivec.KindIP, Digest: d, Label: norm})
 		}
 		entityID, err := engine.BanIdentifiers(r.Context(), opentivec.Ban{
-			Host:   req.Host,
-			Source: "admin",
-			Reason: req.Reason,
+			Host:        req.Host,
+			Tenant:      req.Tenant,
+			TenantScope: req.TenantScope,
+			Source:      "admin",
+			Reason:      req.Reason,
 		}, ids, req.BusyEgress, req.BusyEgress, ttl)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -200,15 +238,20 @@ func main() {
 		var req struct {
 			EntityID string `json:"entity_id"`
 			Host     string `json:"host"`
+			Scope    string `json:"scope"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if req.Host == "" {
-			req.Host = r.Host
+		scope := strings.TrimSpace(req.Scope)
+		if scope == "" {
+			if req.Host == "" {
+				req.Host = r.Host
+			}
+			scope = opentivec.SiteScope(req.Host)
 		}
-		if err := engine.LiftEntity(r.Context(), opentivec.SiteScope(req.Host), req.EntityID); err != nil {
+		if err := engine.LiftEntity(r.Context(), scope, req.EntityID); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
