@@ -1,0 +1,130 @@
+# OpenTIVec
+
+**OpenTIVec** is a Go library and browser SDK for multi-dimensional visitor entity identification, resilient banning, and shared-network protection.
+
+Instead of relying solely on IP addresses (which break under NAT/CGNAT and are trivial to rotate) or fragile browser cookies (which vanish on clear), OpenTIVec binds **verified accounts, signed device tokens, sessions, IPs, and 24-feature weighted browser fingerprints** into a unified entity graph.
+
+## Key Capabilities
+
+- **Multi-Dimensional Entity Identification**: Tracks visitors across four identifier tiers ordered by strength (`subject` > `device` > `session` > `ip`).
+- **Weighted 24-Feature Fingerprint Tolerance**: Computes per-feature SHA-256 digests (`gl`, `gp`, `gx`, `ft`, `hc`, `dm`, `pf`, `mp`, `mc`, `cv`, `au`, `tz`, `to`, `it`, `vo`, `sr`, `sc`, `sa`, `cd`, `pr`, `tp`, `pt`, `lg`, `sq`) with stability weights (`3` hardware, `2` environment/settings, `1` display/window). A `0.82` similarity threshold tolerates external monitors, DPI scaling, and language changes while distinguishing different hardware.
+- **Multi-Storage Device Persistence**: Issues HMAC-SHA256 signed `HttpOnly` device cookies (`otv_device`) backed by `localStorage` (`_otv_k`) and `IndexedDB` (`_otv_s`) copies so cleared cookies are restored seamlessly.
+- **Twin-Device Splitting**: Handles identical OS/VM images on the same network safely. If a twin recovers a banned device's ID and the original browser later reappears with its older token, OpenTIVec splits the twin into a fresh device ID that still inherits the remaining ban TTL—preventing both false merges and replay-based ban evasion.
+- **Busy-Egress & Shared-Network Protection**: Automatically detects shared networks (CGNAT, RFC1918, configured CIDRs, and busy egress IPs hosting multiple established devices). Protects established benign devices behind shared NAT while still constraining new/unverified identities.
+- **Co-Occurrence Ban Spreading**: Links co-occurring identifiers (e.g., device ↔ account, device ↔ non-shared IP) so banning an entity automatically covers its associated identifiers, with automatic half-TTL scaling for IPs paired with stronger identifiers.
+- **Anti-Fingerprint Risk Signals**: Advisory detection for `canvas_noise`, `env_mismatch`, and 24h `fingerprint_churn`—never auto-banning on its own.
+- **Privacy by Design**: Raw fingerprints and identifiers never hit storage. The browser hashes each feature to 8 hex chars, and the server re-hashes features with tenant/site scope and stores truncated HMAC-SHA256 identity digests.
+
+## Installation
+
+```bash
+go get github.com/yaklang/opentivec
+```
+
+## Quick Start (`net/http`)
+
+### In-Memory Store (`store/memory`)
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+	"time"
+
+	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/middleware"
+	"github.com/yaklang/opentivec/store/memory"
+)
+
+func main() {
+	engine, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "replace-with-a-32-byte-random-secret",
+		Store:  memory.New(),
+		SubjectResolver: func(r *http.Request) string {
+			// Return verified user ID from your auth middleware, or "" if anonymous.
+			return r.Header.Get("X-Verified-User")
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	otv := middleware.New(engine)
+
+	mux := http.NewServeMux()
+	otv.Mount(mux) // Registers GET /otv/collector.js and POST /otv/report
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><script src="/otv/collector.js"></script><h1>OK</h1>`))
+	})
+
+	// Example: ban the current visitor entity for 1 hour.
+	mux.HandleFunc("/admin/ban-me", func(w http.ResponseWriter, r *http.Request) {
+		entityID, err := engine.BanVisitor(r.Context(), r, "admin", "manual-ban", time.Hour)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("banned entity: " + entityID))
+	})
+
+	log.Fatal(http.ListenAndServe(":8080", otv.Middleware(mux)))
+}
+```
+
+### Redis Store (`store/redis`)
+
+For multi-instance production deployments, swap `memory.New()` with the Redis backend:
+
+```go
+import (
+	"github.com/redis/go-redis/v9"
+	redisstore "github.com/yaklang/opentivec/store/redis"
+)
+
+rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379"})
+store := redisstore.New(rdb)
+```
+
+## Architecture & Security Model
+
+### Identifier Hierarchy & Ban Lifecycle
+
+| Tier | Kind | Role |
+|---|---|---|
+| 1 | `subject` | Verified account ID (strongest; recovered across networks) |
+| 2 | `device` | HMAC-signed `otv_device` cookie + multi-storage copy + 24-feature fingerprint recovery |
+| 3 | `session` | Application or page session identifier |
+| 4 | `ip` | Client IP (omitted on shared networks unless busy-egress or linked; half TTL when paired with stronger IDs) |
+
+### 24-Feature Weighted Fingerprint
+
+| Weight | Features | Purpose |
+|---|---|---|
+| **3** (Hardware / OS) | `gl`, `gp`, `gx`, `ft`, `hc`, `dm`, `pf`, `mp`, `mc` | GPU vendor/renderer, WebGL params & shader precision, fonts, CPU cores, memory, platform, Math quirks, media codecs |
+| **2** (Settings / Runtime) | `cv`, `au`, `tz`, `to`, `it`, `vo`, `sr` | Canvas, OfflineAudioContext, timezone & DST offsets, Intl formatting, speech voices, vendor/productSub |
+| **1** (Display / Window) | `sc`, `sa`, `cd`, `pr`, `tp`, `pt`, `lg`, `sq` | Screen size, available area, color depth, pixel ratio, touch points, pointer media queries, languages, storage quota |
+
+- **Same-machine match**: weighted similarity `>= 0.82`, at least `3` matching weight-3 features, and at least `10` common features.
+- **Network recovery scope**: `/24` IPv4 (or `/48` IPv6) fingerprint recovery only serves **banned** devices and requires a unique candidate within the 7-day window.
+- **Host-page isolation**: `web/collector.js` wraps every probe and callback in `try/catch`, never mutates host globals or prototypes, and never inserts visible DOM nodes.
+
+## Testing
+
+```bash
+# Go unit tests
+go test ./...
+
+# Browser collector Node unit tests (zero npm dependencies)
+node --test web/collector_test.mjs
+
+# Real Chromium E2E tests (requires Playwright + running test server)
+OTV_BASE_URL=http://127.0.0.1:18080 node e2e/browser_test.mjs
+```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

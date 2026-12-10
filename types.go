@@ -1,0 +1,201 @@
+package opentivec
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Identifier kinds ordered from strongest to weakest.
+const (
+	KindSubject = "subject"
+	KindDevice  = "device"
+	KindSession = "session"
+	KindIP      = "ip"
+)
+
+// Anti-fingerprint risk signal names.
+const (
+	SignalFingerprintChurn = "fingerprint_churn"
+	SignalCanvasNoise      = "canvas_noise"
+	SignalEnvMismatch      = "env_mismatch"
+)
+
+// Shared network classification reasons.
+const (
+	SharedReasonCGNAT          = "cgnat"
+	SharedReasonPrivate        = "private"
+	SharedReasonConfiguredCIDR = "shared_egress"
+	SharedReasonBusyEgress     = "busy_egress"
+)
+
+// ErrStoreUnavailable is returned when no Store backend is configured.
+var ErrStoreUnavailable = errors.New("opentivec: store unavailable")
+
+// Identifier represents one strong identifier attached to a visitor or ban entity.
+// Digest is what storage keys hold (raw values never reach storage).
+// Label is safe for display (e.g. IP text or digest prefix).
+type Identifier struct {
+	Kind   string `json:"kind"`
+	Digest string `json:"digest"`
+	Label  string `json:"label"`
+	// TTLMs is how long this identifier stays banned; an IP next to a stronger identifier gets half.
+	TTLMs int64 `json:"ttl_ms,omitempty"`
+	// Linked marks an identifier joined through co-occurrence spreading rather than direct request observation.
+	Linked bool `json:"linked,omitempty"`
+}
+
+// Ban describes a ban action on a visitor entity.
+type Ban struct {
+	Host        string
+	Tenant      string
+	Source      string
+	Reason      string
+	TenantScope bool
+	GraceKey    string
+}
+
+// BanRecord is a full ban entity returned for inspection or administration.
+type BanRecord struct {
+	ID          string       `json:"id"`
+	Scope       string       `json:"scope"`
+	Host        string       `json:"host"`
+	Tenant      string       `json:"tenant,omitempty"`
+	Source      string       `json:"source,omitempty"`
+	Reason      string       `json:"reason,omitempty"`
+	Level       int          `json:"level"`
+	CreatedAt   time.Time    `json:"created_at"`
+	ExpiresAt   time.Time    `json:"expires_at"`
+	Identifiers []Identifier `json:"identifiers"`
+}
+
+// Hit represents an active ban matched during lookup.
+type Hit struct {
+	Entity      string        `json:"entity"`
+	Source      string        `json:"source,omitempty"`
+	Left        time.Duration `json:"left"`
+	Created     time.Time     `json:"created"`
+	MatchedKind string        `json:"matched_kind,omitempty"`
+}
+
+// RecoverMatch is a known device matched by fingerprint recovery.
+type RecoverMatch struct {
+	ID      string
+	Device  string // device digest
+	Account bool   // true if matched among the verified account's devices
+}
+
+// Signal is an anti-fingerprint or environment risk signal observed on a device/visitor.
+type Signal struct {
+	Name        string
+	Host        string
+	Tenant      string
+	DeviceID    string
+	Subject     string
+	IP          string
+	Count       int
+	Detail      map[string]string
+	ObservedAt  time.Time
+}
+
+// Decision is the result of evaluating an incoming HTTP request.
+type Decision struct {
+	Allowed       bool
+	Hits          []Hit
+	DeviceID      string
+	DeviceIssued  time.Time
+	Subject       string
+	SessionID     string
+	ClientIP      string
+	Identifiers   []Identifier
+	SharedNetwork bool
+	SharedReason  string
+	BusyEgress    bool
+	TwinSplit     bool
+	ReleasedMs    int64
+}
+
+// SubjectResolver extracts a verified account identifier from an HTTP request.
+// Return "" for unauthenticated requests.
+type SubjectResolver func(r *http.Request) string
+
+// SessionResolver extracts an optional application/page session ID from an HTTP request.
+type SessionResolver func(r *http.Request) string
+
+// TenantResolver extracts the tenant key for a request ("" means single-tenant / site-scoped).
+type TenantResolver func(r *http.Request) string
+
+// ClientIPResolver extracts the visitor's real client IP from an HTTP request.
+type ClientIPResolver func(r *http.Request) string
+
+// SignalHandler receives anti-fingerprint risk signals (churn, canvas noise, env mismatch).
+type SignalHandler func(ctx context.Context, r *http.Request, sig Signal)
+
+// SiteScope normalizes a host into a site scope string.
+func SiteScope(host string) string {
+	return strings.ToLower(WithoutPort(host))
+}
+
+// TenantScope returns the canonical tenant scope prefix.
+func TenantScope(tenant string) string {
+	return "t:" + tenant
+}
+
+// Owner returns whose history, links, and fingerprints an identifier belongs to:
+// the tenant when set, otherwise the normalized site host.
+func Owner(host, tenant string) string {
+	if tenant != "" {
+		return TenantScope(tenant)
+	}
+	return SiteScope(host)
+}
+
+// BanScope returns the effective scope of a Ban.
+func (b Ban) Scope() string {
+	if b.TenantScope && b.Tenant != "" {
+		return TenantScope(b.Tenant)
+	}
+	return SiteScope(b.Host)
+}
+
+// IdentityDigest computes a truncated HMAC-SHA256 (24 hex chars / 96 bits) for an identifier.
+// When secret is empty, falls back to plain SHA-256 so callers without a secret still get deterministic digests.
+func IdentityDigest(secret, kind, value string) string {
+	if secret != "" {
+		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write([]byte(kind + "\x00" + value))
+		return hex.EncodeToString(mac.Sum(nil))[:24]
+	}
+	sum := sha256.Sum256([]byte(kind + "\x00" + value))
+	return hex.EncodeToString(sum[:])[:24]
+}
+
+// BuildBanIdentifiers turns a request's identifiers (strongest first) into ban entries:
+// - non-linked shared IPs are omitted (except when keepSharedIP is true, e.g. busy egress where IP is kept for new identities)
+// - an IP banned alongside a stronger identifier gets half the TTL.
+func BuildBanIdentifiers(ids []Identifier, sharedIP, keepSharedIP bool, ttl time.Duration) []Identifier {
+	out := make([]Identifier, 0, len(ids))
+	for _, id := range ids {
+		if id.Kind == KindIP && sharedIP && !keepSharedIP && !id.Linked {
+			continue
+		}
+		id.TTLMs = ttl.Milliseconds()
+		if id.Kind == KindIP && slices.ContainsFunc(out, func(o Identifier) bool { return o.Kind != KindIP }) {
+			id.TTLMs /= 2
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// AllowedClientSignals is the whitelist of browser-reported anti-fingerprint anomaly signals.
+var AllowedClientSignals = map[string]bool{
+	SignalCanvasNoise: true,
+	SignalEnvMismatch: true,
+}

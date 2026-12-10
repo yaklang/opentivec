@@ -1,0 +1,372 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const COLLECTOR_PATH = path.join(__dirname, "collector.js");
+const FINGERPRINT_GO_PATH = path.join(__dirname, "..", "fingerprint", "fingerprint.go");
+
+const source = fs.readFileSync(COLLECTOR_PATH, "utf8");
+
+const EXPECTED_FEATURES = [
+  "gl", "gp", "gx", "ft", "hc", "dm", "pf", "mp", "mc",
+  "cv", "au", "tz", "to", "it", "vo", "sr",
+  "sc", "sa", "cd", "pr", "tp", "pt", "lg", "sq",
+];
+
+function createMockEnv(opts = {}) {
+  const posts = [];
+  const localMap = new Map(Object.entries(opts.initialLocalStorage || {}));
+  const idbStores = new Map();
+  if (opts.initialIDB) {
+    idbStores.set("k", new Map(Object.entries(opts.initialIDB)));
+  }
+
+  let canvasDrawCount = 0;
+  const mockCanvasContext2d = {
+    textBaseline: "",
+    fillStyle: "",
+    font: "",
+    fillRect() {},
+    fillText() {},
+    measureText(text) {
+      // Distinguish fonts so ft produces a non-empty digest.
+      return { width: this.font.includes("Arial") ? text.length * 10.5 : text.length * 9 };
+    },
+  };
+
+  const mockWebGL = {
+    MAX_TEXTURE_SIZE: 3379,
+    MAX_RENDERBUFFER_SIZE: 34024,
+    MAX_VERTEX_ATTRIBS: 34921,
+    MAX_VARYING_VECTORS: 36348,
+    MAX_VERTEX_UNIFORM_VECTORS: 36347,
+    MAX_FRAGMENT_UNIFORM_VECTORS: 36349,
+    VERTEX_SHADER: 35633,
+    FRAGMENT_SHADER: 35632,
+    HIGH_FLOAT: 36338,
+    MEDIUM_FLOAT: 36337,
+    HIGH_INT: 36341,
+    getExtension(name) {
+      if (name === "WEBGL_debug_renderer_info") {
+        return { UNMASKED_VENDOR_WEBGL: 37445, UNMASKED_RENDERER_WEBGL: 37446 };
+      }
+      return null;
+    },
+    getParameter(p) {
+      if (p === 37445) return "Google Inc. (Intel)";
+      if (p === 37446) return "ANGLE (Intel, UHD 620)";
+      return p;
+    },
+    getSupportedExtensions() {
+      return ["OES_texture_float", "WEBGL_debug_renderer_info"];
+    },
+    getShaderPrecisionFormat() {
+      return { rangeMin: 127, rangeMax: 127, precision: 23 };
+    },
+  };
+
+  const document = {
+    readyState: "complete",
+    currentScript: opts.scriptEndpoint ? { dataset: { endpoint: opts.scriptEndpoint } } : null,
+    addEventListener() {},
+    createElement(tag) {
+      if (tag === "canvas") {
+        return {
+          width: 0,
+          height: 0,
+          getContext(type) {
+            if (type === "2d") return mockCanvasContext2d;
+            if (type === "webgl" || type === "experimental-webgl") return mockWebGL;
+            return null;
+          },
+          toDataURL() {
+            canvasDrawCount += 1;
+            if (opts.canvasNoise) return `data:image/png;base64,noisy-${canvasDrawCount}`;
+            return "data:image/png;base64,stable-canvas";
+          },
+        };
+      }
+      if (tag === "video") {
+        return {
+          canPlayType(t) {
+            return t.includes("avc1") ? "probably" : "maybe";
+          },
+        };
+      }
+      return {};
+    },
+  };
+
+  const localStorage = opts.throwStorage
+    ? {
+        getItem() { throw new Error("blocked"); },
+        setItem() { throw new Error("blocked"); },
+        removeItem() { throw new Error("blocked"); },
+      }
+    : {
+        getItem(k) { return localMap.has(k) ? localMap.get(k) : null; },
+        setItem(k, v) { localMap.set(k, String(v)); },
+        removeItem(k) { localMap.delete(k); },
+      };
+
+  const indexedDB = opts.throwStorage
+    ? { open() { throw new Error("idb blocked"); } }
+    : {
+        open(name) {
+          assert.equal(name, "_otv_s");
+          const req = {
+            result: {
+              objectStoreNames: { contains: (s) => idbStores.has(s) },
+              createObjectStore(s) { idbStores.set(s, new Map()); },
+              transaction(storeName) {
+                const storeMap = idbStores.get(storeName) || new Map();
+                idbStores.set(storeName, storeMap);
+                const tx = {
+                  oncomplete: null,
+                  onerror: null,
+                  onabort: null,
+                  objectStore() {
+                    return {
+                      get(key) {
+                        const r = { result: storeMap.get(key) };
+                        queueMicrotask(() => tx.oncomplete && tx.oncomplete());
+                        return r;
+                      },
+                      put(val, key) {
+                        storeMap.set(key, val);
+                        queueMicrotask(() => tx.oncomplete && tx.oncomplete());
+                        return { result: key };
+                      },
+                      delete(key) {
+                        storeMap.delete(key);
+                        queueMicrotask(() => tx.oncomplete && tx.oncomplete());
+                        return { result: undefined };
+                      },
+                    };
+                  },
+                };
+                return tx;
+              },
+              close() {},
+            },
+            onupgradeneeded: null,
+            onsuccess: null,
+            onerror: null,
+          };
+          queueMicrotask(() => {
+            if (!idbStores.has("k") && req.onupgradeneeded) req.onupgradeneeded();
+            if (req.onsuccess) req.onsuccess();
+          });
+          return req;
+        },
+      };
+
+  const fetch = async (url, init) => {
+    if (opts.throwFetch) throw new Error("network down");
+    posts.push({ url, method: init.method, body: JSON.parse(init.body) });
+    if (opts.responseToken !== undefined) {
+      return {
+        ok: true,
+        async json() {
+          return { d: opts.responseToken };
+        },
+      };
+    }
+    return { ok: true, async json() { return {}; } };
+  };
+
+  class MockOfflineAudioContext {
+    createOscillator() {
+      return { type: "", frequency: { value: 0 }, connect() {}, start() {} };
+    }
+    createDynamicsCompressor() {
+      return { connect() {} };
+    }
+    async startRendering() {
+      return {
+        getChannelData() {
+          const arr = new Float32Array(4410);
+          arr.fill(0.25);
+          return arr;
+        },
+      };
+    }
+  }
+
+  const navigator = {
+    userAgent: opts.userAgent || "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0",
+    platform: opts.platform || "Linux x86_64",
+    vendor: "Google Inc.",
+    productSub: "20030107",
+    hardwareConcurrency: 8,
+    deviceMemory: 8,
+    maxTouchPoints: opts.maxTouchPoints ?? 0,
+    languages: ["en-US", "en"],
+    storage: {
+      async estimate() {
+        return { quota: 1024 * 1024 * 1024 };
+      },
+    },
+  };
+
+  const screen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24 };
+  const speechSynthesis = { getVoices: () => [{ name: "English" }] };
+  const matchMedia = (q) => ({ matches: q === "(pointer: fine)" });
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Intl,
+    Math,
+    Date,
+    Object,
+    Array,
+    Uint8Array,
+    String,
+    TextEncoder,
+    crypto: {
+      subtle: {
+        async digest(algo, data) {
+          assert.equal(algo, "SHA-256");
+          return crypto.createHash("sha256").update(Buffer.from(data)).digest();
+        },
+      },
+    },
+    document,
+    navigator,
+    screen,
+    speechSynthesis,
+    matchMedia,
+    localStorage,
+    indexedDB,
+    fetch,
+    devicePixelRatio: 1,
+    OfflineAudioContext: MockOfflineAudioContext,
+  };
+  sandbox.window = sandbox;
+
+  return { sandbox, posts, localMap, idbStores };
+}
+
+async function runCollector(code, opts = {}) {
+  const env = createMockEnv(opts);
+  const ctx = vm.createContext(env.sandbox);
+  new vm.Script(code, { filename: "collector.js" }).runInContext(ctx);
+  // Allow async microtasks & timers to finish.
+  await new Promise((r) => setTimeout(r, 80));
+  return env;
+}
+
+test("collector.js has valid JavaScript syntax", () => {
+  assert.doesNotThrow(() => new vm.Script(source, { filename: "collector.js" }));
+});
+
+test("collector.js contains all 24 feature codes matching fingerprint.Weights", () => {
+  const fpGo = fs.readFileSync(FINGERPRINT_GO_PATH, "utf8");
+  const goCodes = [...fpGo.matchAll(/"([a-z]{2})":\s*[123]/g)].map((m) => m[1]);
+  assert.deepEqual([...goCodes].sort(), [...EXPECTED_FEATURES].sort());
+
+  for (const code of EXPECTED_FEATURES) {
+    const pattern = new RegExp(`\\b${code}\\s*:|probes\\.${code}\\s*=`);
+    assert.match(source, pattern, `missing feature probe for "${code}"`);
+  }
+});
+
+test("collector.js has no unrelated probe leftovers", () => {
+  const forbidden = [
+    /hackerbar/i,
+    /jsrpc/i,
+    /cdp_runtime/i,
+    /hacker_ext/i,
+    /input_shape/i,
+    /synthetic_input/i,
+  ];
+  for (const re of forbidden) {
+    assert.doesNotMatch(source, re, `unexpected leftover matching ${re}`);
+  }
+});
+
+test("collector.js includes required placeholder, branding, storage keys, and signals", () => {
+  assert.ok(source.includes("__OTV_REPORT_ENDPOINT__"), "missing report endpoint placeholder");
+  assert.ok(source.includes("OpenTIVec 2026"), "missing OpenTIVec canvas text");
+  assert.ok(source.includes("_otv_k"), "missing localStorage key _otv_k");
+  assert.ok(source.includes("_otv_s"), "missing IndexedDB name _otv_s");
+  assert.ok(source.includes("canvas_noise"), "missing canvas_noise check");
+  assert.ok(source.includes("env_mismatch"), "missing env_mismatch check");
+});
+
+test("collector.js reports all 24 8-hex-char digests and persists returned token", async () => {
+  const substituted = source.replace("__OTV_REPORT_ENDPOINT__", "/custom/report");
+  const env = await runCollector(substituted, { responseToken: "tok_abc123" });
+
+  assert.equal(env.posts.length, 1);
+  const req = env.posts[0];
+  assert.equal(req.url, "/custom/report");
+  assert.equal(req.method, "POST");
+  assert.equal(req.body.type, "finger");
+  assert.equal(req.body.data.restore, undefined);
+
+  const pairs = req.body.data.f.split(",");
+  const seen = new Set();
+  for (const pair of pairs) {
+    const [code, digest] = pair.split(":");
+    assert.match(digest, /^[0-9a-f]{8}$/, `invalid digest for ${code}: ${digest}`);
+    seen.add(code);
+  }
+  assert.deepEqual([...seen].sort(), [...EXPECTED_FEATURES].sort());
+
+  assert.equal(env.localMap.get("_otv_k"), "tok_abc123");
+  assert.equal(env.idbStores.get("k").get("d"), "tok_abc123");
+});
+
+test("collector.js falls back to data-endpoint or /otv/report when placeholder is unsubstituted", async () => {
+  const envDefault = await runCollector(source);
+  assert.equal(envDefault.posts[0].url, "/otv/report");
+
+  const envDataset = await runCollector(source, { scriptEndpoint: "/api/otv" });
+  assert.equal(envDataset.posts[0].url, "/api/otv");
+});
+
+test("collector.js sends restore token from localStorage or IndexedDB and clears on empty token", async () => {
+  const envLocal = await runCollector(source, {
+    initialLocalStorage: { _otv_k: "saved_local_token" },
+    responseToken: "",
+  });
+  assert.equal(envLocal.posts[0].body.data.restore, "saved_local_token");
+  assert.equal(envLocal.localMap.has("_otv_k"), false);
+  assert.equal(envLocal.idbStores.get("k").has("d"), false);
+
+  const envIDB = await runCollector(source, {
+    initialIDB: { d: "saved_idb_token" },
+    responseToken: "refreshed_token",
+  });
+  assert.equal(envIDB.posts[0].body.data.restore, "saved_idb_token");
+  assert.equal(envIDB.localMap.get("_otv_k"), "refreshed_token");
+  assert.equal(envIDB.idbStores.get("k").get("d"), "refreshed_token");
+});
+
+test("collector.js reports canvas_noise and env_mismatch abnormal signals", async () => {
+  const env = await runCollector(source, {
+    canvasNoise: true,
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
+    platform: "Linux x86_64",
+  });
+  const abnormals = env.posts
+    .filter((p) => p.body.type === "abnormal")
+    .map((p) => p.body.data.action)
+    .sort();
+  assert.deepEqual(abnormals, ["canvas_noise", "env_mismatch"]);
+});
+
+test("collector.js isolates storage and network errors without throwing", async () => {
+  await assert.doesNotReject(async () => {
+    await runCollector(source, { throwStorage: true, throwFetch: true });
+  });
+});

@@ -1,0 +1,949 @@
+// Package redis provides a Redis-backed implementation of opentivec.Store using go-redis/v9.
+package redis
+
+import (
+	"cmp"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	goredis "github.com/redis/go-redis/v9"
+
+	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/fingerprint"
+)
+
+const (
+	defaultPrefix    = "otv:"
+	defaultTimeout   = 150 * time.Millisecond
+	historyWindow    = 7 * 24 * time.Hour
+	maxBan           = 7 * 24 * time.Hour
+	minBanMs         = int64(1000)
+	releaseTTL       = 10 * time.Minute
+	maxEdges         = 64
+	fingerprintTTL   = 30 * 24 * time.Hour
+	networkTTL       = 7 * 24 * time.Hour
+	churnWindow      = 24 * time.Hour
+	maxPerNetwork    = 200
+	maxCandidates    = 64
+	twinWatch        = 7 * 24 * time.Hour
+	maxEgressTracked = 64
+)
+
+var _ opentivec.Store = (*Store)(nil)
+
+// Option configures a Redis Store.
+type Option func(*Store)
+
+// WithPrefix sets the Redis key prefix (default "otv:").
+func WithPrefix(prefix string) Option {
+	return func(s *Store) {
+		s.prefix = prefix
+	}
+}
+
+// WithTimeout sets the per-operation Redis timeout (default 150ms).
+func WithTimeout(d time.Duration) Option {
+	return func(s *Store) {
+		if d > 0 {
+			s.timeout = d
+		}
+	}
+}
+
+// Store is a Redis-backed opentivec.Store.
+type Store struct {
+	client  goredis.UniversalClient
+	prefix  string
+	timeout time.Duration
+}
+
+// New creates a Redis-backed Store with the given client and options.
+func New(client goredis.UniversalClient, opts ...Option) *Store {
+	s := &Store{
+		client:  client,
+		prefix:  defaultPrefix,
+		timeout: defaultTimeout,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+func (s *Store) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if s.timeout > 0 {
+		return context.WithTimeout(ctx, s.timeout)
+	}
+	return context.WithCancel(ctx)
+}
+
+func (s *Store) idKey(scope string, id opentivec.Identifier) string {
+	return s.prefix + "ban:id:" + scope + ":" + id.Kind + ":" + id.Digest
+}
+
+func (s *Store) entityKey(entity string) string {
+	return s.prefix + "ban:e:" + entity
+}
+
+func (s *Store) indexKey(scope string) string {
+	return s.prefix + "ban:idx:" + scope
+}
+
+func (s *Store) historyKey(owner string, id opentivec.Identifier) string {
+	return s.prefix + "ban:n:" + owner + ":" + id.Kind + ":" + id.Digest
+}
+
+func (s *Store) edgeKey(owner string, id opentivec.Identifier) string {
+	return s.prefix + "ban:edge:" + owner + ":" + id.Kind + ":" + id.Digest
+}
+
+func (s *Store) releaseKey(site string, id opentivec.Identifier) string {
+	return s.prefix + "ban:release:" + site + ":" + id.Kind + ":" + id.Digest
+}
+
+func (s *Store) fpKey(owner, deviceDigest string) string {
+	return s.prefix + "dev:fp:" + owner + ":" + deviceDigest
+}
+
+func (s *Store) netKey(owner, network string) string {
+	return s.prefix + "dev:net:" + owner + ":" + network
+}
+
+func (s *Store) churnKey(owner, deviceDigest string) string {
+	return s.prefix + "dev:churn:" + owner + ":" + deviceDigest
+}
+
+func (s *Store) recKey(owner, deviceDigest string) string {
+	return s.prefix + "dev:rec:" + owner + ":" + deviceDigest
+}
+
+func (s *Store) egressDevKey(owner, ipDigest string) string {
+	return s.prefix + "egress:dev:" + owner + ":" + ipDigest
+}
+
+func (s *Store) egressBusyKey(owner, ipDigest string) string {
+	return s.prefix + "egress:busy:" + owner + ":" + ipDigest
+}
+
+// PutBan records or extends a ban entity for ids.
+func (s *Store) PutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.Identifier, now time.Time) (string, error) {
+	if s.client == nil {
+		return "", opentivec.ErrStoreUnavailable
+	}
+	if len(ids) == 0 {
+		return "", nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	localIDs := slices.Clone(ids)
+	scope := ban.Scope()
+	host := opentivec.SiteScope(ban.Host)
+	owner := opentivec.Owner(ban.Host, ban.Tenant)
+	nowMs := now.UnixMilli()
+
+	if ban.GraceKey != "" {
+		active, err := s.client.Exists(ctx, ban.GraceKey).Result()
+		if err != nil {
+			return "", err
+		}
+		if active != 0 {
+			return "", nil
+		}
+	}
+
+	var entity string
+	if entities, _, _, err := s.lookupPointers(ctx, []string{scope}, localIDs); err == nil && len(entities) > 0 {
+		entity = entities[0]
+	}
+
+	var known []opentivec.Identifier
+	createdMs, expiresMs, level := nowMs, int64(0), 1
+	if entity != "" {
+		fields, err := s.client.HGetAll(ctx, s.entityKey(entity)).Result()
+		if err != nil || len(fields) == 0 {
+			entity = ""
+		} else {
+			expMs, _ := strconv.ParseInt(fields["expires_ms"], 10, 64)
+			if expMs <= nowMs {
+				entity = ""
+			} else {
+				_ = json.Unmarshal([]byte(fields["ids"]), &known)
+				createdMs, _ = strconv.ParseInt(fields["created_ms"], 10, 64)
+				expiresMs = expMs
+				level, _ = strconv.Atoi(fields["level"])
+				if ban.Reason == "" {
+					ban.Reason = fields["reason"]
+				}
+				if ban.Source == "" {
+					ban.Source = fields["source"]
+				}
+			}
+		}
+	}
+
+	if entity == "" {
+		entity = newID()
+		priors, err := s.escalate(ctx, owner, localIDs)
+		if err != nil {
+			return "", err
+		}
+		level = priors + 1
+	}
+	if level < 1 {
+		level = 1
+	}
+
+	for i := range localIDs {
+		localIDs[i].TTLMs = scaleTTL(localIDs[i].TTLMs, level)
+		expiresMs = max(expiresMs, nowMs+localIDs[i].TTLMs)
+	}
+	merged := mergeIdentifiers(known, localIDs)
+	encoded, _ := json.Marshal(merged)
+	entityTTL := max(time.Duration(expiresMs-nowMs)*time.Millisecond, time.Second)
+
+	write := func(pipe goredis.Pipeliner) error {
+		for _, id := range localIDs {
+			pipe.Set(ctx, s.idKey(scope, id), entity, time.Duration(id.TTLMs)*time.Millisecond)
+		}
+		pipe.HSet(ctx, s.entityKey(entity),
+			"scope", scope,
+			"host", host,
+			"tenant", ban.Tenant,
+			"source", ban.Source,
+			"reason", ban.Reason,
+			"level", level,
+			"created_ms", createdMs,
+			"expires_ms", expiresMs,
+			"ids", string(encoded),
+		)
+		pipe.PExpire(ctx, s.entityKey(entity), entityTTL)
+		pipe.ZAdd(ctx, s.indexKey(scope), goredis.Z{Score: float64(expiresMs), Member: entity})
+		pipe.ZRemRangeByScore(ctx, s.indexKey(scope), "-inf", strconv.FormatInt(nowMs, 10))
+		_, err := pipe.Exec(ctx)
+		return err
+	}
+
+	if ban.GraceKey != "" {
+		err := s.client.Watch(ctx, func(tx *goredis.Tx) error {
+			active, err := tx.Exists(ctx, ban.GraceKey).Result()
+			if err != nil {
+				return err
+			}
+			if active != 0 {
+				entity = ""
+				return nil
+			}
+			return write(tx.TxPipeline())
+		}, ban.GraceKey)
+		return entity, err
+	}
+	return entity, write(s.client.TxPipeline())
+}
+
+func (s *Store) escalate(ctx context.Context, owner string, ids []opentivec.Identifier) (int, error) {
+	pipe := s.client.Pipeline()
+	counts := make([]*goredis.IntCmd, len(ids))
+	for i, id := range ids {
+		key := s.historyKey(owner, id)
+		counts[i] = pipe.Incr(ctx, key)
+		pipe.Expire(ctx, key, historyWindow)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return 0, err
+	}
+	priors := 0
+	for _, c := range counts {
+		priors = max(priors, int(c.Val())-1)
+	}
+	return priors, nil
+}
+
+// LookupBans checks all ids in site scope (and tenant scope when tenant != "").
+func (s *Store) LookupBans(ctx context.Context, host, tenant string, ids []opentivec.Identifier, now time.Time) ([]opentivec.Hit, int64, error) {
+	if s.client == nil {
+		return nil, 0, opentivec.ErrStoreUnavailable
+	}
+	if len(ids) == 0 {
+		return nil, 0, nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	ordered := orderByStrength(ids)
+	site := opentivec.SiteScope(host)
+	scopes := []string{site}
+	if tenant != "" {
+		scopes = append(scopes, opentivec.TenantScope(tenant))
+	}
+	marks := make([]string, len(ordered))
+	for i, id := range ordered {
+		marks[i] = s.releaseKey(site, id)
+	}
+
+	entities, matchedKinds, values, err := s.lookupPointers(ctx, scopes, ordered, marks...)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	var releasedMs int64
+	for _, val := range values {
+		if text, ok := val.(string); ok {
+			mark, _ := strconv.ParseInt(text, 10, 64)
+			releasedMs = max(releasedMs, mark)
+		}
+	}
+	if len(entities) == 0 {
+		return nil, releasedMs, nil
+	}
+
+	pipe := s.client.Pipeline()
+	cmds := make([]*goredis.MapStringStringCmd, len(entities))
+	for i, entity := range entities {
+		cmds[i] = pipe.HGetAll(ctx, s.entityKey(entity))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return nil, releasedMs, err
+	}
+
+	nowMs := now.UnixMilli()
+	var hits []opentivec.Hit
+	for i, entity := range entities {
+		fields := cmds[i].Val()
+		if len(fields) == 0 {
+			continue
+		}
+		expiresMs, _ := strconv.ParseInt(fields["expires_ms"], 10, 64)
+		left := time.Duration(expiresMs-nowMs) * time.Millisecond
+		if left <= 0 {
+			continue
+		}
+		createdMs, _ := strconv.ParseInt(fields["created_ms"], 10, 64)
+		hits = append(hits, opentivec.Hit{
+			Entity:      entity,
+			Source:      fields["source"],
+			Left:        left,
+			Created:     time.UnixMilli(createdMs),
+			MatchedKind: matchedKinds[entity],
+		})
+	}
+	return hits, releasedMs, nil
+}
+
+func (s *Store) lookupPointers(ctx context.Context, scopes []string, ids []opentivec.Identifier, extra ...string) ([]string, map[string]string, []any, error) {
+	keys := make([]string, 0, len(scopes)*len(ids)+len(extra))
+	kinds := make([]string, 0, len(scopes)*len(ids))
+	for _, scope := range scopes {
+		for _, id := range ids {
+			keys = append(keys, s.idKey(scope, id))
+			kinds = append(kinds, id.Kind)
+		}
+	}
+	pointerCount := len(keys)
+	keys = append(keys, extra...)
+
+	values, err := s.client.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	var entities []string
+	matchedKind := make(map[string]string)
+	for i, val := range values[:pointerCount] {
+		entity, ok := val.(string)
+		if !ok || entity == "" {
+			continue
+		}
+		if prevKind, exists := matchedKind[entity]; exists {
+			if kindRank(kinds[i]) < kindRank(prevKind) {
+				matchedKind[entity] = kinds[i]
+			}
+			continue
+		}
+		entities = append(entities, entity)
+		matchedKind[entity] = kinds[i]
+	}
+	return entities, matchedKind, values[pointerCount:], nil
+}
+
+// Flagged reports whether id is currently banned on the site/tenant or was banned within the last 7 days.
+func (s *Store) Flagged(ctx context.Context, host, tenant string, id opentivec.Identifier, now time.Time) (bool, error) {
+	if s.client == nil {
+		return false, opentivec.ErrStoreUnavailable
+	}
+	hits, _, err := s.LookupBans(ctx, host, tenant, []opentivec.Identifier{id}, now)
+	if err != nil {
+		return false, err
+	}
+	if len(hits) > 0 {
+		return true, nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	n, err := s.client.Exists(ctx, s.historyKey(opentivec.Owner(host, tenant), id)).Result()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// InheritBan copies every active ban on from to to for the remaining TTL.
+func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to opentivec.Identifier, now time.Time) error {
+	if s.client == nil {
+		return opentivec.ErrStoreUnavailable
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	scopes := []string{opentivec.SiteScope(host)}
+	if tenant != "" {
+		scopes = append(scopes, opentivec.TenantScope(tenant))
+	}
+	nowMs := now.UnixMilli()
+
+	for _, scope := range scopes {
+		fromKey := s.idKey(scope, from)
+		entity, err := s.client.Get(ctx, fromKey).Result()
+		if errors.Is(err, goredis.Nil) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		pttl, err := s.client.PTTL(ctx, fromKey).Result()
+		if err != nil {
+			return err
+		}
+		if pttl <= 0 {
+			continue
+		}
+		fields, err := s.client.HGetAll(ctx, s.entityKey(entity)).Result()
+		if err != nil {
+			return err
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		expiresMs, _ := strconv.ParseInt(fields["expires_ms"], 10, 64)
+		entLeft := time.Duration(expiresMs-nowMs) * time.Millisecond
+		if entLeft <= 0 {
+			continue
+		}
+		left := min(pttl, entLeft)
+
+		var known []opentivec.Identifier
+		_ = json.Unmarshal([]byte(fields["ids"]), &known)
+		toCopy := to
+		toCopy.TTLMs = left.Milliseconds()
+		toCopy.Linked = true
+		merged, _ := json.Marshal(mergeIdentifiers(known, []opentivec.Identifier{toCopy}))
+
+		pipe := s.client.TxPipeline()
+		pipe.Set(ctx, s.idKey(scope, toCopy), entity, left)
+		pipe.HSet(ctx, s.entityKey(entity), "ids", string(merged))
+		if _, err := pipe.Exec(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
+// and writes a 10-minute release mark for its identifiers.
+func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time.Time) error {
+	if s.client == nil {
+		return opentivec.ErrStoreUnavailable
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	fields, err := s.client.HGetAll(ctx, s.entityKey(entityID)).Result()
+	if err != nil {
+		return err
+	}
+	if len(fields) == 0 {
+		return s.client.ZRem(ctx, s.indexKey(scope), entityID).Err()
+	}
+
+	entScope := fields["scope"]
+	if entScope == "" {
+		entScope = scope
+	}
+	host := fields["host"]
+	tenant := fields["tenant"]
+	owner := opentivec.Owner(host, tenant)
+	site := opentivec.SiteScope(host)
+
+	var ids []opentivec.Identifier
+	_ = json.Unmarshal([]byte(fields["ids"]), &ids)
+
+	nowMsStr := strconv.FormatInt(now.UnixMilli(), 10)
+	pipe := s.client.TxPipeline()
+	for _, id := range ids {
+		pipe.Del(ctx, s.idKey(entScope, id))
+		pipe.Del(ctx, s.historyKey(owner, id))
+		pipe.Del(ctx, s.edgeKey(owner, id))
+		if site != "" {
+			pipe.Set(ctx, s.releaseKey(site, id), nowMsStr, releaseTTL)
+		}
+	}
+	pipe.Del(ctx, s.entityKey(entityID))
+	pipe.ZRem(ctx, s.indexKey(entScope), entityID)
+	if scope != entScope {
+		pipe.ZRem(ctx, s.indexKey(scope), entityID)
+	}
+	_, err = pipe.Exec(ctx)
+	return err
+}
+
+// ListBans returns all active ban entities in scope.
+func (s *Store) ListBans(ctx context.Context, scope string, now time.Time) ([]opentivec.BanRecord, error) {
+	if s.client == nil {
+		return nil, opentivec.ErrStoreUnavailable
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	nowMs := now.UnixMilli()
+	entityIDs, err := s.client.ZRangeByScore(ctx, s.indexKey(scope), &goredis.ZRangeBy{
+		Min: "(" + strconv.FormatInt(nowMs, 10),
+		Max: "+inf",
+	}).Result()
+	if err != nil {
+		return nil, err
+	}
+	if len(entityIDs) == 0 {
+		return nil, nil
+	}
+
+	pipe := s.client.Pipeline()
+	cmds := make([]*goredis.MapStringStringCmd, len(entityIDs))
+	for i, id := range entityIDs {
+		cmds[i] = pipe.HGetAll(ctx, s.entityKey(id))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return nil, err
+	}
+
+	out := make([]opentivec.BanRecord, 0, len(entityIDs))
+	for i, id := range entityIDs {
+		fields := cmds[i].Val()
+		if len(fields) == 0 {
+			continue
+		}
+		expiresMs, _ := strconv.ParseInt(fields["expires_ms"], 10, 64)
+		if expiresMs <= nowMs {
+			continue
+		}
+		createdMs, _ := strconv.ParseInt(fields["created_ms"], 10, 64)
+		level, _ := strconv.Atoi(fields["level"])
+		var ids []opentivec.Identifier
+		_ = json.Unmarshal([]byte(fields["ids"]), &ids)
+		out = append(out, opentivec.BanRecord{
+			ID:          id,
+			Scope:       fields["scope"],
+			Host:        fields["host"],
+			Tenant:      fields["tenant"],
+			Source:      fields["source"],
+			Reason:      fields["reason"],
+			Level:       level,
+			CreatedAt:   time.UnixMilli(createdMs),
+			ExpiresAt:   time.UnixMilli(expiresMs),
+			Identifiers: ids,
+		})
+	}
+	return out, nil
+}
+
+// Link records a co-occurrence edge between a and b under owner for ttl.
+func (s *Store) Link(ctx context.Context, owner string, a, b opentivec.Identifier, ttl time.Duration, bothWays bool, now time.Time) error {
+	if s.client == nil {
+		return opentivec.ErrStoreUnavailable
+	}
+	if ttl <= 0 {
+		return nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	pipe := s.client.Pipeline()
+	add := func(from, to opentivec.Identifier) {
+		key := s.edgeKey(owner, from)
+		pipe.ZAdd(ctx, key, goredis.Z{
+			Score:  float64(now.UnixMilli()),
+			Member: to.Kind + "|" + to.Digest + "|" + to.Label,
+		})
+		pipe.ZRemRangeByRank(ctx, key, 0, -(maxEdges + 1))
+		pipe.PExpire(ctx, key, ttl)
+	}
+	add(a, b)
+	if bothWays {
+		add(b, a)
+	}
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// Linked returns identifiers that bans should spread to from ids.
+func (s *Store) Linked(ctx context.Context, owner string, ids []opentivec.Identifier, _ time.Time) ([]opentivec.Identifier, error) {
+	if s.client == nil {
+		return nil, opentivec.ErrStoreUnavailable
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	spreads := map[string][]string{
+		opentivec.KindDevice:  {opentivec.KindSubject, opentivec.KindIP},
+		opentivec.KindSubject: {opentivec.KindDevice},
+	}
+
+	pipe := s.client.Pipeline()
+	var reads []*goredis.StringSliceCmd
+	var froms []opentivec.Identifier
+	for _, id := range ids {
+		if len(spreads[id.Kind]) > 0 {
+			reads = append(reads, pipe.ZRange(ctx, s.edgeKey(owner, id), 0, -1))
+			froms = append(froms, id)
+		}
+	}
+	if len(reads) == 0 {
+		return nil, nil
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return nil, err
+	}
+
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		seen[id.Kind+":"+id.Digest] = true
+	}
+
+	var out []opentivec.Identifier
+	for i, read := range reads {
+		allowed := spreads[froms[i].Kind]
+		for _, member := range read.Val() {
+			parts := strings.SplitN(member, "|", 3)
+			if len(parts) != 3 || !slices.Contains(allowed, parts[0]) || seen[parts[0]+":"+parts[1]] {
+				continue
+			}
+			seen[parts[0]+":"+parts[1]] = true
+			out = append(out, opentivec.Identifier{
+				Kind:   parts[0],
+				Digest: parts[1],
+				Label:  parts[2],
+				Linked: true,
+			})
+		}
+	}
+	return out, nil
+}
+
+// StoreFingerprint saves a device's feature map and network observation.
+func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, deviceID string, features fingerprint.Features, network string, now time.Time) (int, error) {
+	if s.client == nil {
+		return 0, opentivec.ErrStoreUnavailable
+	}
+	if deviceDigest == "" || len(features) == 0 {
+		return 0, nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	churn := 0
+	prevFields, err := s.client.HGetAll(ctx, s.fpKey(owner, deviceDigest)).Result()
+	if err != nil {
+		return 0, err
+	}
+	if len(prevFields) > 0 {
+		delete(prevFields, "_id")
+		if fingerprint.Churned(fingerprint.Features(prevFields), features) {
+			ck := s.churnKey(owner, deviceDigest)
+			c, err := s.client.Incr(ctx, ck).Result()
+			if err != nil {
+				return 0, err
+			}
+			if err := s.client.Expire(ctx, ck, churnWindow).Err(); err != nil {
+				return 0, err
+			}
+			churn = int(c)
+		}
+	}
+
+	values := make(map[string]any, len(features)+1)
+	values["_id"] = deviceID
+	for code, digest := range features {
+		values[code] = digest
+	}
+
+	fpk := s.fpKey(owner, deviceDigest)
+	pipe := s.client.TxPipeline()
+	pipe.Del(ctx, fpk)
+	pipe.HSet(ctx, fpk, values)
+	pipe.Expire(ctx, fpk, fingerprintTTL)
+	if network != "" {
+		nk := s.netKey(owner, network)
+		pipe.ZAdd(ctx, nk, goredis.Z{Score: float64(now.UnixMilli()), Member: deviceDigest})
+		pipe.ZRemRangeByRank(ctx, nk, 0, -(maxPerNetwork + 1))
+		pipe.Expire(ctx, nk, networkTTL)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return 0, err
+	}
+	return churn, nil
+}
+
+// RecoverFingerprint searches accountDevices and recent devices on network (last 7 days)
+// for a unique match against features.
+func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features fingerprint.Features, network string, accountDevices []string, now time.Time) (opentivec.RecoverMatch, error) {
+	if s.client == nil {
+		return opentivec.RecoverMatch{}, opentivec.ErrStoreUnavailable
+	}
+	if len(features) == 0 {
+		return opentivec.RecoverMatch{}, nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	candidates := append([]string(nil), accountDevices...)
+	if network != "" {
+		since := strconv.FormatInt(now.Add(-networkTTL).UnixMilli(), 10)
+		netCandidates, err := s.client.ZRevRangeByScore(ctx, s.netKey(owner, network), &goredis.ZRangeBy{
+			Min:   since,
+			Max:   "+inf",
+			Count: maxCandidates,
+		}).Result()
+		if err != nil {
+			return opentivec.RecoverMatch{}, err
+		}
+		candidates = append(candidates, netCandidates...)
+	}
+
+	unique := make([]string, 0, min(len(candidates), maxCandidates))
+	seen := make(map[string]bool, len(candidates))
+	for _, dev := range candidates {
+		if seen[dev] || len(unique) >= maxCandidates {
+			continue
+		}
+		seen[dev] = true
+		unique = append(unique, dev)
+	}
+	if len(unique) == 0 {
+		return opentivec.RecoverMatch{}, nil
+	}
+
+	pipe := s.client.Pipeline()
+	cmds := make([]*goredis.MapStringStringCmd, len(unique))
+	for i, dev := range unique {
+		cmds[i] = pipe.HGetAll(ctx, s.fpKey(owner, dev))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return opentivec.RecoverMatch{}, err
+	}
+
+	var match opentivec.RecoverMatch
+	for i, cmd := range cmds {
+		fields, err := cmd.Result()
+		if err != nil {
+			return opentivec.RecoverMatch{}, err
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		id := fields["_id"]
+		delete(fields, "_id")
+		if id == "" || id == match.ID || !fingerprint.Same(fingerprint.Features(fields), features) {
+			continue
+		}
+		if match.ID != "" {
+			return opentivec.RecoverMatch{}, nil
+		}
+		match = opentivec.RecoverMatch{
+			ID:      id,
+			Device:  unique[i],
+			Account: slices.Contains(accountDevices, unique[i]),
+		}
+	}
+	return match, nil
+}
+
+// MarkRecovered places a recovered device identity on 7-day twin probation.
+func (s *Store) MarkRecovered(ctx context.Context, owner, deviceDigest string, issued time.Time) error {
+	if s.client == nil {
+		return opentivec.ErrStoreUnavailable
+	}
+	if deviceDigest == "" {
+		return nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	key := s.recKey(owner, deviceDigest)
+	pipe := s.client.TxPipeline()
+	pipe.Del(ctx, key)
+	pipe.HSet(ctx, key, "at", issued.Unix())
+	pipe.Expire(ctx, key, twinWatch)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// CheckTwin reports whether a token issued at issued is a twin copy handed out by recovery.
+func (s *Store) CheckTwin(ctx context.Context, owner, deviceDigest string, issued time.Time, now time.Time) (bool, error) {
+	if s.client == nil {
+		return false, opentivec.ErrStoreUnavailable
+	}
+	if deviceDigest == "" {
+		return false, nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	key := s.recKey(owner, deviceDigest)
+	fields, err := s.client.HGetAll(ctx, key).Result()
+	if err != nil {
+		return false, err
+	}
+	if fields["at"] == "" {
+		return false, nil
+	}
+	at, err := strconv.ParseInt(fields["at"], 10, 64)
+	if err != nil {
+		return false, nil
+	}
+	if !now.Before(time.Unix(at, 0).Add(twinWatch)) {
+		return false, nil
+	}
+
+	issuedSec := issued.Unix()
+	switch {
+	case issuedSec < at:
+		if fields["twin"] == "" {
+			if err := s.client.HSet(ctx, key, "twin", "1").Err(); err != nil {
+				return false, err
+			}
+		}
+		return false, nil
+	case issuedSec == at:
+		return fields["twin"] != "", nil
+	default:
+		return false, nil
+	}
+}
+
+// RecordEgressDevice records an established device using ipDigest under owner within window.
+func (s *Store) RecordEgressDevice(ctx context.Context, owner, ipDigest, deviceDigest string, window time.Duration, threshold int, now time.Time) (bool, error) {
+	if s.client == nil {
+		return false, opentivec.ErrStoreUnavailable
+	}
+	if ipDigest == "" || deviceDigest == "" || window <= 0 || threshold <= 0 {
+		return false, nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	devKey := s.egressDevKey(owner, ipDigest)
+	flagKey := s.egressBusyKey(owner, ipDigest)
+
+	pipe := s.client.TxPipeline()
+	pipe.ZAdd(ctx, devKey, goredis.Z{Score: float64(now.UnixMilli()), Member: deviceDigest})
+	pipe.ZRemRangeByScore(ctx, devKey, "-inf", strconv.FormatInt(now.Add(-window).UnixMilli(), 10))
+	pipe.ZRemRangeByRank(ctx, devKey, 0, -(maxEgressTracked + 1))
+	pipe.PExpire(ctx, devKey, window)
+	count := pipe.ZCard(ctx, devKey)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return false, err
+	}
+	if int(count.Val()) >= threshold {
+		if err := s.client.Set(ctx, flagKey, "1", window).Err(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// IsBusyEgress reports whether ipDigest is currently flagged as a busy egress under owner.
+func (s *Store) IsBusyEgress(ctx context.Context, owner, ipDigest string, _ time.Time) (bool, error) {
+	if s.client == nil {
+		return false, opentivec.ErrStoreUnavailable
+	}
+	if ipDigest == "" {
+		return false, nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	n, err := s.client.Exists(ctx, s.egressBusyKey(owner, ipDigest)).Result()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func kindRank(kind string) int {
+	switch kind {
+	case opentivec.KindSubject:
+		return 0
+	case opentivec.KindDevice:
+		return 1
+	case opentivec.KindSession:
+		return 2
+	case opentivec.KindIP:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func orderByStrength(ids []opentivec.Identifier) []opentivec.Identifier {
+	out := slices.Clone(ids)
+	slices.SortStableFunc(out, func(a, b opentivec.Identifier) int {
+		return cmp.Compare(kindRank(a.Kind), kindRank(b.Kind))
+	})
+	return out
+}
+
+func scaleTTL(ttlMs int64, level int) int64 {
+	maxMs := maxBan.Milliseconds()
+	var scaled int64
+	if ttlMs >= maxMs {
+		scaled = maxMs
+	} else if ttlMs > 0 {
+		scaled = ttlMs << min(level-1, 10)
+	}
+	return min(max(scaled, minBanMs), maxMs)
+}
+
+func mergeIdentifiers(known, ids []opentivec.Identifier) []opentivec.Identifier {
+	seen := make(map[string]bool, len(known)+len(ids))
+	out := make([]opentivec.Identifier, 0, len(known)+len(ids))
+	for _, id := range known {
+		key := id.Kind + ":" + id.Digest
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, id)
+		}
+	}
+	for _, id := range ids {
+		key := id.Kind + ":" + id.Digest
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func newID() string {
+	buf := make([]byte, 8)
+	_, _ = rand.Read(buf)
+	return hex.EncodeToString(buf)
+}

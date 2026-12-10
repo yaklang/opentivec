@@ -1,0 +1,493 @@
+package opentivec
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/yaklang/opentivec/fingerprint"
+)
+
+type linkCall struct {
+	owner    string
+	a, b     Identifier
+	ttl      time.Duration
+	bothWays bool
+}
+
+type inheritCall struct {
+	host, tenant string
+	from, to     Identifier
+}
+
+type stubStore struct {
+	hits       []Hit
+	releasedMs int64
+	lookupErr  error
+
+	putBanCalls []struct {
+		ban Ban
+		ids []Identifier
+	}
+	putBanEntityID string
+
+	linkedResult []Identifier
+	flagged      bool
+
+	liftCalls []struct {
+		scope, entityID string
+	}
+	listResult []BanRecord
+
+	linkCalls    []linkCall
+	inheritCalls []inheritCall
+
+	churnResult       int
+	storedFPs         int
+	lastStoredNetwork string
+
+	recoverResult    RecoverMatch
+	markedRecovered  []string
+	twinResult       bool
+	busyEgress       bool
+	egressCalls      int
+	lastEgressDevice string
+}
+
+func (s *stubStore) PutBan(_ context.Context, ban Ban, ids []Identifier, _ time.Time) (string, error) {
+	s.putBanCalls = append(s.putBanCalls, struct {
+		ban Ban
+		ids []Identifier
+	}{ban: ban, ids: ids})
+	if s.putBanEntityID != "" {
+		return s.putBanEntityID, nil
+	}
+	return "ent-1", nil
+}
+
+func (s *stubStore) LookupBans(_ context.Context, _, _ string, _ []Identifier, _ time.Time) ([]Hit, int64, error) {
+	return s.hits, s.releasedMs, s.lookupErr
+}
+
+func (s *stubStore) Flagged(_ context.Context, _, _ string, _ Identifier, _ time.Time) (bool, error) {
+	return s.flagged, nil
+}
+
+func (s *stubStore) InheritBan(_ context.Context, host, tenant string, from, to Identifier, _ time.Time) error {
+	s.inheritCalls = append(s.inheritCalls, inheritCall{host: host, tenant: tenant, from: from, to: to})
+	return nil
+}
+
+func (s *stubStore) LiftEntity(_ context.Context, scope, entityID string, _ time.Time) error {
+	s.liftCalls = append(s.liftCalls, struct{ scope, entityID string }{scope: scope, entityID: entityID})
+	return nil
+}
+
+func (s *stubStore) ListBans(_ context.Context, _ string, _ time.Time) ([]BanRecord, error) {
+	return s.listResult, nil
+}
+
+func (s *stubStore) Link(_ context.Context, owner string, a, b Identifier, ttl time.Duration, bothWays bool, _ time.Time) error {
+	s.linkCalls = append(s.linkCalls, linkCall{owner: owner, a: a, b: b, ttl: ttl, bothWays: bothWays})
+	return nil
+}
+
+func (s *stubStore) Linked(_ context.Context, _ string, _ []Identifier, _ time.Time) ([]Identifier, error) {
+	return s.linkedResult, nil
+}
+
+func (s *stubStore) StoreFingerprint(_ context.Context, _, _, _ string, _ fingerprint.Features, network string, _ time.Time) (int, error) {
+	s.storedFPs++
+	s.lastStoredNetwork = network
+	return s.churnResult, nil
+}
+
+func (s *stubStore) RecoverFingerprint(_ context.Context, _ string, _ fingerprint.Features, _ string, _ []string, _ time.Time) (RecoverMatch, error) {
+	return s.recoverResult, nil
+}
+
+func (s *stubStore) MarkRecovered(_ context.Context, _, deviceDigest string, _ time.Time) error {
+	s.markedRecovered = append(s.markedRecovered, deviceDigest)
+	return nil
+}
+
+func (s *stubStore) CheckTwin(_ context.Context, _, _ string, _, _ time.Time) (bool, error) {
+	return s.twinResult, nil
+}
+
+func (s *stubStore) RecordEgressDevice(_ context.Context, _, _, deviceDigest string, _ time.Duration, _ int, _ time.Time) (bool, error) {
+	s.egressCalls++
+	s.lastEgressDevice = deviceDigest
+	return s.busyEgress, nil
+}
+
+func (s *stubStore) IsBusyEgress(_ context.Context, _, _ string, _ time.Time) (bool, error) {
+	return s.busyEgress, nil
+}
+
+func TestNewEngineValidation(t *testing.T) {
+	if _, err := NewEngine(Config{Secret: "s"}); err != ErrStoreUnavailable {
+		t.Fatalf("expected ErrStoreUnavailable, got %v", err)
+	}
+	if _, err := NewEngine(Config{Store: &stubStore{}}); err == nil {
+		t.Fatal("expected error when secret is empty")
+	}
+	eng, err := NewEngine(Config{Secret: "s", Store: &stubStore{}})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !eng.LocalCopyEnabled() {
+		t.Fatal("expected LocalCopyEnabled default true")
+	}
+}
+
+func TestEvaluateIdentifiersSharedNetworkAndObservations(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	st := &stubStore{}
+	eng, err := NewEngine(Config{
+		Secret:           "secret",
+		Store:            st,
+		SharedCIDRs:      []string{"198.51.100.0/24"},
+		SubjectResolver:  func(r *http.Request) string { return r.Header.Get("X-Sub") },
+		SessionResolver:  func(r *http.Request) string { return r.Header.Get("X-Sess") },
+		ClientIPResolver: func(r *http.Request) string { return r.Header.Get("X-IP") },
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	devID := NewDeviceID()
+	// Issued 2 hours ago so it counts as established.
+	tok := SealDeviceToken("secret", "app.example.com", devID, now.Add(-2*time.Hour).Add(DefaultDeviceLifetime))
+
+	req := httptest.NewRequest(http.MethodGet, "http://app.example.com/", nil)
+	req.Header.Set("X-Sub", "alice")
+	req.Header.Set("X-Sess", "sess-1")
+	req.Header.Set("X-IP", "203.0.113.10")
+	req.AddCookie(&http.Cookie{Name: DefaultDeviceCookieName, Value: tok})
+
+	dec, err := eng.Evaluate(httptest.NewRecorder(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dec.Allowed || dec.SharedNetwork || dec.DeviceID != devID || dec.Subject != "alice" || dec.SessionID != "sess-1" {
+		t.Fatalf("unexpected decision: %+v", dec)
+	}
+	if len(dec.Identifiers) != 4 || dec.Identifiers[0].Kind != KindSubject || dec.Identifiers[1].Kind != KindDevice ||
+		dec.Identifiers[2].Kind != KindSession || dec.Identifiers[3].Kind != KindIP {
+		t.Fatalf("unexpected identifier ordering: %+v", dec.Identifiers)
+	}
+	if len(st.linkCalls) != 2 {
+		t.Fatalf("expected 2 link calls (device<->subject, device->ip), got %d", len(st.linkCalls))
+	}
+	if !st.linkCalls[0].bothWays || st.linkCalls[0].ttl != 30*24*time.Hour {
+		t.Fatalf("unexpected subject link: %+v", st.linkCalls[0])
+	}
+	if st.linkCalls[1].bothWays || st.linkCalls[1].ttl != 7*24*time.Hour {
+		t.Fatalf("unexpected ip link: %+v", st.linkCalls[1])
+	}
+	if st.egressCalls != 1 {
+		t.Fatalf("expected 1 egress call, got %d", st.egressCalls)
+	}
+
+	// Second request within the hour should be deduped.
+	if _, err := eng.Evaluate(httptest.NewRecorder(), req); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.linkCalls) != 2 || st.egressCalls != 1 {
+		t.Fatalf("expected hourly dedup, got links=%d egress=%d", len(st.linkCalls), st.egressCalls)
+	}
+
+	// Advance past 1 hour: should record again.
+	now = now.Add(61 * time.Minute)
+	if _, err := eng.Evaluate(httptest.NewRecorder(), req); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.linkCalls) != 4 || st.egressCalls != 2 {
+		t.Fatalf("expected fresh recording after 1h, got links=%d egress=%d", len(st.linkCalls), st.egressCalls)
+	}
+
+	// Shared network classifications: CGNAT, private, configured CIDR.
+	cases := []struct {
+		ip     string
+		reason string
+	}{
+		{"100.64.1.2", SharedReasonCGNAT},
+		{"10.0.0.5", SharedReasonPrivate},
+		{"198.51.100.42", SharedReasonConfiguredCIDR},
+	}
+	for _, tc := range cases {
+		r := httptest.NewRequest(http.MethodGet, "http://app.example.com/", nil)
+		r.Header.Set("X-IP", tc.ip)
+		d, err := eng.Evaluate(httptest.NewRecorder(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !d.SharedNetwork || d.SharedReason != tc.reason {
+			t.Errorf("ip=%s: got SharedNetwork=%v reason=%q, want true/%q", tc.ip, d.SharedNetwork, d.SharedReason, tc.reason)
+		}
+	}
+}
+
+func TestEvaluateTwinSplitOnBan(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	st := &stubStore{
+		hits:       []Hit{{Entity: "ent-ban", Source: "waf", Left: time.Hour, Created: now.Add(-time.Minute), MatchedKind: KindDevice}},
+		twinResult: true,
+	}
+	eng, err := NewEngine(Config{
+		Secret: "secret",
+		Store:  st,
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldDev := NewDeviceID()
+	tok := SealDeviceToken("secret", "example.com", oldDev, now.Add(-10*time.Minute).Add(DefaultDeviceLifetime))
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.AddCookie(&http.Cookie{Name: DefaultDeviceCookieName, Value: tok})
+	rec := httptest.NewRecorder()
+
+	dec, err := eng.Evaluate(rec, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec.Allowed {
+		t.Fatal("expected request to be blocked")
+	}
+	if !dec.TwinSplit || dec.DeviceID == "" || dec.DeviceID == oldDev {
+		t.Fatalf("expected twin split with new deviceID, got %+v", dec)
+	}
+	if len(st.inheritCalls) != 1 {
+		t.Fatalf("expected 1 InheritBan call, got %d", len(st.inheritCalls))
+	}
+	if len(rec.Result().Cookies()) != 1 {
+		t.Fatalf("expected new device cookie to be set, got %d", len(rec.Result().Cookies()))
+	}
+}
+
+func TestEvaluateBusyEgressSparing(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	banCreated := now.Add(-10 * time.Minute)
+	st := &stubStore{
+		busyEgress: true,
+		hits:       []Hit{{Entity: "ent-ip", Source: "rate", Left: time.Hour, Created: banCreated, MatchedKind: KindIP}},
+	}
+	eng, err := NewEngine(Config{
+		Secret:           "secret",
+		Store:            st,
+		ClientIPResolver: func(r *http.Request) string { return "203.0.113.50" },
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Established device issued 2h ago (before ban) -> spared!
+	establishedID := NewDeviceID()
+	establishedTok := SealDeviceToken("secret", "example.com", establishedID, now.Add(-2*time.Hour).Add(DefaultDeviceLifetime))
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.AddCookie(&http.Cookie{Name: DefaultDeviceCookieName, Value: establishedTok})
+	dec, err := eng.Evaluate(httptest.NewRecorder(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dec.Allowed || !dec.BusyEgress {
+		t.Fatalf("expected established device to be spared on busy egress, got %+v", dec)
+	}
+
+	// Fresh device issued 5m ago (under 1h age and after ban) -> blocked!
+	freshID := NewDeviceID()
+	freshTok := SealDeviceToken("secret", "example.com", freshID, now.Add(-5*time.Minute).Add(DefaultDeviceLifetime))
+	reqFresh := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	reqFresh.AddCookie(&http.Cookie{Name: DefaultDeviceCookieName, Value: freshTok})
+	decFresh, err := eng.Evaluate(httptest.NewRecorder(), reqFresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decFresh.Allowed {
+		t.Fatal("expected fresh device on busy egress to remain blocked")
+	}
+
+	// Established device matched by KindDevice (not IP-only) -> blocked!
+	st.hits = []Hit{{Entity: "ent-dev", Source: "waf", Left: time.Hour, Created: banCreated, MatchedKind: KindDevice}}
+	decDev, err := eng.Evaluate(httptest.NewRecorder(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decDev.Allowed {
+		t.Fatal("expected device-matched ban not to be spared")
+	}
+}
+
+func TestBanVisitorAndBusyEgressKeepsIP(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	st := &stubStore{
+		busyEgress:   true,
+		linkedResult: []Identifier{{Kind: KindSubject, Digest: "linked-sub", Label: "linked-s"}},
+	}
+	eng, err := NewEngine(Config{
+		Secret:           "secret",
+		Store:            st,
+		ClientIPResolver: func(r *http.Request) string { return "203.0.113.50" },
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	devID := NewDeviceID()
+	tok := SealDeviceToken("secret", "example.com", devID, now.Add(DefaultDeviceLifetime))
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/login", nil)
+	req.AddCookie(&http.Cookie{Name: DefaultDeviceCookieName, Value: tok})
+
+	entID, err := eng.BanVisitor(context.Background(), req, "waf", "sqli", 2*time.Hour)
+	if err != nil || entID != "ent-1" {
+		t.Fatalf("BanVisitor failed: ent=%q err=%v", entID, err)
+	}
+	if len(st.putBanCalls) != 1 {
+		t.Fatalf("expected 1 PutBan call, got %d", len(st.putBanCalls))
+	}
+	ids := st.putBanCalls[0].ids
+	var sawDevice, sawIP, sawLinked bool
+	for _, id := range ids {
+		switch id.Kind {
+		case KindDevice:
+			sawDevice = true
+			if id.TTLMs != (2 * time.Hour).Milliseconds() {
+				t.Errorf("unexpected device TTLMs: %d", id.TTLMs)
+			}
+		case KindIP:
+			sawIP = true
+			if id.TTLMs != time.Hour.Milliseconds() {
+				t.Errorf("expected IP half TTL (1h), got %dms", id.TTLMs)
+			}
+		case KindSubject:
+			sawLinked = id.Linked
+		}
+	}
+	if !sawDevice || !sawIP || !sawLinked {
+		t.Fatalf("expected device, busy-egress IP, and linked subject in ban IDs: %+v", ids)
+	}
+
+	// Lift & List delegation
+	if err := eng.LiftEntity(context.Background(), "example.com", "ent-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.liftCalls) != 1 || st.liftCalls[0].entityID != "ent-1" {
+		t.Fatalf("unexpected lift calls: %+v", st.liftCalls)
+	}
+	st.listResult = []BanRecord{{ID: "ent-1"}}
+	list, err := eng.ListBans(context.Background(), "example.com")
+	if err != nil || len(list) != 1 {
+		t.Fatalf("unexpected ListBans result: %+v err=%v", list, err)
+	}
+}
+
+func TestEnsureDevicePriorityAndRecovery(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	st := &stubStore{}
+	eng, err := NewEngine(Config{
+		Secret:           "secret",
+		Store:            st,
+		CookieDomains:    []string{"example.com"},
+		ClientIPResolver: func(r *http.Request) string { return "203.0.113.10" },
+		Now:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Existing host-scoped cookie is reissued under newly configured parent domain.
+	devID := NewDeviceID()
+	hostTok := SealDeviceToken("secret", "app.example.com", devID, now.Add(DefaultDeviceLifetime))
+	req := httptest.NewRequest(http.MethodPost, "https://app.example.com/otv/report", nil)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.AddCookie(&http.Cookie{Name: DefaultDeviceCookieName, Value: hostTok})
+	rec := httptest.NewRecorder()
+
+	tok, gotID := eng.EnsureDevice(rec, req, "", nil)
+	if gotID != devID || tok == hostTok {
+		t.Fatalf("expected reissue under parent domain, got id=%q sameTok=%v", gotID, tok == hostTok)
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Domain != "example.com" || !cookies[0].Secure || !cookies[0].HttpOnly {
+		t.Fatalf("unexpected reissued cookie: %+v", cookies)
+	}
+
+	// 2. Restore token restores cookie when cookie is missing.
+	reqRestore := httptest.NewRequest(http.MethodPost, "http://app.example.com/otv/report", nil)
+	recRestore := httptest.NewRecorder()
+	restoredTok, restoredID := eng.EnsureDevice(recRestore, reqRestore, tok, nil)
+	if restoredID != devID || restoredTok != tok {
+		t.Fatalf("expected restore token to be preserved, got id=%q tok=%q", restoredID, restoredTok)
+	}
+
+	// 3. Network-only fingerprint recovery requires Flagged=true.
+	recoveredID := NewDeviceID()
+	st.recoverResult = RecoverMatch{ID: recoveredID, Device: IdentityDigest("secret", KindDevice, recoveredID), Account: false}
+	st.flagged = false
+	feats := fingerprint.Features{"gl": "1111111111111111"}
+
+	reqNoFlag := httptest.NewRequest(http.MethodPost, "http://app.example.com/otv/report", nil)
+	_, idNoFlag := eng.EnsureDevice(httptest.NewRecorder(), reqNoFlag, "", feats)
+	if idNoFlag == recoveredID || len(idNoFlag) != 64 {
+		t.Fatalf("unflagged network-only match must not recover, got %q", idNoFlag)
+	}
+
+	st.flagged = true
+	reqFlag := httptest.NewRequest(http.MethodPost, "http://app.example.com/otv/report", nil)
+	_, idFlag := eng.EnsureDevice(httptest.NewRecorder(), reqFlag, "", feats)
+	if idFlag != recoveredID {
+		t.Fatalf("expected flagged network recovery to return %q, got %q", recoveredID, idFlag)
+	}
+	if len(st.markedRecovered) != 1 {
+		t.Fatalf("expected MarkRecovered to be called, got %d", len(st.markedRecovered))
+	}
+}
+
+func TestRecordFingerprintAndReportSignal(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	st := &stubStore{churnResult: 3}
+	var signals []Signal
+	eng, err := NewEngine(Config{
+		Secret:           "secret",
+		Store:            st,
+		ChurnLimit:       3,
+		ClientIPResolver: func(r *http.Request) string { return "203.0.113.10" },
+		SignalHandler: func(_ context.Context, _ *http.Request, sig Signal) {
+			signals = append(signals, sig)
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", nil)
+	churn, err := eng.RecordFingerprint(context.Background(), req, NewDeviceID(), fingerprint.Features{"gl": "aaaaaaaaaaaaaaaa"})
+	if err != nil || churn != 3 {
+		t.Fatalf("RecordFingerprint got churn=%d err=%v", churn, err)
+	}
+	if st.lastStoredNetwork != "203.0.113.0" {
+		t.Fatalf("expected recovery network 203.0.113.0, got %q", st.lastStoredNetwork)
+	}
+	if len(signals) != 1 || signals[0].Name != SignalFingerprintChurn || signals[0].Count != 3 {
+		t.Fatalf("expected fingerprint_churn signal, got %+v", signals)
+	}
+
+	if !eng.ReportSignal(context.Background(), req, SignalCanvasNoise, map[string]string{"src": "2d"}) {
+		t.Fatal("expected canvas_noise to be accepted")
+	}
+	if eng.ReportSignal(context.Background(), req, "unknown_action", nil) {
+		t.Fatal("expected unknown_action to be rejected")
+	}
+	if len(signals) != 2 || signals[1].Name != SignalCanvasNoise {
+		t.Fatalf("expected canvas_noise signal, got %+v", signals)
+	}
+}

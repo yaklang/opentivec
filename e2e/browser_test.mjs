@@ -1,0 +1,454 @@
+// Real Chromium E2E suite for OpenTIVec.
+//
+// Usage:
+//   OTV_BASE_URL=http://127.0.0.1:18080 node e2e/browser_test.mjs
+//
+// Expected Go test server endpoints at OTV_BASE_URL:
+//   GET  /                 -> HTML page loading <script src="/otv/collector.js"></script> (403 when banned)
+//   GET  /otv/collector.js -> Collector script with __OTV_REPORT_ENDPOINT__ substituted
+//   POST /otv/report       -> Accepts {"type":"finger"|"abnormal",...}, returns {"d":"<token>"} & sets otv_device cookie
+//   POST /admin/ban        -> JSON {"device_id","ip","host","reason","ttl_seconds"} -> JSON {"entity_id"}
+//   POST /admin/lift       -> JSON {"entity_id","host"} -> 200 OK
+
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+const { chromium } = createRequire(import.meta.url)("playwright");
+
+const BASE_URL = (process.env.OTV_BASE_URL || "http://127.0.0.1:18080").replace(/\/+$/, "");
+const ORIGIN = new URL(BASE_URL).origin;
+const HOST = new URL(BASE_URL).host;
+
+const UA = {
+  Win32:
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  MacIntel:
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Linux x86_64":
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+};
+
+const BASE_PROFILE = {
+  hc: 8,
+  dm: 8,
+  platform: "Linux x86_64",
+  gl: {
+    vendor: "Google Inc. (Intel)",
+    renderer: "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620, OpenGL 4.6)",
+    maxTexture: 16384,
+  },
+  viewport: { width: 1366, height: 768 },
+  screen: { width: 1920, height: 1080 },
+  dpr: 1,
+  locale: "zh-CN",
+  timezone: "Asia/Shanghai",
+  variant: 0,
+};
+
+// Distinct hardware profile differing across weight-3 features (CPU, memory, platform, GPU, fonts, codecs, Math).
+function hardwareProfile(n, extra = {}) {
+  return {
+    ...BASE_PROFILE,
+    hc: 2 + 2 * n,
+    dm: [2, 4, 8, 16, 32][n % 5],
+    platform: n % 2 ? "Win32" : "Linux x86_64",
+    gl: {
+      vendor: `Vendor ${n}`,
+      renderer: `ANGLE (Model ${n} GPU, Direct3D11 vs_5_0 ps_5_0)`,
+      maxTexture: 4096 * (1 + (n % 4)),
+    },
+    variant: n,
+    ...extra,
+  };
+}
+
+function initScript(profile) {
+  return `(() => {
+    const p = ${JSON.stringify(profile)};
+    const def = (obj, key, value) => {
+      try { Object.defineProperty(obj, key, { get: () => value, configurable: true }); } catch (_) {}
+    };
+    def(Navigator.prototype, "webdriver", false);
+    if (p.hc) def(Navigator.prototype, "hardwareConcurrency", p.hc);
+    if (p.dm) def(Navigator.prototype, "deviceMemory", p.dm);
+    if (p.platform) def(Navigator.prototype, "platform", p.platform);
+    if (p.gl) {
+      for (const proto of [window.WebGLRenderingContext, window.WebGL2RenderingContext]
+        .filter(Boolean)
+        .map((c) => c.prototype)) {
+        const original = proto.getParameter;
+        proto.getParameter = function (name) {
+          if (name === 37445) return p.gl.vendor;
+          if (name === 37446) return p.gl.renderer;
+          if (name === 3379 && p.gl.maxTexture) return p.gl.maxTexture;
+          return original.call(this, name);
+        };
+      }
+    }
+    if (p.variant) {
+      const measure = CanvasRenderingContext2D.prototype.measureText;
+      CanvasRenderingContext2D.prototype.measureText = function (text) {
+        const m = measure.call(this, text);
+        const font = (this.font.match(/"([^"]+)"/) || [])[1];
+        if (font && font.length % 5 === p.variant % 5) return { width: m.width + 1.5 };
+        return m;
+      };
+      const canPlay = HTMLMediaElement.prototype.canPlayType;
+      HTMLMediaElement.prototype.canPlayType = function (type) {
+        return type.length % 3 === p.variant % 3 ? "probably" : canPlay.call(this, type);
+      };
+      const cbrt = Math.cbrt;
+      Math.cbrt = function (x) { return cbrt(x) + p.variant * 1e-13; };
+    }
+  })();`;
+}
+
+function deviceIdOf(token) {
+  if (!token) return "";
+  try {
+    const payload = Buffer.from(token.split(".")[0], "base64url").toString("utf8");
+    return payload.split(".")[0] || "";
+  } catch (_) {
+    return "";
+  }
+}
+
+async function createMachine(browser, profile) {
+  const context = await browser.newContext({
+    viewport: profile.viewport,
+    screen: profile.screen,
+    deviceScaleFactor: profile.dpr,
+    locale: profile.locale,
+    timezoneId: profile.timezone,
+    userAgent: profile.ua || UA[profile.platform] || UA["Linux x86_64"],
+  });
+  await context.addInitScript(initScript(profile));
+  return { context, profile };
+}
+
+async function cookieToken(machine) {
+  const cookies = await machine.context.cookies(ORIGIN);
+  const found = cookies.find((c) => c.name === "otv_device");
+  return found ? found.value : "";
+}
+
+async function readClientStorage(page) {
+  return page.evaluate(async () => {
+    let local = "";
+    try {
+      local = localStorage.getItem("_otv_k") || "";
+    } catch (_) {}
+    const idb = await new Promise((resolve) => {
+      try {
+        const open = indexedDB.open("_otv_s", 1);
+        open.onupgradeneeded = () => {
+          if (!open.result.objectStoreNames.contains("k")) open.result.createObjectStore("k");
+        };
+        open.onerror = () => resolve("");
+        open.onsuccess = () => {
+          try {
+            const tx = open.result.transaction("k", "readonly");
+            const req = tx.objectStore("k").get("d");
+            tx.oncomplete = () => {
+              open.result.close();
+              resolve(typeof req.result === "string" ? req.result : "");
+            };
+            tx.onerror = tx.onabort = () => {
+              open.result.close();
+              resolve("");
+            };
+          } catch (_) {
+            open.result.close();
+            resolve("");
+          }
+        };
+      } catch (_) {
+        resolve("");
+      }
+      setTimeout(() => resolve(""), 1500);
+    });
+    return { local, idb };
+  });
+}
+
+// Visits "/" with X-Forwarded-For set to ip, waits for /otv/report to complete, and returns device & storage state.
+async function visit(machine, ip) {
+  await machine.context.setExtraHTTPHeaders({ "X-Forwarded-For": ip });
+  const page = await machine.context.newPage();
+  let restoreSent = false;
+  let features = [];
+
+  page.on("request", (req) => {
+    if (!req.url().includes("/otv/report") || req.method() !== "POST") return;
+    try {
+      const body = JSON.parse(req.postData() || "{}");
+      if (body.type === "finger") {
+        restoreSent = Boolean(body.data && body.data.restore);
+        features = ((body.data && body.data.f) || "")
+          .split(",")
+          .filter(Boolean)
+          .map((item) => item.split(":")[0]);
+      }
+    } catch (_) {}
+  });
+
+  const reportDone = page
+    .waitForResponse(
+      (res) =>
+        res.url().includes("/otv/report") &&
+        (res.request().postData() || "").includes('"type":"finger"'),
+      { timeout: 10000 }
+    )
+    .catch(() => null);
+
+  const response = await page.goto(`${BASE_URL}/`, { waitUntil: "load" });
+  const reportRes = await reportDone;
+  // Wait briefly for collector.js to finish writing localStorage + IndexedDB after the response.
+  await page.waitForTimeout(300);
+
+  const storage = await readClientStorage(page);
+  await page.close();
+
+  const token = await cookieToken(machine);
+  return {
+    status: response ? response.status() : 0,
+    reportStatus: reportRes ? reportRes.status() : 0,
+    token,
+    deviceId: deviceIdOf(token),
+    restoreSent,
+    features,
+    storage,
+  };
+}
+
+// Lightweight probe to check allow/block status without waiting for collector execution.
+async function probe(machine, ip) {
+  await machine.context.setExtraHTTPHeaders({ "X-Forwarded-For": ip });
+  const page = await machine.context.newPage();
+  const response = await page.goto(`${BASE_URL}/`, { waitUntil: "commit" });
+  const status = response ? response.status() : 0;
+  await page.close();
+  const token = await cookieToken(machine);
+  return { status, blocked: status === 403, token, deviceId: deviceIdOf(token) };
+}
+
+async function adminBan({ deviceId, ip, reason = "e2e-test", ttlSeconds = 3600 }) {
+  const res = await fetch(`${BASE_URL}/admin/ban`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      device_id: deviceId,
+      ip,
+      host: HOST,
+      reason,
+      ttl_seconds: ttlSeconds,
+    }),
+  });
+  assert.equal(res.ok, true, `/admin/ban failed with status ${res.status}`);
+  const body = await res.json();
+  return body.entity_id || body.id || "";
+}
+
+async function adminLift(entityId) {
+  const res = await fetch(`${BASE_URL}/admin/lift`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ entity_id: entityId, host: HOST }),
+  });
+  assert.equal(res.ok, true, `/admin/lift failed with status ${res.status}`);
+}
+
+const results = [];
+async function runCase(name, fn) {
+  try {
+    await fn();
+    results.push({ name, pass: true });
+    console.log(`PASS  ${name}`);
+  } catch (err) {
+    results.push({ name, pass: false, error: err });
+    console.error(`FAIL  ${name}\n      ${err && err.stack ? err.stack : err}`);
+  }
+}
+
+async function main() {
+  const browser = await chromium.launch({
+    args: [
+      `--unsafely-treat-insecure-origin-as-secure=${ORIGIN}`,
+      "--enable-unsafe-swiftshader",
+    ],
+  });
+
+  try {
+    // 1. Device issuance + multi-storage persistence
+    await runCase("1. Device issuance and multi-storage persistence", async () => {
+      const m = await createMachine(browser, hardwareProfile(1));
+      try {
+        const first = await visit(m, "198.51.100.10");
+        assert.equal(first.status, 200);
+        assert.ok(first.deviceId.length === 64, "expected 64-hex device ID");
+        assert.ok(first.features.length >= 10, "expected >= 10 reported features");
+        assert.equal(first.storage.local, first.token, "localStorage _otv_k should match cookie token");
+        assert.equal(first.storage.idb, first.token, "IndexedDB _otv_s should match cookie token");
+
+        const second = await visit(m, "198.51.100.10");
+        assert.equal(second.deviceId, first.deviceId, "revisit should keep the same device ID");
+      } finally {
+        await m.context.close();
+      }
+    });
+
+    // 2. Cookie cleared -> restored from localStorage and from IndexedDB
+    await runCase("2. Cookie cleared restores same device ID from localStorage and IndexedDB", async () => {
+      const m = await createMachine(browser, hardwareProfile(2));
+      try {
+        const base = await visit(m, "198.51.100.20");
+        assert.ok(base.deviceId);
+
+        // 2a: Clear cookie only -> restore from localStorage
+        await m.context.clearCookies();
+        const fromLocal = await visit(m, "198.51.100.20");
+        assert.equal(fromLocal.restoreSent, true, "expected restore token from localStorage");
+        assert.equal(fromLocal.deviceId, base.deviceId, "device ID should be restored from localStorage");
+
+        // 2b: Clear cookie + localStorage -> restore from IndexedDB
+        await m.context.clearCookies();
+        const page = await m.context.newPage();
+        await page.goto(`${BASE_URL}/`, { waitUntil: "commit" });
+        await page.evaluate(() => localStorage.removeItem("_otv_k"));
+        await page.close();
+
+        const fromIDB = await visit(m, "198.51.100.20");
+        assert.equal(fromIDB.restoreSent, true, "expected restore token from IndexedDB");
+        assert.equal(fromIDB.deviceId, base.deviceId, "device ID should be restored from IndexedDB");
+      } finally {
+        await m.context.close();
+      }
+    });
+
+    // 3. Banned device clears ALL storage -> recovered via 24-feature fingerprint on same /24 -> still blocked
+    let bannedNetDeviceId = "";
+    await runCase("3. Banned device clears all storage and is recovered via fingerprint on same /24", async () => {
+      const profile = hardwareProfile(3);
+      const m = await createMachine(browser, profile);
+      const original = await visit(m, "198.51.101.10");
+      assert.ok(original.deviceId);
+      bannedNetDeviceId = original.deviceId;
+      await adminBan({ deviceId: original.deviceId, ip: "198.51.101.10", reason: "e2e-case3" });
+      await m.context.close();
+
+      // Fresh browser context = all storage cleared, same hardware on same /24
+      const fresh = await createMachine(browser, profile);
+      try {
+        const recovered = await visit(fresh, "198.51.101.77");
+        assert.equal(recovered.restoreSent, false, "fresh context should have no local restore token");
+        assert.equal(recovered.deviceId, original.deviceId, "should recover banned device ID via fingerprint");
+
+        const check = await probe(fresh, "198.51.101.77");
+        assert.equal(check.blocked, true, "recovered banned device must be blocked (403)");
+      } finally {
+        await fresh.context.close();
+      }
+    });
+
+    // 4. Different hardware on same /24 -> NOT mis-recovered -> allowed
+    await runCase("4. Different hardware on same /24 is not mis-recovered and stays allowed", async () => {
+      const other = await createMachine(browser, hardwareProfile(4));
+      try {
+        const res = await visit(other, "198.51.101.88");
+        assert.equal(res.status, 200);
+        assert.ok(res.deviceId);
+        assert.notEqual(res.deviceId, bannedNetDeviceId, "different hardware must not inherit banned device ID");
+
+        const check = await probe(other, "198.51.101.88");
+        assert.equal(check.blocked, false, "different hardware on same /24 must remain allowed");
+      } finally {
+        await other.context.close();
+      }
+    });
+
+    // 5. Monitor/DPR/language drift -> still recognized as same machine
+    await runCase("5. Monitor, DPR, and language drift still recognizes same machine", async () => {
+      const baseProfile = hardwareProfile(5);
+      const m = await createMachine(browser, baseProfile);
+      const original = await visit(m, "198.51.102.10");
+      assert.ok(original.deviceId);
+      await adminBan({ deviceId: original.deviceId, ip: "198.51.102.10", reason: "e2e-case5" });
+      await m.context.close();
+
+      // Changing screen, avail, DPR, and locale drifts 6-8/49 weight (similarity ~0.84-0.88 >= 0.82).
+      const driftedProfile = {
+        ...baseProfile,
+        viewport: { width: 1280, height: 720 },
+        screen: { width: 2560, height: 1440 },
+        dpr: 1.5,
+        locale: "en-US",
+      };
+      const drifted = await createMachine(browser, driftedProfile);
+      try {
+        const res = await visit(drifted, "198.51.102.20");
+        assert.equal(res.deviceId, original.deviceId, "drifted monitor/DPR/locale should still match same machine");
+        const check = await probe(drifted, "198.51.102.20");
+        assert.equal(check.blocked, true, "drifted banned machine should remain blocked");
+      } finally {
+        await drifted.context.close();
+      }
+    });
+
+    // 6. Twin split: same-image machine recovers banned ID, original replays older token -> split inherits ban
+    await runCase("6. Twin split issues new ID inheriting remaining ban and separates on lift", async () => {
+      const profile = hardwareProfile(6);
+      const original = await createMachine(browser, profile);
+      const twin = await createMachine(browser, profile);
+      try {
+        const origVisit = await visit(original, "198.51.103.10");
+        assert.ok(origVisit.deviceId);
+        const entityId = await adminBan({
+          deviceId: origVisit.deviceId,
+          ip: "198.51.103.10",
+          reason: "e2e-case6-twin",
+        });
+        assert.ok(entityId, "expected entity_id from /admin/ban");
+
+        // Twin (same image, no storage) recovers the banned device ID on the same /24.
+        const twinVisit = await visit(twin, "198.51.103.11");
+        assert.equal(twinVisit.deviceId, origVisit.deviceId, "twin should initially recover banned device ID");
+        const twinBefore = await probe(twin, "198.51.103.11");
+        assert.equal(twinBefore.blocked, true, "twin should be blocked before split");
+
+        // Original browser shows up again with its older token -> triggers twin detection.
+        const origReplay = await probe(original, "198.51.103.10");
+        assert.equal(origReplay.blocked, true, "original browser should stay blocked");
+
+        // Twin visits again -> split into a brand-new device ID that inherits remaining ban.
+        const twinSplit = await probe(twin, "198.51.103.11");
+        assert.equal(twinSplit.blocked, true, "twin must remain blocked during split");
+        assert.ok(twinSplit.deviceId, "twin should receive a new device ID");
+        assert.notEqual(twinSplit.deviceId, origVisit.deviceId, "twin split must issue a distinct device ID");
+
+        const twinAfterSplit = await probe(twin, "198.51.103.11");
+        assert.equal(twinAfterSplit.blocked, true, "twin's new device ID must inherit remaining ban");
+
+        // After lifting the ban, both machines are allowed with independent device IDs.
+        await adminLift(entityId);
+        const twinFree = await probe(twin, "198.51.103.11");
+        const origFree = await probe(original, "198.51.103.12");
+        assert.equal(twinFree.blocked, false, "twin should be allowed after lift");
+        assert.equal(origFree.blocked, false, "original should be allowed after lift");
+        assert.notEqual(twinFree.deviceId, origFree.deviceId, "devices must remain distinct after lift");
+      } finally {
+        await original.context.close();
+        await twin.context.close();
+      }
+    });
+  } finally {
+    await browser.close();
+  }
+
+  const failed = results.filter((r) => !r.pass);
+  console.log(`\nTotal: ${results.length}, Passed: ${results.length - failed.length}, Failed: ${failed.length}`);
+  if (failed.length > 0) process.exit(1);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -1,0 +1,253 @@
+package middleware
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/fingerprint"
+	"github.com/yaklang/opentivec/web"
+)
+
+type testStore struct {
+	hits          []opentivec.Hit
+	storedFPs     int
+	churn         int
+	busyEgress    bool
+	recoverMatch  opentivec.RecoverMatch
+	flagged       bool
+	twin          bool
+}
+
+func (s *testStore) PutBan(_ context.Context, _ opentivec.Ban, _ []opentivec.Identifier, _ time.Time) (string, error) {
+	return "ent-1", nil
+}
+func (s *testStore) LookupBans(_ context.Context, _, _ string, _ []opentivec.Identifier, _ time.Time) ([]opentivec.Hit, int64, error) {
+	return s.hits, 0, nil
+}
+func (s *testStore) Flagged(_ context.Context, _, _ string, _ opentivec.Identifier, _ time.Time) (bool, error) {
+	return s.flagged, nil
+}
+func (s *testStore) InheritBan(_ context.Context, _, _ string, _, _ opentivec.Identifier, _ time.Time) error {
+	return nil
+}
+func (s *testStore) LiftEntity(_ context.Context, _, _ string, _ time.Time) error { return nil }
+func (s *testStore) ListBans(_ context.Context, _ string, _ time.Time) ([]opentivec.BanRecord, error) {
+	return nil, nil
+}
+func (s *testStore) Link(_ context.Context, _ string, _, _ opentivec.Identifier, _ time.Duration, _ bool, _ time.Time) error {
+	return nil
+}
+func (s *testStore) Linked(_ context.Context, _ string, _ []opentivec.Identifier, _ time.Time) ([]opentivec.Identifier, error) {
+	return nil, nil
+}
+func (s *testStore) StoreFingerprint(_ context.Context, _, _, _ string, _ fingerprint.Features, _ string, _ time.Time) (int, error) {
+	s.storedFPs++
+	return s.churn, nil
+}
+func (s *testStore) RecoverFingerprint(_ context.Context, _ string, _ fingerprint.Features, _ string, _ []string, _ time.Time) (opentivec.RecoverMatch, error) {
+	return s.recoverMatch, nil
+}
+func (s *testStore) MarkRecovered(_ context.Context, _, _ string, _ time.Time) error { return nil }
+func (s *testStore) CheckTwin(_ context.Context, _, _ string, _, _ time.Time) (bool, error) {
+	return s.twin, nil
+}
+func (s *testStore) RecordEgressDevice(_ context.Context, _, _, _ string, _ time.Duration, _ int, _ time.Time) (bool, error) {
+	return s.busyEgress, nil
+}
+func (s *testStore) IsBusyEgress(_ context.Context, _, _ string, _ time.Time) (bool, error) {
+	return s.busyEgress, nil
+}
+
+func TestMiddlewareAllowAndBlock(t *testing.T) {
+	st := &testStore{}
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret",
+		Store:  st,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(eng)
+
+	var gotDecision opentivec.Decision
+	var hasDecision bool
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotDecision, hasDecision = DecisionFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// Allowed request
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/hello", nil)
+	h.Middleware(next).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !hasDecision || !gotDecision.Allowed {
+		t.Fatalf("expected 200 with Allowed decision, got code=%d has=%v dec=%+v", rec.Code, hasDecision, gotDecision)
+	}
+
+	// Blocked request (default 403 JSON)
+	st.hits = []opentivec.Hit{{Entity: "ent-1", Source: "waf", Left: time.Hour, MatchedKind: opentivec.KindIP}}
+	recBlocked := httptest.NewRecorder()
+	h.Middleware(next).ServeHTTP(recBlocked, req)
+	if recBlocked.Code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d", recBlocked.Code)
+	}
+	if !strings.Contains(recBlocked.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("expected JSON content-type, got %q", recBlocked.Header().Get("Content-Type"))
+	}
+
+	// Custom OnBlock
+	h.OnBlock = func(w http.ResponseWriter, _ *http.Request, d opentivec.Decision) {
+		w.Header().Set("X-Entity", d.Hits[0].Entity)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}
+	recCustom := httptest.NewRecorder()
+	h.Middleware(next).ServeHTTP(recCustom, req)
+	if recCustom.Code != http.StatusTooManyRequests || recCustom.Header().Get("X-Entity") != "ent-1" {
+		t.Fatalf("custom OnBlock failed: code=%d entity=%q", recCustom.Code, recCustom.Header().Get("X-Entity"))
+	}
+}
+
+func TestScriptHandler(t *testing.T) {
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret",
+		Store:  &testStore{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(eng)
+	h.ReportPath = "/custom/report"
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/otv/collector.js", nil)
+	h.ScriptHandler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if rec.Header().Get("Cache-Control") != "public, max-age=300" {
+		t.Fatalf("unexpected Cache-Control: %q", rec.Header().Get("Cache-Control"))
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("unexpected X-Content-Type-Options: %q", rec.Header().Get("X-Content-Type-Options"))
+	}
+	if strings.Contains(rec.Body.String(), web.ReportEndpointPlaceholder) {
+		t.Fatal("placeholder was not replaced in collector.js")
+	}
+
+	// Method not allowed
+	recPost := httptest.NewRecorder()
+	h.ScriptHandler().ServeHTTP(recPost, httptest.NewRequest(http.MethodPost, "http://example.com/otv/collector.js", nil))
+	if recPost.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405, got %d", recPost.Code)
+	}
+}
+
+func TestReportHandlerFingerAndAbnormal(t *testing.T) {
+	st := &testStore{}
+	var signals []opentivec.Signal
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret",
+		Store:  st,
+		SignalHandler: func(_ context.Context, _ *http.Request, sig opentivec.Signal) {
+			signals = append(signals, sig)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(eng)
+	handler := h.ReportHandler()
+
+	// 1. Finger report -> issues device cookie & returns {"d": token}
+	body := `{"type":"finger","data":{"f":"gl:a1b2c3d4,gp:11223344","restore":""}}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	var resp map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("invalid json response: %v", err)
+	}
+	if resp["d"] == "" {
+		t.Fatal("expected non-empty token in response")
+	}
+	if len(rec.Result().Cookies()) != 1 {
+		t.Fatalf("expected device cookie to be set, got %d", len(rec.Result().Cookies()))
+	}
+	if st.storedFPs != 1 {
+		t.Fatalf("expected fingerprint to be stored, got %d", st.storedFPs)
+	}
+
+	// 2. LocalCopyEnabled=false returns empty "d"
+	disabled := false
+	engNoCopy, _ := opentivec.NewEngine(opentivec.Config{
+		Secret:           "secret",
+		Store:            st,
+		LocalCopyEnabled: &disabled,
+	})
+	recNoCopy := httptest.NewRecorder()
+	reqNoCopy := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(`{"type":"finger","f":"gl:a1b2c3d4"}`))
+	reqNoCopy.Header.Set("Content-Type", "application/json")
+	New(engNoCopy).ReportHandler().ServeHTTP(recNoCopy, reqNoCopy)
+	var respNoCopy map[string]string
+	_ = json.Unmarshal(recNoCopy.Body.Bytes(), &respNoCopy)
+	if respNoCopy["d"] != "" {
+		t.Fatalf("expected empty d when LocalCopyEnabled=false, got %q", respNoCopy["d"])
+	}
+
+	// 3. Abnormal report -> 204 & dispatches signal
+	recAbn := httptest.NewRecorder()
+	reqAbn := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(`{"type":"abnormal","data":{"action":"canvas_noise","hint":"2d"}}`))
+	reqAbn.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(recAbn, reqAbn)
+	if recAbn.Code != http.StatusNoContent {
+		t.Fatalf("expected 204, got %d", recAbn.Code)
+	}
+	if len(signals) != 1 || signals[0].Name != opentivec.SignalCanvasNoise || signals[0].Detail["hint"] != "2d" {
+		t.Fatalf("unexpected signals: %+v", signals)
+	}
+
+	// 4. Disallowed abnormal action -> 400
+	recBadAction := httptest.NewRecorder()
+	reqBadAction := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(`{"type":"abnormal","action":"not_allowed"}`))
+	reqBadAction.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(recBadAction, reqBadAction)
+	if recBadAction.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", recBadAction.Code)
+	}
+
+	// 5. Validation errors: wrong method, wrong content-type, oversized body
+	recMethod := httptest.NewRecorder()
+	handler.ServeHTTP(recMethod, httptest.NewRequest(http.MethodGet, "http://example.com/otv/report", nil))
+	if recMethod.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405, got %d", recMethod.Code)
+	}
+
+	recCT := httptest.NewRecorder()
+	reqCT := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(`{}`))
+	reqCT.Header.Set("Content-Type", "text/plain")
+	handler.ServeHTTP(recCT, reqCT)
+	if recCT.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415, got %d", recCT.Code)
+	}
+
+	recBig := httptest.NewRecorder()
+	reqBig := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", bytes.NewReader(bytes.Repeat([]byte("a"), maxReportBytes+10)))
+	reqBig.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d", recBig.Code)
+	}
+}
