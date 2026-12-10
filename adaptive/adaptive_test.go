@@ -260,6 +260,77 @@ func TestRiskScorerLearningAndLiftFeedback(t *testing.T) {
 	}
 }
 
+func TestRiskScorerNewSignalsAndLegacySnapshot(t *testing.T) {
+	scorer := NewRiskScorer()
+	base := RiskInput{}
+	baseScore, ready := scorer.Score(base)
+	if ready {
+		t.Fatal("expected ready=false during cold start")
+	}
+
+	signalCases := []struct {
+		name string
+		in   RiskInput
+	}{
+		{"worker_mismatch", RiskInput{WorkerMismatch: true}},
+		{"proto_tamper", RiskInput{ProtoTamper: true}},
+		{"header_mismatch", RiskInput{HeaderMismatch: true}},
+		{"tls_mismatch", RiskInput{TLSMismatch: true}},
+		{"bot_cadence", RiskInput{BotCadence: true}},
+	}
+	for _, tc := range signalCases {
+		score, _ := scorer.Score(tc.in)
+		if score <= baseScore {
+			t.Fatalf("%s: expected elevated cold-start risk score (> %.4f), got %.4f", tc.name, baseScore, score)
+		}
+	}
+
+	// Online training on the new cross-layer signals.
+	botIn := RiskInput{
+		WorkerMismatch: true,
+		ProtoTamper:    true,
+		HeaderMismatch: true,
+		TLSMismatch:    true,
+		BotCadence:     true,
+	}
+	for range 20 {
+		scorer.ObserveBan(botIn)
+		scorer.ObserveBenign(base)
+	}
+	pBot, ready := scorer.Score(botIn)
+	pBase, _ := scorer.Score(base)
+	if !ready || pBot <= 0.75 || pBase >= 0.25 {
+		t.Fatalf("unexpected trained scores for new signals: ready=%v pBot=%.4f pBase=%.4f", ready, pBot, pBase)
+	}
+
+	// Legacy 8-weight snapshot JSON must deserialize cleanly and zero-pad weights 8..12.
+	legacyJSON := `{"weights":[1.5,1.2,1.0,0.6,0.4,0.3,0.8,2.0],"bias":-2.0,"steps":40,"positives":20,"negatives":20,"lifts":0}`
+	var legacySnap RiskSnapshot
+	if err := json.Unmarshal([]byte(legacyJSON), &legacySnap); err != nil {
+		t.Fatalf("unmarshal legacy 8-weight snapshot: %v", err)
+	}
+	restored := NewRiskScorer()
+	restored.LoadSnapshot(legacySnap)
+	if !restored.Ready() {
+		t.Fatal("expected restored legacy scorer to be ready")
+	}
+	fullSnap := restored.Snapshot()
+	if len(fullSnap.Weights) != riskDim {
+		t.Fatalf("expected snapshot weights len %d, got %d", riskDim, len(fullSnap.Weights))
+	}
+	for i := 8; i < riskDim; i++ {
+		if fullSnap.Weights[i] != 0 {
+			t.Fatalf("expected zero-padded weight at index %d, got %f", i, fullSnap.Weights[i])
+		}
+	}
+	// New signal has 0 weight in legacy snapshot, so score matches base input.
+	sLegacyBase, _ := restored.Score(RiskInput{CanvasNoise: true})
+	sLegacyWithNew, _ := restored.Score(RiskInput{CanvasNoise: true, TLSMismatch: true})
+	if math.Abs(sLegacyBase-sLegacyWithNew) > 1e-12 {
+		t.Fatalf("expected zero-padded new signal weight in legacy snapshot: %.6f vs %.6f", sLegacyBase, sLegacyWithNew)
+	}
+}
+
 func TestModelAttachEndToEndAndJSONPersistence(t *testing.T) {
 	model := NewModel(nil)
 	var (
@@ -457,6 +528,11 @@ func BenchmarkRiskScorerScore(b *testing.B) {
 		LinkedIPs:           3,
 		NewIdentityOnBusyIP: false,
 		PriorBans:           1,
+		WorkerMismatch:      true,
+		ProtoTamper:         false,
+		HeaderMismatch:      true,
+		TLSMismatch:         false,
+		BotCadence:          true,
 	}
 	for range 20 {
 		scorer.ObserveBan(in)

@@ -707,3 +707,86 @@ func TestCustomAllowedClientSignals(t *testing.T) {
 		t.Fatalf("unexpected signals: %+v", signals)
 	}
 }
+
+func TestEvaluateDetectionSignals(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	st := &stubStore{}
+	var signals []Signal
+	eng, err := NewEngine(Config{
+		Secret:             "secret",
+		Store:              st,
+		ClientIPResolver:   func(r *http.Request) string { return "203.0.113.88" },
+		JA4Resolver:        JA4HeaderResolver("X-JA4"),
+		EnableCadenceCheck: true,
+		SignalHandler: func(_ context.Context, _ *http.Request, sig Signal) {
+			signals = append(signals, sig)
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Header mismatch + TLS mismatch on a single request.
+	req := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0")
+	req.Header.Set("Sec-CH-UA", `"Chromium";v="131"`)
+	req.Header.Set("X-JA4", "t13d151600_8daaf6152771_e5627efa2ab1")
+
+	dec, err := eng.Evaluate(httptest.NewRecorder(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dec.Signals) != 2 || dec.Signals[0] != SignalHeaderMismatch || dec.Signals[1] != SignalTLSMismatch {
+		t.Fatalf("expected [header_mismatch, tls_mismatch], got %v", dec.Signals)
+	}
+	if len(signals) != 2 || signals[0].Name != SignalHeaderMismatch || signals[1].Name != SignalTLSMismatch {
+		t.Fatalf("expected SignalHandler to receive header_mismatch and tls_mismatch, got %+v", signals)
+	}
+
+	// 2. Robotic fixed-period cadence triggers bot_cadence on the 7th request (6 intervals).
+	signals = nil
+	cadenceReq := httptest.NewRequest(http.MethodGet, "https://example.com/api", nil)
+	cadenceReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	cadenceReq.Header.Set("X-JA4", "t13d1516h2_8daaf6152771_e5627efa2ab1")
+	devID := NewDeviceID()
+	tok := SealDeviceToken("secret", "example.com", devID, now.Add(DefaultDeviceLifetime))
+	cadenceReq.AddCookie(&http.Cookie{Name: DefaultDeviceCookieName, Value: tok})
+
+	var lastDec Decision
+	for i := range 7 {
+		now = time.Unix(1700001000, 0).UTC().Add(time.Duration(i) * time.Second)
+		lastDec, err = eng.Evaluate(httptest.NewRecorder(), cadenceReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(lastDec.Signals) != 1 || lastDec.Signals[0] != SignalBotCadence {
+		t.Fatalf("expected [bot_cadence] on 7th robotic request, got %v", lastDec.Signals)
+	}
+	if len(signals) != 1 || signals[0].Name != SignalBotCadence {
+		t.Fatalf("expected SignalHandler to receive bot_cadence, got %+v", signals)
+	}
+
+	// 3. Disabling header checks suppresses header_mismatch.
+	disable := false
+	var disabledSignals []Signal
+	engNoHeaders, err := NewEngine(Config{
+		Secret:             "secret",
+		Store:              st,
+		EnableHeaderChecks: &disable,
+		SignalHandler: func(_ context.Context, _ *http.Request, sig Signal) {
+			disabledSignals = append(disabledSignals, sig)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decDisabled, err := engNoHeaders.Evaluate(httptest.NewRecorder(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decDisabled.Signals) != 0 || len(disabledSignals) != 0 {
+		t.Fatalf("expected no header_mismatch when disabled, got dec=%v handler=%+v", decDisabled.Signals, disabledSignals)
+	}
+}

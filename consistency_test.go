@@ -1,0 +1,244 @@
+package opentivec
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestCheckHTTPHeaderConsistency(t *testing.T) {
+	const (
+		chromeWinUA  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+		chromeMacUA  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+		chromeLinUA  = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+		chromeAndrUA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+		firefoxUA    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
+		safariUA     = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"
+	)
+
+	cases := []struct {
+		name       string
+		headers    map[string]string
+		wantMatch  bool
+		wantReason string
+	}{
+		{
+			name:      "missing headers produce no false positive",
+			headers:   map[string]string{},
+			wantMatch: false,
+		},
+		{
+			name: "valid chrome windows headers",
+			headers: map[string]string{
+				"User-Agent":         chromeWinUA,
+				"Sec-CH-UA":          `"Chromium";v="131", "Google Chrome";v="131"`,
+				"Sec-CH-UA-Platform": `"Windows"`,
+				"Sec-Fetch-Mode":     "navigate",
+				"Sec-Fetch-Site":     "same-origin",
+			},
+			wantMatch: false,
+		},
+		{
+			name: "valid firefox without sec-ch-ua",
+			headers: map[string]string{
+				"User-Agent":     firefoxUA,
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Site": "none",
+			},
+			wantMatch: false,
+		},
+		{
+			name: "valid safari without sec-ch-ua",
+			headers: map[string]string{
+				"User-Agent":     safariUA,
+				"Sec-Fetch-Site": "cross-site",
+			},
+			wantMatch: false,
+		},
+		{
+			name: "android on linux does not trigger linux platform mismatch",
+			headers: map[string]string{
+				"User-Agent":         chromeAndrUA,
+				"Sec-CH-UA":          `"Chromium";v="131"`,
+				"Sec-CH-UA-Platform": `"Linux"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "sec-ch-ua sent with firefox UA",
+			headers: map[string]string{
+				"User-Agent": firefoxUA,
+				"Sec-CH-UA":  `"Chromium";v="131"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_for_non_chromium",
+		},
+		{
+			name: "sec-ch-ua sent with safari UA",
+			headers: map[string]string{
+				"User-Agent": safariUA,
+				"Sec-CH-UA":  `"Chromium";v="131"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_for_non_chromium",
+		},
+		{
+			name: "platform windows contradicts linux UA",
+			headers: map[string]string{
+				"User-Agent":         chromeLinUA,
+				"Sec-CH-UA-Platform": `"Windows"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform macos contradicts windows UA",
+			headers: map[string]string{
+				"User-Agent":         chromeWinUA,
+				"Sec-CH-UA-Platform": `"macOS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform linux contradicts macos UA",
+			headers: map[string]string{
+				"User-Agent":         chromeMacUA,
+				"Sec-CH-UA-Platform": `"Linux"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "navigate mode paired with XMLHttpRequest",
+			headers: map[string]string{
+				"User-Agent":       chromeWinUA,
+				"Sec-Fetch-Mode":   "navigate",
+				"X-Requested-With": "XMLHttpRequest",
+			},
+			wantMatch:  true,
+			wantReason: "navigate_with_xhr",
+		},
+		{
+			name: "invalid sec-fetch-site value",
+			headers: map[string]string{
+				"User-Agent":     chromeWinUA,
+				"Sec-Fetch-Site": "bogus-site",
+			},
+			wantMatch:  true,
+			wantReason: "invalid_sec_fetch_site",
+		},
+	}
+
+	if mismatch, reason := CheckHTTPHeaderConsistency(nil); mismatch || reason != "" {
+		t.Fatalf("nil request: got (%v, %q), want (false, \"\")", mismatch, reason)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			gotMatch, gotReason := CheckHTTPHeaderConsistency(req)
+			if gotMatch != tc.wantMatch || gotReason != tc.wantReason {
+				t.Fatalf("got (%v, %q), want (%v, %q)", gotMatch, gotReason, tc.wantMatch, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestCheckTLSConsistency(t *testing.T) {
+	const (
+		chromeUA  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+		firefoxUA = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
+		edgeUA    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+		safariUA  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"
+		curlUA    = "curl/8.5.0"
+	)
+
+	cases := []struct {
+		name       string
+		ua         string
+		ja4        string
+		wantMatch  bool
+		wantReason string
+	}{
+		{
+			name:      "empty ja4",
+			ua:        chromeUA,
+			ja4:       "",
+			wantMatch: false,
+		},
+		{
+			name:      "modern tls13 h2 with chrome",
+			ua:        chromeUA,
+			ja4:       "t13d1516h2_8daaf6152771_e5627efa2ab1",
+			wantMatch: false,
+		},
+		{
+			name:      "legacy tls with curl UA is not flagged",
+			ua:        curlUA,
+			ja4:       "t10d151600_8daaf6152771_e5627efa2ab1",
+			wantMatch: false,
+		},
+		{
+			name:       "tls 1.0 with chrome UA",
+			ua:         chromeUA,
+			ja4:        "t10d1516h2_8daaf6152771_e5627efa2ab1",
+			wantMatch:  true,
+			wantReason: "legacy_tls_for_browser_ua",
+		},
+		{
+			name:       "tls 1.1 with firefox UA",
+			ua:         firefoxUA,
+			ja4:        "t11d1516h2_8daaf6152771_e5627efa2ab1",
+			wantMatch:  true,
+			wantReason: "legacy_tls_for_browser_ua",
+		},
+		{
+			name:       "ssl 3.0 with safari UA",
+			ua:         safariUA,
+			ja4:        "s30d1516h1_8daaf6152771_e5627efa2ab1",
+			wantMatch:  true,
+			wantReason: "legacy_tls_for_browser_ua",
+		},
+		{
+			name:       "missing ALPN with chrome UA",
+			ua:         chromeUA,
+			ja4:        "t13d151600_8daaf6152771_e5627efa2ab1",
+			wantMatch:  true,
+			wantReason: "missing_alpn_for_browser_ua",
+		},
+		{
+			name:       "missing ALPN with edge UA",
+			ua:         edgeUA,
+			ja4:        "t13d151600_8daaf6152771_e5627efa2ab1",
+			wantMatch:  true,
+			wantReason: "missing_alpn_for_browser_ua",
+		},
+		{
+			name:      "missing ALPN with safari UA does not trigger chrome/firefox/edge rule",
+			ua:        safariUA,
+			ja4:       "t13d151600_8daaf6152771_e5627efa2ab1",
+			wantMatch: false,
+		},
+	}
+
+	if mismatch, reason := CheckTLSConsistency(nil, "t10d151600_a_b"); mismatch || reason != "" {
+		t.Fatalf("nil request: got (%v, %q), want (false, \"\")", mismatch, reason)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+			if tc.ua != "" {
+				req.Header.Set("User-Agent", tc.ua)
+			}
+			gotMatch, gotReason := CheckTLSConsistency(req, tc.ja4)
+			if gotMatch != tc.wantMatch || gotReason != tc.wantReason {
+				t.Fatalf("got (%v, %q), want (%v, %q)", gotMatch, gotReason, tc.wantMatch, tc.wantReason)
+			}
+		})
+	}
+}

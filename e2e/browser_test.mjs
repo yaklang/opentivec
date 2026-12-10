@@ -647,6 +647,88 @@ async function main() {
         `expected malicious_risk (${state.malicious_risk}) >> benign_risk (${state.benign_risk})`
       );
     });
+
+    // 13. Browser deep probes: main-thread Navigator.prototype.platform spoof without hooking Web Worker
+    await runCase("13. Main-thread platform spoof triggers both worker_mismatch and proto_tamper", async () => {
+      const ip = "198.51.110.10";
+      const context = await browser.newContext({
+        userAgent: UA["Linux x86_64"],
+        viewport: BASE_PROFILE.viewport,
+        locale: "zh-CN",
+        timezoneId: "Asia/Shanghai",
+      });
+      await context.addInitScript(() => {
+        Object.defineProperty(Navigator.prototype, "platform", {
+          get: () => "Win32",
+          configurable: true,
+        });
+      });
+      const machine = { context };
+      try {
+        const res = await visit(machine, ip);
+        assert.equal(res.status, 200);
+
+        let names = new Set();
+        for (let attempt = 0; attempt < 10; attempt++) {
+          const sigs = await adminSignals();
+          names = new Set(sigs.filter((s) => s.IP === ip).map((s) => s.Name));
+          if (names.has("worker_mismatch") && names.has("proto_tamper")) break;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        assert.ok(names.has("worker_mismatch"), `expected worker_mismatch signal, got ${[...names]}`);
+        assert.ok(names.has("proto_tamper"), `expected proto_tamper signal, got ${[...names]}`);
+      } finally {
+        await context.close();
+      }
+    });
+
+    // 14. Cross-layer HTTP/TLS contradictions: header_mismatch + tls_mismatch
+    await runCase("14. Cross-layer HTTP header and JA4 TLS contradictions emit header_mismatch and tls_mismatch", async () => {
+      const ip = "198.51.111.10";
+      const res = await fetch(`${BASE_URL}/`, {
+        headers: {
+          "X-Forwarded-For": ip,
+          "User-Agent": UA["Linux x86_64"],
+          "Sec-CH-UA-Platform": '"Windows"',
+          "X-JA4": "t10d151600_aabbccddeeff_112233445566",
+        },
+      });
+      assert.equal(res.status, 200);
+      const hdrSignals = new Set((res.headers.get("x-otv-signals") || "").split(",").filter(Boolean));
+      assert.ok(hdrSignals.has("header_mismatch"), `expected header_mismatch in X-OTV-Signals, got ${[...hdrSignals]}`);
+      assert.ok(hdrSignals.has("tls_mismatch"), `expected tls_mismatch in X-OTV-Signals, got ${[...hdrSignals]}`);
+
+      const sigs = await adminSignals();
+      const names = new Set(sigs.filter((s) => s.IP === ip).map((s) => s.Name));
+      assert.ok(names.has("header_mismatch"), `expected header_mismatch in /admin/signals, got ${[...names]}`);
+      assert.ok(names.has("tls_mismatch"), `expected tls_mismatch in /admin/signals, got ${[...names]}`);
+    });
+
+    // 15. Fixed-period robotic polling emits bot_cadence
+    await runCase("15. Fixed-period robotic polling triggers bot_cadence signal", async () => {
+      const ip = "198.51.112.10";
+      let sawHeaderCadence = false;
+      const t0 = performance.now();
+      for (let i = 0; i < 8; i++) {
+        if (i > 0) {
+          const wait = t0 + i * 120 - performance.now();
+          if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        }
+        const res = await fetch(`${BASE_URL}/`, {
+          headers: {
+            "X-Forwarded-For": ip,
+            "User-Agent": UA["Linux x86_64"],
+          },
+        });
+        assert.equal(res.status, 200);
+        const hdrSignals = (res.headers.get("x-otv-signals") || "").split(",").filter(Boolean);
+        if (hdrSignals.includes("bot_cadence")) sawHeaderCadence = true;
+      }
+      const sigs = await adminSignals();
+      const names = new Set(sigs.filter((s) => s.IP === ip).map((s) => s.Name));
+      assert.ok(sawHeaderCadence, "expected X-OTV-Signals header to include bot_cadence");
+      assert.ok(names.has("bot_cadence"), `expected bot_cadence in /admin/signals, got ${[...names]}`);
+    });
   } finally {
     await browser.close();
   }

@@ -20,11 +20,16 @@ const (
 	KindIP      = "ip"
 )
 
-// Anti-fingerprint risk signal names.
+// Anti-fingerprint, cross-layer, and behavioral risk signal names.
 const (
 	SignalFingerprintChurn = "fingerprint_churn"
 	SignalCanvasNoise      = "canvas_noise"
 	SignalEnvMismatch      = "env_mismatch"
+	SignalWorkerMismatch   = "worker_mismatch"
+	SignalProtoTamper      = "proto_tamper"
+	SignalHeaderMismatch   = "header_mismatch"
+	SignalTLSMismatch      = "tls_mismatch"
+	SignalBotCadence       = "bot_cadence"
 )
 
 // Shared network classification reasons.
@@ -121,6 +126,7 @@ type Decision struct {
 	BusyEgress    bool
 	TwinSplit     bool
 	ReleasedMs    int64
+	Signals       []string
 }
 
 // IdentifierExtractor extracts additional custom strong identifiers (e.g. app_device, api_key, openid, ja4)
@@ -182,6 +188,20 @@ type TenantResolver func(r *http.Request) string
 
 // ClientIPResolver extracts the visitor's real client IP from an HTTP request.
 type ClientIPResolver func(r *http.Request) string
+
+// JA4Resolver extracts an optional TLS/JA4 fingerprint string from an HTTP request
+// (e.g. from a reverse proxy header such as X-JA4 or Go tls.Config).
+type JA4Resolver func(r *http.Request) string
+
+// JA4HeaderResolver returns a JA4Resolver reading the named HTTP header.
+func JA4HeaderResolver(header string) JA4Resolver {
+	return func(r *http.Request) string {
+		if r == nil {
+			return ""
+		}
+		return strings.TrimSpace(r.Header.Get(header))
+	}
+}
 
 // SignalHandler receives anti-fingerprint risk signals (churn, canvas noise, env mismatch).
 type SignalHandler func(ctx context.Context, r *http.Request, sig Signal)
@@ -245,6 +265,8 @@ func BuildBanIdentifiers(ids []Identifier, sharedIP, keepSharedIP bool, ttl time
 
 // AllowedClientSignals is the whitelist of browser-reported anti-fingerprint anomaly signals.
 var AllowedClientSignals = map[string]bool{
-	SignalCanvasNoise: true,
-	SignalEnvMismatch: true,
+	SignalCanvasNoise:    true,
+	SignalEnvMismatch:    true,
+	SignalWorkerMismatch: true,
+	SignalProtoTamper:    true,
 }

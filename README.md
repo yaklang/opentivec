@@ -12,7 +12,7 @@ Instead of relying solely on IP addresses (which break under NAT/CGNAT and are t
 - **Twin-Device Splitting**: Handles identical OS/VM images on the same network safely. If a twin recovers a banned device's ID and the original browser later reappears with its older token, OpenTIVec splits the twin into a fresh device ID that still inherits the remaining ban TTL—preventing both false merges and replay-based ban evasion.
 - **Busy-Egress & Shared-Network Protection**: Automatically detects shared networks (CGNAT, RFC1918, configured CIDRs, and busy egress IPs hosting multiple established devices). Protects established benign devices behind shared NAT while still constraining new/unverified identities.
 - **Co-Occurrence Ban Spreading**: Links co-occurring identifiers (e.g., device ↔ account, device ↔ non-shared IP) so banning an entity automatically covers its associated identifiers, with automatic half-TTL scaling for IPs paired with stronger identifiers.
-- **Anti-Fingerprint Risk Signals**: Advisory detection for `canvas_noise`, `env_mismatch`, and 24h `fingerprint_churn`—never auto-banning on its own.
+- **Multi-Layer Anti-Fingerprint & Behavioral Risk Signals**: Advisory detection across browser, HTTP, TLS, and timing layers—`canvas_noise`, `env_mismatch`, `worker_mismatch` (Web Worker cross-thread drift), `proto_tamper` (non-native API hooks), `header_mismatch` (UA vs. Client Hints/headers), `tls_mismatch` (UA vs. JA4 TLS fingerprint), `bot_cadence` (fixed-period robotic polling), and 24h `fingerprint_churn`—never auto-banning on its own.
 - **Privacy by Design**: Raw fingerprints and identifiers never hit storage. The browser hashes each feature to 8 hex chars, and the server re-hashes features with tenant/site scope and stores truncated HMAC-SHA256 identity digests.
 
 ## Installation
@@ -111,6 +111,7 @@ store := redisstore.New(rdb)
 - **Same-machine match**: weighted similarity `>= 0.82`, at least `3` matching weight-3 features, and at least `10` common features.
 - **Network recovery scope**: `/24` IPv4 (or `/48` IPv6) fingerprint recovery only serves **banned** devices and requires a unique candidate within the 7-day window.
 - **Host-page isolation**: `web/collector.js` wraps every probe and callback in `try/catch`, never mutates host globals or prototypes, and never inserts visible DOM nodes.
+- **Multi-layer advisory signals**: Combines client-side deep probes (`canvas_noise`, `env_mismatch`, `worker_mismatch`, `proto_tamper`) with server-side cross-layer checks (`header_mismatch`, `tls_mismatch`, `bot_cadence`, `fingerprint_churn`). Signals surface on `Decision.Signals` and `SignalHandler` without triggering automatic bans.
 
 ## Extensibility
 

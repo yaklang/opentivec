@@ -203,9 +203,10 @@ function createMockEnv(opts = {}) {
     platform: opts.platform || "Linux x86_64",
     vendor: "Google Inc.",
     productSub: "20030107",
-    hardwareConcurrency: 8,
+    hardwareConcurrency: opts.hardwareConcurrency ?? 8,
     deviceMemory: 8,
     maxTouchPoints: opts.maxTouchPoints ?? 0,
+    language: opts.language || "en-US",
     languages: ["en-US", "en"],
     storage: {
       async estimate() {
@@ -250,12 +251,43 @@ function createMockEnv(opts = {}) {
     devicePixelRatio: 1,
     OfflineAudioContext: MockOfflineAudioContext,
   };
+  const workerState = { terminated: false, revoked: false };
+  if (opts.workerResult !== undefined || opts.workerThrow) {
+    sandbox.Blob = class MockBlob {
+      constructor(parts, init) {
+        this.parts = parts;
+        this.type = init && init.type;
+      }
+    };
+    sandbox.URL = {
+      createObjectURL() {
+        return "blob:otv-test";
+      },
+      revokeObjectURL() {
+        workerState.revoked = true;
+      },
+    };
+    sandbox.Worker = class MockWorker {
+      constructor() {
+        if (opts.workerThrow) throw new Error("CSP blocked blob: worker");
+        queueMicrotask(() => {
+          if (this.onmessage) this.onmessage({ data: opts.workerResult });
+        });
+      }
+      terminate() {
+        workerState.terminated = true;
+      }
+    };
+  }
+  if (opts.globals) {
+    Object.assign(sandbox, opts.globals);
+  }
   if (opts.customProbes !== undefined) {
     sandbox.__otv_probes = opts.customProbes;
   }
   sandbox.window = sandbox;
 
-  return { sandbox, posts, localMap, idbStores };
+  return { sandbox, posts, localMap, idbStores, workerState };
 }
 
 async function runCollector(code, opts = {}) {
@@ -303,6 +335,8 @@ test("collector.js includes required placeholder, branding, storage keys, and si
   assert.ok(source.includes("_otv_s"), "missing IndexedDB name _otv_s");
   assert.ok(source.includes("canvas_noise"), "missing canvas_noise check");
   assert.ok(source.includes("env_mismatch"), "missing env_mismatch check");
+  assert.ok(source.includes("worker_mismatch"), "missing worker_mismatch check");
+  assert.ok(source.includes("proto_tamper"), "missing proto_tamper check");
 });
 
 test("collector.js reports all 24 8-hex-char digests and persists returned token", async () => {
@@ -409,4 +443,116 @@ test("collector.js collects window.__otv_probes, hashes to 8 hex chars, and isol
   for (const code of EXPECTED_FEATURES) {
     assert.match(map.get(code), /^[0-9a-f]{8}$/, `missing built-in feature ${code}`);
   }
+});
+
+test("collector.js reports proto_tamper when native APIs are replaced, and stays silent when native", async () => {
+  const nativeFn = (() => {}).bind();
+
+  const makeNativeGlobals = () => {
+    function HTMLCanvasElement() {}
+    HTMLCanvasElement.prototype.toDataURL = nativeFn;
+    function CanvasRenderingContext2D() {}
+    CanvasRenderingContext2D.prototype.measureText = nativeFn;
+    function Navigator() {}
+    Object.defineProperty(Navigator.prototype, "platform", { get: nativeFn, configurable: true });
+    Object.defineProperty(Navigator.prototype, "hardwareConcurrency", { get: nativeFn, configurable: true });
+    return { HTMLCanvasElement, CanvasRenderingContext2D, Navigator };
+  };
+
+  // Native functions -> no proto_tamper
+  const cleanEnv = await runCollector(source, { globals: makeNativeGlobals() });
+  const cleanAbnormals = cleanEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action);
+  assert.deepEqual(cleanAbnormals, []);
+
+  // Replaced HTMLCanvasElement.prototype.toDataURL -> proto_tamper
+  const canvasTamperGlobals = makeNativeGlobals();
+  canvasTamperGlobals.HTMLCanvasElement.prototype.toDataURL = function spoofed() {
+    return "";
+  };
+  const canvasEnv = await runCollector(source, { globals: canvasTamperGlobals });
+  const canvasAbnormals = canvasEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action);
+  assert.deepEqual(canvasAbnormals, ["proto_tamper"]);
+
+  // Replaced Navigator.prototype.platform getter -> proto_tamper
+  const navTamperGlobals = makeNativeGlobals();
+  Object.defineProperty(navTamperGlobals.Navigator.prototype, "platform", {
+    get: () => "Win32",
+    configurable: true,
+  });
+  const navEnv = await runCollector(source, { globals: navTamperGlobals });
+  const navAbnormals = navEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action);
+  assert.deepEqual(navAbnormals, ["proto_tamper"]);
+});
+
+test("collector.js reports worker_mismatch on cross-thread drift and silently skips CSP errors", async () => {
+  const mainTZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+  // Matching worker -> no worker_mismatch, still cleans up worker & object URL
+  const matchEnv = await runCollector(source, {
+    workerResult: {
+      platform: "Linux x86_64",
+      hardwareConcurrency: 8,
+      language: "en-US",
+      timeZone: mainTZ,
+    },
+  });
+  assert.deepEqual(
+    matchEnv.posts.filter((p) => p.body.type === "abnormal"),
+    []
+  );
+  assert.equal(matchEnv.workerState.terminated, true);
+  assert.equal(matchEnv.workerState.revoked, true);
+
+  // Mismatched platform -> worker_mismatch
+  const platformEnv = await runCollector(source, {
+    platform: "Win32",
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
+    workerResult: {
+      platform: "Linux x86_64",
+      hardwareConcurrency: 8,
+      language: "en-US",
+      timeZone: mainTZ,
+    },
+  });
+  assert.deepEqual(
+    platformEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
+    ["worker_mismatch"]
+  );
+
+  // Mismatched hardwareConcurrency -> worker_mismatch
+  const hcEnv = await runCollector(source, {
+    hardwareConcurrency: 4,
+    workerResult: {
+      platform: "Linux x86_64",
+      hardwareConcurrency: 16,
+      language: "en-US",
+      timeZone: mainTZ,
+    },
+  });
+  assert.deepEqual(
+    hcEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
+    ["worker_mismatch"]
+  );
+
+  // Mismatched timeZone -> worker_mismatch
+  const tzEnv = await runCollector(source, {
+    workerResult: {
+      platform: "Linux x86_64",
+      hardwareConcurrency: 8,
+      language: "en-US",
+      timeZone: mainTZ === "UTC" ? "America/New_York" : "UTC",
+    },
+  });
+  assert.deepEqual(
+    tzEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
+    ["worker_mismatch"]
+  );
+
+  // Strict CSP throws when creating blob: Worker -> silently skipped, zero false positives
+  const cspEnv = await runCollector(source, { workerThrow: true });
+  assert.deepEqual(
+    cspEnv.posts.filter((p) => p.body.type === "abnormal"),
+    []
+  );
+  assert.equal(cspEnv.workerState.revoked, true);
 });

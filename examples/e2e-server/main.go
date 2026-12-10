@@ -72,6 +72,8 @@ func main() {
 		FingerprintProfile:   fpProfile,
 		SpreadPolicy:         &policy,
 		BusyEgressDeviceAge:  busyAge,
+		EnableCadenceCheck:   true,
+		JA4Resolver:          opentivec.JA4HeaderResolver("X-JA4"),
 		ClientIPResolver: func(r *http.Request) string {
 			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 				return strings.TrimSpace(strings.Split(xff, ",")[0])
@@ -127,6 +129,9 @@ func main() {
 			}
 			if d.BusyEgress {
 				w.Header().Set("X-OTV-Busy-Egress", "1")
+			}
+			if len(d.Signals) > 0 {
+				w.Header().Set("X-OTV-Signals", strings.Join(d.Signals, ","))
 			}
 			w.Header().Set("X-OTV-Hits", strconv.Itoa(len(d.Hits)))
 		}

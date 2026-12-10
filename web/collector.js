@@ -260,11 +260,121 @@
       return out.join(",");
     }
 
+    function protoTampered() {
+      const fnToString = Function.prototype.toString;
+      const isTampered = (fn) => {
+        if (typeof fn !== "function") return false;
+        try {
+          return !fnToString.call(fn).includes("[native code]");
+        } catch (_) {
+          return true;
+        }
+      };
+      const checks = [
+        () =>
+          typeof HTMLCanvasElement !== "undefined" &&
+          HTMLCanvasElement &&
+          HTMLCanvasElement.prototype &&
+          HTMLCanvasElement.prototype.toDataURL,
+        () =>
+          typeof CanvasRenderingContext2D !== "undefined" &&
+          CanvasRenderingContext2D &&
+          CanvasRenderingContext2D.prototype &&
+          CanvasRenderingContext2D.prototype.measureText,
+        () => {
+          if (typeof Navigator === "undefined" || !Navigator || !Navigator.prototype) return null;
+          const desc = Object.getOwnPropertyDescriptor(Navigator.prototype, "platform");
+          return desc && desc.get;
+        },
+        () => {
+          if (typeof Navigator === "undefined" || !Navigator || !Navigator.prototype) return null;
+          const desc = Object.getOwnPropertyDescriptor(Navigator.prototype, "hardwareConcurrency");
+          return desc && desc.get;
+        },
+      ];
+      for (const getFn of checks) {
+        try {
+          if (isTampered(getFn())) return true;
+        } catch (_) {}
+      }
+      return false;
+    }
+
+    function workerMismatch() {
+      return new Promise((resolve) => {
+        if (
+          typeof Worker !== "function" ||
+          typeof Blob !== "function" ||
+          (typeof URL !== "function" && typeof URL !== "object") ||
+          !URL ||
+          typeof URL.createObjectURL !== "function"
+        ) {
+          resolve(false);
+          return;
+        }
+        let settled = false;
+        let worker = null;
+        let url = "";
+        let timer = null;
+        const done = (mismatch) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          try {
+            if (worker) worker.terminate();
+          } catch (_) {}
+          try {
+            if (url && typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(url);
+          } catch (_) {}
+          resolve(Boolean(mismatch));
+        };
+        try {
+          const code =
+            "try{self.postMessage({" +
+            'platform:navigator.platform||"",' +
+            "hardwareConcurrency:navigator.hardwareConcurrency||0," +
+            'language:navigator.language||"",' +
+            'timeZone:(typeof Intl==="object"&&Intl.DateTimeFormat)?(Intl.DateTimeFormat().resolvedOptions().timeZone||""):""' +
+            "});}catch(_){self.postMessage(null);}";
+          const blob = new Blob([code], { type: "application/javascript" });
+          url = URL.createObjectURL(blob);
+          worker = new Worker(url);
+          timer = setTimeout(() => done(false), 1500);
+          worker.onmessage = guard((ev) => {
+            const w = ev && ev.data;
+            if (!w || typeof w !== "object") {
+              done(false);
+              return;
+            }
+            const mainPlatform = navigator.platform || "";
+            const mainHC = navigator.hardwareConcurrency || 0;
+            const mainLang = navigator.language || "";
+            let mainTZ = "";
+            try {
+              mainTZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+            } catch (_) {}
+            const diff =
+              (w.platform && mainPlatform && String(w.platform) !== String(mainPlatform)) ||
+              (w.hardwareConcurrency && mainHC && Number(w.hardwareConcurrency) !== Number(mainHC)) ||
+              (w.language && mainLang && String(w.language) !== String(mainLang)) ||
+              (w.timeZone && mainTZ && String(w.timeZone) !== String(mainTZ));
+            done(diff);
+          });
+          worker.onerror = () => done(false);
+        } catch (_) {
+          done(false);
+        }
+      });
+    }
+
     // Anti-fingerprint anomaly signals (advisory only):
     //   canvas_noise: two identical canvas draws produce different digests
     //   env_mismatch: User-Agent contradicts navigator.platform or touch capability
+    //   proto_tamper: native browser APIs replaced with non-native JS functions
+    //   worker_mismatch: Web Worker navigator/timezone contradicts main thread
     async function antiFingerprintSignals() {
       const signals = [];
+      const workerPromise = workerMismatch().catch(() => false);
       try {
         const [a, b] = await Promise.all([canvasFingerprint(), canvasFingerprint()]);
         if (a && b && a !== b) signals.push("canvas_noise");
@@ -277,6 +387,12 @@
           (/Macintosh/.test(ua) && !/^Mac/.test(platform)) ||
           (/Android|iPhone|iPad/.test(ua) && navigator.maxTouchPoints === 0);
         if (contradicts) signals.push("env_mismatch");
+      } catch (_) {}
+      try {
+        if (protoTampered()) signals.push("proto_tamper");
+      } catch (_) {}
+      try {
+        if (await workerPromise) signals.push("worker_mismatch");
       } catch (_) {}
       return signals;
     }

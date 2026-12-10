@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -68,7 +69,15 @@ type Config struct {
 	SessionResolver  SessionResolver
 	TenantResolver   TenantResolver
 	ClientIPResolver ClientIPResolver
+	JA4Resolver      JA4Resolver
 	SignalHandler    SignalHandler
+
+	// EnableHeaderChecks enables HTTP cross-header consistency checks during Evaluate.
+	// Defaults to true.
+	EnableHeaderChecks *bool
+	// EnableCadenceCheck enables per-identity robotic request cadence detection during Evaluate.
+	// Defaults to false.
+	EnableCadenceCheck bool
 
 	// FingerprintProfile configures feature parsing and default weighted matching.
 	// Defaults to fingerprint.DefaultBrowserProfile().
@@ -116,11 +125,14 @@ type Engine struct {
 	busyEgressDeviceAge  time.Duration
 	churnLimit           int
 
-	subjectResolver   SubjectResolver
-	sessionResolver   SessionResolver
-	tenantResolver    TenantResolver
-	clientIPResolver  ClientIPResolver
-	signalHandler     SignalHandler
+	subjectResolver    SubjectResolver
+	sessionResolver    SessionResolver
+	tenantResolver     TenantResolver
+	clientIPResolver   ClientIPResolver
+	ja4Resolver        JA4Resolver
+	signalHandler      SignalHandler
+	enableHeaderChecks bool
+	enableCadenceCheck bool
 	fpProfile         *fingerprint.Profile
 	fpMatcher         fingerprint.Matcher
 	spreadPolicy      SpreadPolicy
@@ -136,6 +148,7 @@ type Engine struct {
 
 	linkCache   ttlCache
 	egressCache ttlCache
+	cadence     cadenceTracker
 }
 
 // NewEngine validates cfg, applies defaults, and returns a ready Engine.
@@ -158,6 +171,10 @@ func NewEngine(cfg Config) (*Engine, error) {
 	localCopy := true
 	if cfg.LocalCopyEnabled != nil {
 		localCopy = *cfg.LocalCopyEnabled
+	}
+	enableHeaderChecks := true
+	if cfg.EnableHeaderChecks != nil {
+		enableHeaderChecks = *cfg.EnableHeaderChecks
 	}
 	busyThreshold := cfg.BusyEgressThreshold
 	if busyThreshold <= 0 {
@@ -236,7 +253,10 @@ func NewEngine(cfg Config) (*Engine, error) {
 		sessionResolver:      cfg.SessionResolver,
 		tenantResolver:       cfg.TenantResolver,
 		clientIPResolver:     cfg.ClientIPResolver,
+		ja4Resolver:          cfg.JA4Resolver,
 		signalHandler:        cfg.SignalHandler,
+		enableHeaderChecks:   enableHeaderChecks,
+		enableCadenceCheck:   cfg.EnableCadenceCheck,
 		fpProfile:            fpProfile,
 		fpMatcher:            fpMatcher,
 		spreadPolicy:         spreadPolicy,
@@ -295,6 +315,8 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 		SharedReason:  sharedReason,
 		BusyEgress:    busyEgress,
 	}
+
+	e.evaluateSignals(ctx, r, owner, tenant, deviceID, subject, ip, ids, now, &dec)
 
 	hits, releasedMs, err := e.store.LookupBans(ctx, r.Host, tenant, ids, now)
 	if err != nil {
@@ -486,6 +508,46 @@ func (e *Engine) ReportSignal(ctx context.Context, r *http.Request, action strin
 
 func (e *Engine) now() time.Time {
 	return e.nowFn()
+}
+
+func (e *Engine) evaluateSignals(ctx context.Context, r *http.Request, owner, tenant, deviceID, subject, ip string, ids []Identifier, now time.Time, dec *Decision) {
+	emit := func(name string, detail map[string]string) {
+		dec.Signals = append(dec.Signals, name)
+		if e.signalHandler != nil {
+			e.signalHandler(ctx, r, Signal{
+				Name:       name,
+				Host:       r.Host,
+				Tenant:     tenant,
+				DeviceID:   deviceID,
+				Subject:    subject,
+				IP:         ip,
+				Count:      1,
+				Detail:     detail,
+				ObservedAt: now,
+			})
+		}
+	}
+
+	if e.enableHeaderChecks {
+		if mismatch, reason := CheckHTTPHeaderConsistency(r); mismatch {
+			emit(SignalHeaderMismatch, map[string]string{"reason": reason})
+		}
+	}
+
+	if e.ja4Resolver != nil {
+		if ja4 := e.ja4Resolver(r); ja4 != "" {
+			if mismatch, reason := CheckTLSConsistency(r, ja4); mismatch {
+				emit(SignalTLSMismatch, map[string]string{"reason": reason, "ja4": ja4})
+			}
+		}
+	}
+
+	if e.enableCadenceCheck && len(ids) > 0 {
+		key := owner + "|" + ids[0].Kind + ":" + ids[0].Digest
+		if botCadence, cv := e.cadence.Observe(key, now); botCadence {
+			emit(SignalBotCadence, map[string]string{"cv": strconv.FormatFloat(cv, 'f', 4, 64)})
+		}
+	}
 }
 
 func (e *Engine) clientIP(r *http.Request) string {

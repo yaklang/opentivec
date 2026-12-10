@@ -3,7 +3,7 @@ package adaptive
 import "sync"
 
 const (
-	riskDim = 8
+	riskDim = 13
 
 	defaultRiskLR           = 0.35
 	defaultRiskLRDecay      = 0.002
@@ -26,11 +26,16 @@ var (
 		0.3, // LinkedIPs
 		0.8, // NewIdentityOnBusyIP
 		2.0, // PriorBans
+		1.3, // WorkerMismatch
+		1.4, // ProtoTamper
+		1.1, // HeaderMismatch
+		1.2, // TLSMismatch
+		1.0, // BotCadence
 	}
 	heuristicRiskBias = -2.2
 )
 
-// RiskInput holds the 8 entity-level signals scored by RiskScorer.
+// RiskInput holds the 13 entity-level signals scored by RiskScorer.
 // Risk scores are strictly advisory / upward-only and must never be used for allowlisting.
 type RiskInput struct {
 	ChurnCount          int     `json:"churn_count"`
@@ -41,6 +46,11 @@ type RiskInput struct {
 	LinkedIPs           int     `json:"linked_ips"`
 	NewIdentityOnBusyIP bool    `json:"new_identity_on_busy_ip"`
 	PriorBans           int     `json:"prior_bans"`
+	WorkerMismatch      bool    `json:"worker_mismatch"`
+	ProtoTamper         bool    `json:"proto_tamper"`
+	HeaderMismatch      bool    `json:"header_mismatch"`
+	TLSMismatch         bool    `json:"tls_mismatch"`
+	BotCadence          bool    `json:"bot_cadence"`
 }
 
 // RiskConfig configures a RiskScorer.
@@ -224,6 +234,11 @@ func riskVector(in RiskInput) [riskDim]float64 {
 		clamp(float64(in.LinkedIPs)/10.0, 0, 1),
 		boolFloat(in.NewIdentityOnBusyIP),
 		clamp(float64(in.PriorBans)/3.0, 0, 1),
+		boolFloat(in.WorkerMismatch),
+		boolFloat(in.ProtoTamper),
+		boolFloat(in.HeaderMismatch),
+		boolFloat(in.TLSMismatch),
+		boolFloat(in.BotCadence),
 	}
 }
 
@@ -235,21 +250,24 @@ func boolFloat(b bool) float64 {
 }
 
 // RiskSnapshot is the JSON-serializable state of a RiskScorer.
+// Weights uses a slice so legacy 8-weight snapshots deserialize cleanly and are zero-padded to riskDim.
 type RiskSnapshot struct {
-	Weights   [riskDim]float64 `json:"weights"`
-	Bias      float64          `json:"bias"`
-	Steps     uint64           `json:"steps"`
-	Positives uint64           `json:"positives"`
-	Negatives uint64           `json:"negatives"`
-	Lifts     uint64           `json:"lifts"`
+	Weights   []float64 `json:"weights"`
+	Bias      float64   `json:"bias"`
+	Steps     uint64    `json:"steps"`
+	Positives uint64    `json:"positives"`
+	Negatives uint64    `json:"negatives"`
+	Lifts     uint64    `json:"lifts"`
 }
 
 // Snapshot returns a serializable copy of the scorer's learned parameters.
 func (r *RiskScorer) Snapshot() RiskSnapshot {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	weights := make([]float64, riskDim)
+	copy(weights, r.weights[:])
 	return RiskSnapshot{
-		Weights:   r.weights,
+		Weights:   weights,
 		Bias:      r.bias,
 		Steps:     r.steps,
 		Positives: r.positives,
@@ -259,10 +277,13 @@ func (r *RiskScorer) Snapshot() RiskSnapshot {
 }
 
 // LoadSnapshot restores learned parameters from snap.
+// Older snapshots with fewer than riskDim weights (e.g. 8) are zero-padded.
 func (r *RiskScorer) LoadSnapshot(snap RiskSnapshot) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.weights = snap.Weights
+	var weights [riskDim]float64
+	copy(weights[:], snap.Weights)
+	r.weights = weights
 	r.bias = snap.Bias
 	r.steps = snap.Steps
 	r.positives = snap.Positives
