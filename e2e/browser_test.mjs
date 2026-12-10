@@ -237,7 +237,7 @@ async function probe(machine, ip, extraHeaders = {}) {
   return { status, headers, blocked: status === 403, token, deviceId: deviceIdOf(token) };
 }
 
-async function adminBan({ deviceId, apiKey, ip, reason = "e2e-test", ttlSeconds = 3600 }) {
+async function adminBan({ deviceId, apiKey, ip, reason = "e2e-test", ttlSeconds = 3600, busyEgress = false }) {
   const res = await fetch(`${BASE_URL}/admin/ban`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -248,11 +248,24 @@ async function adminBan({ deviceId, apiKey, ip, reason = "e2e-test", ttlSeconds 
       host: HOST,
       reason,
       ttl_seconds: ttlSeconds,
+      busy_egress: busyEgress,
     }),
   });
   assert.equal(res.ok, true, `/admin/ban failed with status ${res.status}`);
   const body = await res.json();
   return body.entity_id || body.id || "";
+}
+
+async function adminSignals() {
+  const res = await fetch(`${BASE_URL}/admin/signals`);
+  assert.equal(res.ok, true, `/admin/signals failed with status ${res.status}`);
+  return res.json();
+}
+
+async function adminAdaptive() {
+  const res = await fetch(`${BASE_URL}/admin/adaptive`);
+  assert.equal(res.ok, true, `/admin/adaptive failed with status ${res.status}`);
+  return res.json();
 }
 
 async function adminLift(entityId) {
@@ -532,6 +545,107 @@ async function main() {
       } finally {
         await machine.context.close();
       }
+    });
+
+    // 10. Anti-fingerprint anomaly signals (canvas_noise & env_mismatch) reported by real browser
+    await runCase("10. Browser reports canvas_noise and env_mismatch abnormal signals to SignalHandler", async () => {
+      // Windows UA with Linux platform triggers env_mismatch; noisy toDataURL triggers canvas_noise.
+      const context = await browser.newContext({
+        userAgent: UA.Win32,
+        viewport: BASE_PROFILE.viewport,
+        locale: "zh-CN",
+        timezoneId: "Asia/Shanghai",
+      });
+      await context.addInitScript(() => {
+        Object.defineProperty(Navigator.prototype, "webdriver", { get: () => false, configurable: true });
+        Object.defineProperty(Navigator.prototype, "platform", { get: () => "Linux x86_64", configurable: true });
+        let calls = 0;
+        const orig = HTMLCanvasElement.prototype.toDataURL;
+        HTMLCanvasElement.prototype.toDataURL = function (...args) {
+          calls++;
+          return orig.apply(this, args) + `#noise-${calls}`;
+        };
+      });
+      const machine = { context };
+      try {
+        const res = await visit(machine, "198.51.108.10");
+        assert.equal(res.status, 200);
+        const sigs = await adminSignals();
+        const names = new Set(sigs.filter((s) => s.IP === "198.51.108.10").map((s) => s.Name));
+        assert.ok(names.has("canvas_noise"), `expected canvas_noise signal, got ${[...names]}`);
+        assert.ok(names.has("env_mismatch"), `expected env_mismatch signal, got ${[...names]}`);
+      } finally {
+        await context.close();
+      }
+    });
+
+    // 11. Busy egress: 5 established devices flag office NAT; IP ban spares old devices but blocks new identities
+    await runCase("11. Busy egress spares established devices while blocking new identities on the same IP", async () => {
+      const officeIP = "198.51.109.1";
+      const established = [];
+      for (let i = 0; i < 5; i++) {
+        established.push(await createMachine(browser, hardwareProfile(20 + i)));
+      }
+      const attacker = await createMachine(browser, hardwareProfile(30));
+      const newcomer = await createMachine(browser, hardwareProfile(31));
+      try {
+        // Issue device cookies to 5 distinct office machines.
+        for (const m of established) {
+          const r = await visit(m, officeIP);
+          assert.equal(r.status, 200);
+          assert.ok(r.deviceId);
+        }
+        // Wait past OTV_BUSY_DEVICE_AGE (configured as 1s in E2E) so they count as established devices.
+        await new Promise((r) => setTimeout(r, 1200));
+        for (const m of established) {
+          const r = await probe(m, officeIP);
+          assert.equal(r.blocked, false);
+        }
+        // Verify busy_egress flag is active.
+        const checkBusy = await probe(established[0], officeIP);
+        assert.equal(checkBusy.headers["x-otv-busy-egress"], "1", "expected IP to be flagged as busy_egress");
+
+        // Attacker on the same office IP gets banned (device + IP with busyEgress=true).
+        const attVisit = await visit(attacker, officeIP);
+        assert.ok(attVisit.deviceId);
+        const entityId = await adminBan({
+          deviceId: attVisit.deviceId,
+          ip: officeIP,
+          reason: "e2e-case11-busy-egress",
+          busyEgress: true,
+        });
+
+        // Attacker is blocked; newcomer (no cookie / fresh identity) on the same IP is blocked;
+        // established office colleague (cookie issued before ban & older than BusyEgressDeviceAge) is spared!
+        const attAfter = await probe(attacker, officeIP);
+        assert.equal(attAfter.blocked, true, "banned attacker must be blocked");
+
+        const newcomerAfter = await probe(newcomer, officeIP);
+        assert.equal(newcomerAfter.blocked, true, "new identity on busy egress must be blocked by IP ban");
+
+        const colleagueAfter = await probe(established[0], officeIP);
+        assert.equal(colleagueAfter.blocked, false, "established device on busy egress must be spared");
+
+        await adminLift(entityId);
+      } finally {
+        for (const m of [...established, attacker, newcomer]) {
+          await m.context.close();
+        }
+      }
+    });
+
+    // 12. Adaptive online learning: verify live observations, weight calibration, and risk separation
+    await runCase("12. Adaptive online model ingests browser observations and separates risk scores", async () => {
+      const state = await adminAdaptive();
+      assert.ok(state.weights && Object.keys(state.weights).length >= 24, "expected calibrated weights for all features");
+      assert.ok(state.snapshot && state.snapshot.tracker && state.snapshot.tracker.features, "expected serialized tracker snapshot");
+      assert.ok(state.snapshot.tracker.features.gl && state.snapshot.tracker.features.gl.total > 0, "expected tracker to have ingested real browser 'gl' samples");
+      assert.ok(state.snapshot.tracker.features.xp && state.snapshot.tracker.features.xp.total > 0, "expected tracker to have ingested custom 'xp' probe sample");
+      assert.ok(state.snapshot.matcher && state.snapshot.matcher.positives >= 0, "expected matcher state in snapshot");
+      assert.ok(
+        state.malicious_risk > state.benign_risk + 0.3,
+        `expected malicious_risk (${state.malicious_risk}) >> benign_risk (${state.benign_risk})`
+      );
     });
   } finally {
     await browser.close();

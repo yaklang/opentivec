@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net"
@@ -8,12 +9,16 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	goredis "github.com/redis/go-redis/v9"
 	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/adaptive"
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/middleware"
 	"github.com/yaklang/opentivec/store/memory"
+	redisstore "github.com/yaklang/opentivec/store/redis"
 )
 
 func main() {
@@ -24,6 +29,23 @@ func main() {
 	secret := os.Getenv("OTV_SECRET")
 	if secret == "" {
 		secret = "opentivec-e2e-test-secret-0123456789"
+	}
+
+	var store opentivec.Store = memory.New()
+	if redisAddr := strings.TrimSpace(os.Getenv("OTV_REDIS_ADDR")); redisAddr != "" {
+		rdb := goredis.NewClient(&goredis.Options{Addr: redisAddr})
+		if err := rdb.Ping(context.Background()).Err(); err != nil {
+			log.Fatalf("redis ping %s: %v", redisAddr, err)
+		}
+		store = redisstore.New(rdb, redisstore.WithPrefix("otv-e2e:"))
+		log.Printf("using redis store at %s", redisAddr)
+	}
+
+	busyAge := time.Hour
+	if raw := strings.TrimSpace(os.Getenv("OTV_BUSY_DEVICE_AGE")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			busyAge = d
+		}
 	}
 
 	policy := opentivec.DefaultSpreadPolicy()
@@ -40,12 +62,16 @@ func main() {
 		"xp": 3, // custom probe feature used in E2E
 	})
 
-	engine, err := opentivec.NewEngine(opentivec.Config{
+	var sigMu sync.Mutex
+	var signals []opentivec.Signal
+
+	cfg := opentivec.Config{
 		Secret:               secret,
-		Store:                memory.New(),
+		Store:                store,
 		PrivateIPsIndividual: true,
 		FingerprintProfile:   fpProfile,
 		SpreadPolicy:         &policy,
+		BusyEgressDeviceAge:  busyAge,
 		ClientIPResolver: func(r *http.Request) string {
 			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 				return strings.TrimSpace(strings.Split(xff, ",")[0])
@@ -75,7 +101,17 @@ func main() {
 			}
 			return ""
 		},
-	})
+		SignalHandler: func(_ context.Context, _ *http.Request, sig opentivec.Signal) {
+			sigMu.Lock()
+			signals = append(signals, sig)
+			sigMu.Unlock()
+		},
+	}
+
+	model := adaptive.NewModel(fpProfile)
+	model.Attach(&cfg)
+
+	engine, err := opentivec.NewEngine(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -88,6 +124,9 @@ func main() {
 		if d, ok := middleware.DecisionFromContext(r.Context()); ok {
 			if d.Exempt {
 				w.Header().Set("X-OTV-Exempt", d.ExemptReason)
+			}
+			if d.BusyEgress {
+				w.Header().Set("X-OTV-Busy-Egress", "1")
 			}
 			w.Header().Set("X-OTV-Hits", strconv.Itoa(len(d.Hits)))
 		}
@@ -108,6 +147,7 @@ func main() {
 			Host       string `json:"host"`
 			Reason     string `json:"reason"`
 			TTLSeconds int    `json:"ttl_seconds"`
+			BusyEgress bool   `json:"busy_egress"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -138,7 +178,7 @@ func main() {
 			Host:   req.Host,
 			Source: "admin",
 			Reason: req.Reason,
-		}, ids, false, false, ttl)
+		}, ids, req.BusyEgress, req.BusyEgress, ttl)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -168,6 +208,40 @@ func main() {
 			return
 		}
 		w.WriteHeader(http.StatusOK)
+	})
+
+	root.HandleFunc("/admin/signals", func(w http.ResponseWriter, r *http.Request) {
+		sigMu.Lock()
+		out := append([]opentivec.Signal(nil), signals...)
+		sigMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	})
+
+	root.HandleFunc("/admin/adaptive", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := model.MarshalJSON()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		benignScore, _ := model.Risk.Score(adaptive.RiskInput{})
+		maliciousScore, _ := model.Risk.Score(adaptive.RiskInput{
+			ChurnCount:          4,
+			CanvasNoise:         true,
+			EnvMismatch:         true,
+			NewIdentityOnBusyIP: true,
+			PriorBans:           2,
+		})
+		var snap map[string]any
+		_ = json.Unmarshal(raw, &snap)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"weights":         model.Tracker.Weights(),
+			"matcher_ready":   model.Matcher.Ready(),
+			"benign_risk":     benignScore,
+			"malicious_risk":  maliciousScore,
+			"snapshot":        snap,
+		})
 	})
 
 	root.Handle("/", otv.Middleware(protected))
