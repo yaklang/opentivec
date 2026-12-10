@@ -250,6 +250,9 @@ function createMockEnv(opts = {}) {
     devicePixelRatio: 1,
     OfflineAudioContext: MockOfflineAudioContext,
   };
+  if (opts.customProbes !== undefined) {
+    sandbox.__otv_probes = opts.customProbes;
+  }
   sandbox.window = sandbox;
 
   return { sandbox, posts, localMap, idbStores };
@@ -369,4 +372,41 @@ test("collector.js isolates storage and network errors without throwing", async 
   await assert.doesNotReject(async () => {
     await runCollector(source, { throwStorage: true, throwFetch: true });
   });
+});
+
+test("collector.js collects window.__otv_probes, hashes to 8 hex chars, and isolates errors", async () => {
+  const expectedSync = crypto.createHash("sha256").update("sync-val").digest("hex").slice(0, 8);
+  const expectedAsync = crypto.createHash("sha256").update("async-val").digest("hex").slice(0, 8);
+
+  const env = await runCollector(source, {
+    customProbes: {
+      x1: () => "sync-val",
+      x2: async () => "async-val",
+      x3: () => {
+        throw new Error("custom probe boom");
+      },
+      x4: async () => {
+        throw new Error("async probe boom");
+      },
+      x5: "not-a-function",
+      x6: () => "",
+      gl: () => "should-not-override-builtin",
+    },
+  });
+
+  assert.equal(env.posts.length, 1);
+  const map = new Map(env.posts[0].body.data.f.split(",").map((pair) => pair.split(":")));
+  assert.equal(map.get("x1"), expectedSync);
+  assert.equal(map.get("x2"), expectedAsync);
+  assert.equal(map.has("x3"), false);
+  assert.equal(map.has("x4"), false);
+  assert.equal(map.has("x5"), false);
+  assert.equal(map.has("x6"), false);
+  assert.notEqual(
+    map.get("gl"),
+    crypto.createHash("sha256").update("should-not-override-builtin").digest("hex").slice(0, 8)
+  );
+  for (const code of EXPECTED_FEATURES) {
+    assert.match(map.get(code), /^[0-9a-f]{8}$/, `missing built-in feature ${code}`);
+  }
 });

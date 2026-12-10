@@ -3,6 +3,7 @@ package opentivec
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -19,10 +20,8 @@ const (
 	defaultBusyEgressDeviceAge = time.Hour
 	defaultChurnLimit          = 3
 
-	accountLinkTTL = 30 * 24 * time.Hour
-	ipLinkTTL      = 7 * 24 * time.Hour
-	dedupWindow    = time.Hour
-	maxCacheSize   = 4096
+	dedupWindow  = time.Hour
+	maxCacheSize = 4096
 )
 
 // Config configures an Engine instance.
@@ -71,6 +70,24 @@ type Config struct {
 	ClientIPResolver ClientIPResolver
 	SignalHandler    SignalHandler
 
+	// FingerprintProfile configures feature parsing and default weighted matching.
+	// Defaults to fingerprint.DefaultBrowserProfile().
+	FingerprintProfile *fingerprint.Profile
+	// FingerprintMatcher overrides fingerprint equivalence and churn checks.
+	// Defaults to FingerprintProfile.
+	FingerprintMatcher fingerprint.Matcher
+	// SpreadPolicy configures co-occurrence link recording and ban spreading rules.
+	// Defaults to DefaultSpreadPolicy().
+	SpreadPolicy *SpreadPolicy
+	// IdentifierExtractors extract additional custom strong identifiers (e.g. api_key, app_device, ja4).
+	IdentifierExtractors []IdentifierExtractor
+	// ExemptFunc optionally exempts a request with active ban hits while preserving Decision.Hits for audit.
+	ExemptFunc ExemptFunc
+	// SharedNetworkClassifiers extend shared-network detection after built-in CGNAT/private/CIDR checks.
+	SharedNetworkClassifiers []SharedNetworkClassifier
+	// AllowedClientSignals adds extra allowed anomaly signal names on top of the built-in AllowedClientSignals.
+	AllowedClientSignals map[string]bool
+
 	// Now provides the current time. Defaults to time.Now.
 	Now func() time.Time
 }
@@ -93,12 +110,19 @@ type Engine struct {
 	busyEgressDeviceAge  time.Duration
 	churnLimit           int
 
-	subjectResolver  SubjectResolver
-	sessionResolver  SessionResolver
-	tenantResolver   TenantResolver
-	clientIPResolver ClientIPResolver
-	signalHandler    SignalHandler
-	nowFn            func() time.Time
+	subjectResolver   SubjectResolver
+	sessionResolver   SessionResolver
+	tenantResolver    TenantResolver
+	clientIPResolver  ClientIPResolver
+	signalHandler     SignalHandler
+	fpProfile         *fingerprint.Profile
+	fpMatcher         fingerprint.Matcher
+	spreadPolicy      SpreadPolicy
+	idExtractors      []IdentifierExtractor
+	exemptFunc        ExemptFunc
+	sharedClassifiers []SharedNetworkClassifier
+	allowedSignals    map[string]bool
+	nowFn             func() time.Time
 
 	linkCache   ttlCache
 	egressCache ttlCache
@@ -152,6 +176,37 @@ func NewEngine(cfg Config) (*Engine, error) {
 		cookieSecure = &v
 	}
 
+	fpProfile := cfg.FingerprintProfile
+	if fpProfile == nil {
+		fpProfile = fingerprint.DefaultBrowserProfile()
+	}
+	fpMatcher := cfg.FingerprintMatcher
+	if fpMatcher == nil {
+		fpMatcher = fpProfile
+	}
+	spreadPolicy := DefaultSpreadPolicy()
+	if cfg.SpreadPolicy != nil {
+		spreadPolicy = cloneSpreadPolicy(*cfg.SpreadPolicy)
+	}
+	var idExtractors []IdentifierExtractor
+	for _, fn := range cfg.IdentifierExtractors {
+		if fn != nil {
+			idExtractors = append(idExtractors, fn)
+		}
+	}
+	var sharedClassifiers []SharedNetworkClassifier
+	for _, fn := range cfg.SharedNetworkClassifiers {
+		if fn != nil {
+			sharedClassifiers = append(sharedClassifiers, fn)
+		}
+	}
+	allowedSignals := maps.Clone(AllowedClientSignals)
+	for k, v := range cfg.AllowedClientSignals {
+		if v {
+			allowedSignals[k] = true
+		}
+	}
+
 	return &Engine{
 		secret:               cfg.Secret,
 		store:                cfg.Store,
@@ -172,6 +227,13 @@ func NewEngine(cfg Config) (*Engine, error) {
 		tenantResolver:       cfg.TenantResolver,
 		clientIPResolver:     cfg.ClientIPResolver,
 		signalHandler:        cfg.SignalHandler,
+		fpProfile:            fpProfile,
+		fpMatcher:            fpMatcher,
+		spreadPolicy:         spreadPolicy,
+		idExtractors:         idExtractors,
+		exemptFunc:           cfg.ExemptFunc,
+		sharedClassifiers:    sharedClassifiers,
+		allowedSignals:       allowedSignals,
 		nowFn:                nowFn,
 	}, nil
 }
@@ -186,6 +248,11 @@ func (e *Engine) FingerprintScope(r *http.Request) string {
 	return Owner(r.Host, e.tenant(r))
 }
 
+// ParseFingerprint parses a client feature payload using the configured FingerprintProfile and request scope.
+func (e *Engine) ParseFingerprint(raw string, r *http.Request) fingerprint.Features {
+	return e.fpProfile.Parse(raw, e.FingerprintScope(r))
+}
+
 // Evaluate inspects an incoming HTTP request, checks active bans, applies busy-egress sparing
 // and twin splitting, and records co-occurrence links and busy-egress observations.
 func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, error) {
@@ -197,9 +264,9 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	session := e.session(r)
 	_, deviceID, issued := e.requestDeviceIdentity(r, now)
 
-	ids := e.buildIdentifiers(subject, deviceID, session, ip)
+	ids := e.buildIdentifiers(r, subject, deviceID, session, ip)
 	owner := Owner(r.Host, tenant)
-	sharedReason := e.sharedNetworkReason(ctx, owner, ip, now)
+	sharedReason := e.sharedNetworkReason(ctx, r, owner, ip, now)
 	busyEgress := sharedReason == SharedReasonBusyEgress
 
 	dec := Decision{
@@ -225,6 +292,14 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	if len(hits) > 0 {
 		dec.Allowed = false
 		dec.Hits = hits
+		if e.exemptFunc != nil {
+			if reason := e.exemptFunc(r, &dec); reason != "" {
+				dec.Allowed = true
+				dec.Exempt = true
+				dec.ExemptReason = reason
+				return dec, nil
+			}
+		}
 		if deviceID != "" && !issued.IsZero() && e.isTwinCopy(ctx, owner, deviceID, issued, now) {
 			if _, nextID := e.splitTwin(w, r, deviceID, now); nextID != "" {
 				dec.TwinSplit = true
@@ -234,7 +309,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 		return dec, nil
 	}
 
-	if deviceID != "" {
+	if len(ids) > 0 {
 		e.recordObservations(ctx, owner, ids, issued, sharedReason, now)
 	}
 	return dec, nil
@@ -249,9 +324,9 @@ func (e *Engine) BanVisitor(ctx context.Context, r *http.Request, source, reason
 	session := e.session(r)
 	_, deviceID, _ := e.requestDeviceIdentity(r, now)
 
-	ids := e.buildIdentifiers(subject, deviceID, session, ip)
+	ids := e.buildIdentifiers(r, subject, deviceID, session, ip)
 	owner := Owner(r.Host, tenant)
-	sharedReason := e.sharedNetworkReason(ctx, owner, ip, now)
+	sharedReason := e.sharedNetworkReason(ctx, r, owner, ip, now)
 
 	ban := Ban{
 		Host:        r.Host,
@@ -268,7 +343,7 @@ func (e *Engine) BanIdentifiers(ctx context.Context, ban Ban, ids []Identifier, 
 	now := e.now()
 	owner := Owner(ban.Host, ban.Tenant)
 
-	linked, err := e.store.Linked(ctx, owner, ids, now)
+	linked, err := e.store.Linked(ctx, owner, ids, e.spreadPolicy.Edges, now)
 	if err != nil {
 		return "", err
 	}
@@ -337,12 +412,12 @@ func (e *Engine) RecordFingerprint(ctx context.Context, r *http.Request, deviceI
 	ip := e.clientIP(r)
 
 	network := ""
-	if ip != "" && e.sharedNetworkReason(ctx, owner, ip, now) == "" {
+	if ip != "" && e.sharedNetworkReason(ctx, r, owner, ip, now) == "" {
 		network = RecoveryNetwork(ip)
 	}
 
 	deviceDigest := IdentityDigest(e.secret, KindDevice, deviceID)
-	churn, err := e.store.StoreFingerprint(ctx, owner, deviceDigest, deviceID, features, network, now)
+	churn, err := e.store.StoreFingerprint(ctx, owner, deviceDigest, deviceID, features, network, e.fpMatcher, now)
 	if err != nil {
 		return 0, err
 	}
@@ -361,9 +436,9 @@ func (e *Engine) RecordFingerprint(ctx context.Context, r *http.Request, deviceI
 	return churn, nil
 }
 
-// ReportSignal validates a client-reported anomaly against AllowedClientSignals and dispatches it to SignalHandler.
+// ReportSignal validates a client-reported anomaly against allowed signals and dispatches it to SignalHandler.
 func (e *Engine) ReportSignal(ctx context.Context, r *http.Request, action string, detail map[string]string) bool {
-	if !AllowedClientSignals[action] {
+	if !e.allowedSignals[action] {
 		return false
 	}
 	if e.signalHandler != nil {
@@ -438,28 +513,52 @@ func (e *Engine) requestDeviceIdentity(r *http.Request, now time.Time) (string, 
 	return "", "", time.Time{}
 }
 
-func (e *Engine) buildIdentifiers(subject, deviceID, sessionID, ip string) []Identifier {
+func (e *Engine) buildIdentifiers(r *http.Request, subject, deviceID, sessionID, ip string) []Identifier {
 	var ids []Identifier
+	seen := make(map[string]struct{}, 8)
+	add := func(id Identifier) {
+		if id.Kind == "" || id.Digest == "" {
+			return
+		}
+		key := id.Kind + "\x00" + id.Digest
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		if id.Label == "" {
+			if len(id.Digest) > 8 {
+				id.Label = id.Digest[:8]
+			} else {
+				id.Label = id.Digest
+			}
+		}
+		ids = append(ids, id)
+	}
 	if subject != "" {
 		d := IdentityDigest(e.secret, KindSubject, subject)
-		ids = append(ids, Identifier{Kind: KindSubject, Digest: d, Label: d[:8]})
+		add(Identifier{Kind: KindSubject, Digest: d, Label: d[:8]})
 	}
 	if deviceID != "" {
 		d := IdentityDigest(e.secret, KindDevice, deviceID)
-		ids = append(ids, Identifier{Kind: KindDevice, Digest: d, Label: d[:8]})
+		add(Identifier{Kind: KindDevice, Digest: d, Label: d[:8]})
 	}
 	if sessionID != "" {
 		d := IdentityDigest(e.secret, KindSession, sessionID)
-		ids = append(ids, Identifier{Kind: KindSession, Digest: d, Label: d[:8]})
+		add(Identifier{Kind: KindSession, Digest: d, Label: d[:8]})
+	}
+	for _, fn := range e.idExtractors {
+		for _, id := range fn(r) {
+			add(id)
+		}
 	}
 	if ip != "" {
 		d := IdentityDigest(e.secret, KindIP, ClientNetwork(ip))
-		ids = append(ids, Identifier{Kind: KindIP, Digest: d, Label: ip})
+		add(Identifier{Kind: KindIP, Digest: d, Label: ip})
 	}
 	return ids
 }
 
-func (e *Engine) sharedNetworkReason(ctx context.Context, owner, ip string, now time.Time) string {
+func (e *Engine) sharedNetworkReason(ctx context.Context, r *http.Request, owner, ip string, now time.Time) string {
 	if ip == "" {
 		return ""
 	}
@@ -471,6 +570,11 @@ func (e *Engine) sharedNetworkReason(ctx context.Context, owner, ip string, now 
 	}
 	if InPrefixes(ip, e.sharedPrefixes) {
 		return SharedReasonConfiguredCIDR
+	}
+	for _, fn := range e.sharedClassifiers {
+		if reason := fn(r, ip); reason != "" {
+			return reason
+		}
 	}
 	ipDigest := IdentityDigest(e.secret, KindIP, ClientNetwork(ip))
 	if busy, err := e.store.IsBusyEgress(ctx, owner, ipDigest, now); err == nil && busy {
@@ -547,7 +651,7 @@ func (e *Engine) recoverDevice(ctx context.Context, r *http.Request, owner strin
 	var accountDevices []string
 	if subject := e.subject(r); subject != "" {
 		subjID := Identifier{Kind: KindSubject, Digest: IdentityDigest(e.secret, KindSubject, subject)}
-		if linked, err := e.store.Linked(ctx, owner, []Identifier{subjID}, now); err == nil {
+		if linked, err := e.store.Linked(ctx, owner, []Identifier{subjID}, e.spreadPolicy.Edges, now); err == nil {
 			for _, id := range linked {
 				if id.Kind == KindDevice {
 					accountDevices = append(accountDevices, id.Digest)
@@ -556,10 +660,10 @@ func (e *Engine) recoverDevice(ctx context.Context, r *http.Request, owner strin
 		}
 	}
 	network := ""
-	if ip := e.clientIP(r); ip != "" && e.sharedNetworkReason(ctx, owner, ip, now) == "" {
+	if ip := e.clientIP(r); ip != "" && e.sharedNetworkReason(ctx, r, owner, ip, now) == "" {
 		network = RecoveryNetwork(ip)
 	}
-	match, err := e.store.RecoverFingerprint(ctx, owner, features, network, accountDevices, now)
+	match, err := e.store.RecoverFingerprint(ctx, owner, features, network, accountDevices, e.fpMatcher, now)
 	if err != nil || len(match.ID) != deviceIDHexLen {
 		return ""
 	}
@@ -573,44 +677,54 @@ func (e *Engine) recoverDevice(ctx context.Context, r *http.Request, owner strin
 }
 
 func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Identifier, issued time.Time, sharedReason string, now time.Time) {
-	var device, subject, ip *Identifier
-	for i := range ids {
-		switch ids[i].Kind {
-		case KindDevice:
-			device = &ids[i]
-		case KindSubject:
-			subject = &ids[i]
-		case KindIP:
-			ip = &ids[i]
-		}
-	}
-	if device == nil {
-		return
+	byKind := make(map[string][]Identifier, len(ids))
+	for _, id := range ids {
+		byKind[id.Kind] = append(byKind[id.Kind], id)
 	}
 
-	link := func(target *Identifier, ttl time.Duration, bothWays bool) {
-		key := owner + "|" + device.Digest + "|" + target.Kind + "|" + target.Digest
-		if e.linkCache.has(key, now) {
-			return
+	for _, rule := range e.spreadPolicy.LinkRules {
+		if rule.From == "" || rule.To == "" || rule.TTL <= 0 {
+			continue
 		}
-		if e.store.Link(ctx, owner, *device, *target, ttl, bothWays, now) == nil {
-			e.linkCache.set(key, now.Add(dedupWindow))
+		if rule.SkipIfSharedNet && sharedReason != "" {
+			continue
+		}
+		froms := byKind[rule.From]
+		tos := byKind[rule.To]
+		for _, a := range froms {
+			for _, b := range tos {
+				if a.Kind == b.Kind && a.Digest == b.Digest {
+					continue
+				}
+				key := owner + "|" + a.Kind + "|" + a.Digest + "|" + b.Kind + "|" + b.Digest
+				if e.linkCache.has(key, now) {
+					continue
+				}
+				if e.store.Link(ctx, owner, a, b, rule.TTL, rule.BothWays, now) == nil {
+					e.linkCache.set(key, now.Add(dedupWindow))
+				}
+			}
 		}
 	}
 
-	if subject != nil {
-		link(subject, accountLinkTTL, true)
+	devices := byKind[KindDevice]
+	ips := byKind[KindIP]
+	if len(devices) > 0 && len(ips) > 0 && (sharedReason == "" || sharedReason == SharedReasonBusyEgress) {
+		e.recordBusyEgress(ctx, owner, devices[0].Digest, ips[0].Digest, issued, now)
 	}
-	if ip == nil {
-		return
-	}
+}
 
-	switch sharedReason {
-	case "":
-		link(ip, ipLinkTTL, false)
-		e.recordBusyEgress(ctx, owner, device.Digest, ip.Digest, issued, now)
-	case SharedReasonBusyEgress:
-		e.recordBusyEgress(ctx, owner, device.Digest, ip.Digest, issued, now)
+func cloneSpreadPolicy(p SpreadPolicy) SpreadPolicy {
+	var edges map[string][]string
+	if p.Edges != nil {
+		edges = make(map[string][]string, len(p.Edges))
+		for k, v := range p.Edges {
+			edges[k] = slices.Clone(v)
+		}
+	}
+	return SpreadPolicy{
+		Edges:     edges,
+		LinkRules: slices.Clone(p.LinkRules),
 	}
 }
 

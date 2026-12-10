@@ -593,18 +593,17 @@ func (s *Store) Link(ctx context.Context, owner string, a, b opentivec.Identifie
 	return err
 }
 
-// Linked returns identifiers that bans should spread to from ids.
-func (s *Store) Linked(ctx context.Context, owner string, ids []opentivec.Identifier, _ time.Time) ([]opentivec.Identifier, error) {
+// Linked returns identifiers that bans should spread to from ids according to spreads
+// (source kind -> allowed target kinds). When spreads is nil, DefaultSpreadPolicy().Edges is used.
+func (s *Store) Linked(ctx context.Context, owner string, ids []opentivec.Identifier, spreads map[string][]string, _ time.Time) ([]opentivec.Identifier, error) {
 	if s.client == nil {
 		return nil, opentivec.ErrStoreUnavailable
 	}
+	if spreads == nil {
+		spreads = opentivec.DefaultSpreadPolicy().Edges
+	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
-
-	spreads := map[string][]string{
-		opentivec.KindDevice:  {opentivec.KindSubject, opentivec.KindIP},
-		opentivec.KindSubject: {opentivec.KindDevice},
-	}
 
 	pipe := s.client.Pipeline()
 	var reads []*goredis.StringSliceCmd
@@ -648,12 +647,15 @@ func (s *Store) Linked(ctx context.Context, owner string, ids []opentivec.Identi
 }
 
 // StoreFingerprint saves a device's feature map and network observation.
-func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, deviceID string, features fingerprint.Features, network string, now time.Time) (int, error) {
+func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, deviceID string, features fingerprint.Features, network string, matcher fingerprint.Matcher, now time.Time) (int, error) {
 	if s.client == nil {
 		return 0, opentivec.ErrStoreUnavailable
 	}
 	if deviceDigest == "" || len(features) == 0 {
 		return 0, nil
+	}
+	if matcher == nil {
+		matcher = fingerprint.DefaultBrowserProfile()
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
@@ -665,7 +667,7 @@ func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, devic
 	}
 	if len(prevFields) > 0 {
 		delete(prevFields, "_id")
-		if fingerprint.Churned(fingerprint.Features(prevFields), features) {
+		if matcher.Churned(fingerprint.Features(prevFields), features) {
 			ck := s.churnKey(owner, deviceDigest)
 			c, err := s.client.Incr(ctx, ck).Result()
 			if err != nil {
@@ -703,12 +705,15 @@ func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, devic
 
 // RecoverFingerprint searches accountDevices and recent devices on network (last 7 days)
 // for a unique match against features.
-func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features fingerprint.Features, network string, accountDevices []string, now time.Time) (opentivec.RecoverMatch, error) {
+func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (opentivec.RecoverMatch, error) {
 	if s.client == nil {
 		return opentivec.RecoverMatch{}, opentivec.ErrStoreUnavailable
 	}
 	if len(features) == 0 {
 		return opentivec.RecoverMatch{}, nil
+	}
+	if matcher == nil {
+		matcher = fingerprint.DefaultBrowserProfile()
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
@@ -760,7 +765,7 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 		}
 		id := fields["_id"]
 		delete(fields, "_id")
-		if id == "" || id == match.ID || !fingerprint.Same(fingerprint.Features(fields), features) {
+		if id == "" || id == match.ID || !matcher.Same(fingerprint.Features(fields), features) {
 			continue
 		}
 		if match.ID != "" {

@@ -408,6 +408,9 @@ async function main() {
         });
         assert.ok(entityId, "expected entity_id from /admin/ban");
 
+        // Wait past the 1-second token timestamp boundary so twin recovery gets a strictly newer issue time.
+        await new Promise((r) => setTimeout(r, 1100));
+
         // Twin (same image, no storage) recovers the banned device ID on the same /24.
         const twinVisit = await visit(twin, "198.51.103.11");
         assert.equal(twinVisit.deviceId, origVisit.deviceId, "twin should initially recover banned device ID");

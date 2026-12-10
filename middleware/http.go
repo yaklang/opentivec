@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/yaklang/opentivec"
-	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/web"
 )
 
@@ -140,7 +139,7 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 			rawFeatures := fieldOrData(payload.F, payload.Data, "f")
 			restore := fieldOrData(payload.Restore, payload.Data, "restore")
 
-			features := fingerprint.Parse(rawFeatures, h.Engine.FingerprintScope(r))
+			features := h.Engine.ParseFingerprint(rawFeatures, r)
 			token, deviceID := h.Engine.EnsureDevice(w, r, restore, features)
 			if deviceID != "" && len(features) > 0 {
 				_, _ = h.Engine.RecordFingerprint(r.Context(), r, deviceID, features)

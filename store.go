@@ -38,17 +38,19 @@ type Store interface {
 	// Link records a co-occurrence edge between a and b under owner for ttl.
 	Link(ctx context.Context, owner string, a, b Identifier, ttl time.Duration, bothWays bool, now time.Time) error
 
-	// Linked returns identifiers that bans should spread to from ids:
-	// device -> subject, ip; subject -> device; ip never spreads to devices.
-	Linked(ctx context.Context, owner string, ids []Identifier, now time.Time) ([]Identifier, error)
+	// Linked returns identifiers that bans should spread to from ids according to spreads
+	// (source kind -> allowed target kinds). When spreads is nil, DefaultSpreadPolicy().Edges is used.
+	Linked(ctx context.Context, owner string, ids []Identifier, spreads map[string][]string, now time.Time) ([]Identifier, error)
 
 	// StoreFingerprint saves a device's feature map and network observation (/24 or /48).
+	// matcher is used to detect fingerprint churn (nil defaults to fingerprint.DefaultBrowserProfile()).
 	// Returns the 24-hour churn count (how many times similarity dropped below churn threshold).
-	StoreFingerprint(ctx context.Context, owner, deviceDigest, deviceID string, features fingerprint.Features, network string, now time.Time) (churn int, err error)
+	StoreFingerprint(ctx context.Context, owner, deviceDigest, deviceID string, features fingerprint.Features, network string, matcher fingerprint.Matcher, now time.Time) (churn int, err error)
 
 	// RecoverFingerprint searches accountDevices and recent devices on network (last 7 days)
-	// for a unique match against features. Returns zero RecoverMatch if none or ambiguous (>1 match).
-	RecoverFingerprint(ctx context.Context, owner string, features fingerprint.Features, network string, accountDevices []string, now time.Time) (RecoverMatch, error)
+	// for a unique match against features using matcher (nil defaults to fingerprint.DefaultBrowserProfile()).
+	// Returns zero RecoverMatch if none or ambiguous (>1 match).
+	RecoverFingerprint(ctx context.Context, owner string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (RecoverMatch, error)
 
 	// MarkRecovered places a recovered device identity on 7-day twin probation with its newly issued token timestamp.
 	MarkRecovered(ctx context.Context, owner, deviceDigest string, issued time.Time) error

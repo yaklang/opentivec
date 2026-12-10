@@ -34,6 +34,7 @@ type stubStore struct {
 	putBanEntityID string
 
 	linkedResult []Identifier
+	lastSpreads  map[string][]string
 	flagged      bool
 
 	liftCalls []struct {
@@ -44,9 +45,11 @@ type stubStore struct {
 	linkCalls    []linkCall
 	inheritCalls []inheritCall
 
-	churnResult       int
-	storedFPs         int
-	lastStoredNetwork string
+	churnResult        int
+	storedFPs          int
+	lastStoredNetwork  string
+	lastStoreMatcher   fingerprint.Matcher
+	lastRecoverMatcher fingerprint.Matcher
 
 	recoverResult    RecoverMatch
 	markedRecovered  []string
@@ -94,17 +97,20 @@ func (s *stubStore) Link(_ context.Context, owner string, a, b Identifier, ttl t
 	return nil
 }
 
-func (s *stubStore) Linked(_ context.Context, _ string, _ []Identifier, _ time.Time) ([]Identifier, error) {
+func (s *stubStore) Linked(_ context.Context, _ string, _ []Identifier, spreads map[string][]string, _ time.Time) ([]Identifier, error) {
+	s.lastSpreads = spreads
 	return s.linkedResult, nil
 }
 
-func (s *stubStore) StoreFingerprint(_ context.Context, _, _, _ string, _ fingerprint.Features, network string, _ time.Time) (int, error) {
+func (s *stubStore) StoreFingerprint(_ context.Context, _, _, _ string, _ fingerprint.Features, network string, matcher fingerprint.Matcher, _ time.Time) (int, error) {
 	s.storedFPs++
 	s.lastStoredNetwork = network
+	s.lastStoreMatcher = matcher
 	return s.churnResult, nil
 }
 
-func (s *stubStore) RecoverFingerprint(_ context.Context, _ string, _ fingerprint.Features, _ string, _ []string, _ time.Time) (RecoverMatch, error) {
+func (s *stubStore) RecoverFingerprint(_ context.Context, _ string, _ fingerprint.Features, _ string, _ []string, matcher fingerprint.Matcher, _ time.Time) (RecoverMatch, error) {
+	s.lastRecoverMatcher = matcher
 	return s.recoverResult, nil
 }
 
@@ -489,5 +495,215 @@ func TestRecordFingerprintAndReportSignal(t *testing.T) {
 	}
 	if len(signals) != 2 || signals[1].Name != SignalCanvasNoise {
 		t.Fatalf("expected canvas_noise signal, got %+v", signals)
+	}
+}
+
+func TestCustomIdentifierExtractorAndSpreadPolicy(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	ipDigest := IdentityDigest("secret", KindIP, "203.0.113.10")
+	st := &stubStore{
+		linkedResult: []Identifier{{Kind: KindIP, Digest: ipDigest, Label: "203.0.113.10"}},
+	}
+
+	policy := DefaultSpreadPolicy()
+	policy.Edges["api_key"] = []string{KindIP}
+	policy.LinkRules = append(policy.LinkRules, LinkRule{
+		From:            "api_key",
+		To:              KindIP,
+		TTL:             24 * time.Hour,
+		BothWays:        false,
+		SkipIfSharedNet: true,
+	})
+
+	eng, err := NewEngine(Config{
+		Secret:           "secret",
+		Store:            st,
+		ClientIPResolver: func(r *http.Request) string { return "203.0.113.10" },
+		SpreadPolicy:     &policy,
+		IdentifierExtractors: []IdentifierExtractor{
+			func(r *http.Request) []Identifier {
+				key := r.Header.Get("X-API-Key")
+				if key == "" {
+					return nil
+				}
+				d := IdentityDigest("secret", "api_key", key)
+				return []Identifier{
+					{Kind: "api_key", Digest: d},
+					{Kind: "api_key", Digest: d}, // duplicate should be deduped
+				}
+			},
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://api.example.com/v1/data", nil)
+	req.Header.Set("X-API-Key", "sk-live-123")
+
+	dec, err := eng.Evaluate(httptest.NewRecorder(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dec.Allowed {
+		t.Fatalf("expected allowed, got %+v", dec)
+	}
+	if len(dec.Identifiers) != 2 || dec.Identifiers[0].Kind != "api_key" || dec.Identifiers[1].Kind != KindIP {
+		t.Fatalf("expected [api_key, ip] ordered and deduped, got %+v", dec.Identifiers)
+	}
+	if dec.Identifiers[0].Label == "" {
+		t.Fatal("expected default label for custom identifier")
+	}
+	if len(st.linkCalls) != 1 || st.linkCalls[0].a.Kind != "api_key" || st.linkCalls[0].b.Kind != KindIP || st.linkCalls[0].ttl != 24*time.Hour {
+		t.Fatalf("expected api_key->ip link call, got %+v", st.linkCalls)
+	}
+
+	// Second call within dedup window does not re-link.
+	if _, err := eng.Evaluate(httptest.NewRecorder(), req); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.linkCalls) != 1 {
+		t.Fatalf("expected hourly dedup for custom link, got %d calls", len(st.linkCalls))
+	}
+
+	// Banning api_key passes custom spread edges to Store.Linked and bans linked IP.
+	if _, err := eng.BanVisitor(context.Background(), req, "rate", "abuse", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.lastSpreads["api_key"]) != 1 || st.lastSpreads["api_key"][0] != KindIP {
+		t.Fatalf("expected custom spread edges for api_key, got %+v", st.lastSpreads)
+	}
+	if len(st.putBanCalls) != 1 || len(st.putBanCalls[0].ids) != 2 {
+		t.Fatalf("expected PutBan with api_key and ip, got %+v", st.putBanCalls)
+	}
+}
+
+func TestEvaluateExemptFunc(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	st := &stubStore{
+		hits: []Hit{{Entity: "ent-ban", Source: "waf", Left: time.Hour, Created: now.Add(-time.Minute), MatchedKind: KindIP}},
+	}
+	eng, err := NewEngine(Config{
+		Secret: "secret",
+		Store:  st,
+		ExemptFunc: func(r *http.Request, d *Decision) string {
+			if r.Header.Get("X-Internal-Audit") == "1" && len(d.Hits) > 0 {
+				return "internal_audit"
+			}
+			return ""
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.Header.Set("X-Internal-Audit", "1")
+	dec, err := eng.Evaluate(httptest.NewRecorder(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dec.Allowed || !dec.Exempt || dec.ExemptReason != "internal_audit" || len(dec.Hits) != 1 {
+		t.Fatalf("expected exempt decision preserving hits, got %+v", dec)
+	}
+
+	// Without exemption header, request remains blocked.
+	reqBlocked := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	decBlocked, err := eng.Evaluate(httptest.NewRecorder(), reqBlocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decBlocked.Allowed || decBlocked.Exempt || decBlocked.ExemptReason != "" {
+		t.Fatalf("expected blocked non-exempt decision, got %+v", decBlocked)
+	}
+}
+
+func TestCustomSharedNetworkClassifier(t *testing.T) {
+	st := &stubStore{}
+	eng, err := NewEngine(Config{
+		Secret:           "secret",
+		Store:            st,
+		ClientIPResolver: func(r *http.Request) string { return "203.0.113.77" },
+		SharedNetworkClassifiers: []SharedNetworkClassifier{
+			func(r *http.Request, ip string) string {
+				if r.Header.Get("X-Proxy-Tier") == "corporate" {
+					return "corp_proxy"
+				}
+				return ""
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.Header.Set("X-Proxy-Tier", "corporate")
+	dec, err := eng.Evaluate(httptest.NewRecorder(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dec.SharedNetwork || dec.SharedReason != "corp_proxy" {
+		t.Fatalf("expected custom shared network reason corp_proxy, got %+v", dec)
+	}
+}
+
+func TestCustomFingerprintProfileAndParse(t *testing.T) {
+	st := &stubStore{}
+	customProfile := fingerprint.DefaultBrowserProfile().WithFeatures(map[string]int{"x1": 3})
+	eng, err := NewEngine(Config{
+		Secret:             "secret",
+		Store:              st,
+		FingerprintProfile: customProfile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", nil)
+	feats := eng.ParseFingerprint("gl:a1b2c3d4,x1:deadbeef,unknown:11223344", req)
+	if len(feats) != 2 || feats["gl"] == "" || feats["x1"] == "" {
+		t.Fatalf("expected gl and x1 parsed by custom profile, got %v", feats)
+	}
+
+	if _, err := eng.RecordFingerprint(context.Background(), req, NewDeviceID(), feats); err != nil {
+		t.Fatal(err)
+	}
+	if st.lastStoreMatcher != customProfile {
+		t.Fatal("expected Engine to pass configured FingerprintProfile as matcher to StoreFingerprint")
+	}
+}
+
+func TestCustomAllowedClientSignals(t *testing.T) {
+	st := &stubStore{}
+	var signals []Signal
+	eng, err := NewEngine(Config{
+		Secret: "secret",
+		Store:  st,
+		AllowedClientSignals: map[string]bool{
+			"headless_probe": true,
+		},
+		SignalHandler: func(_ context.Context, _ *http.Request, sig Signal) {
+			signals = append(signals, sig)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", nil)
+	if !eng.ReportSignal(context.Background(), req, "headless_probe", map[string]string{"v": "1"}) {
+		t.Fatal("expected custom signal headless_probe to be accepted")
+	}
+	if !eng.ReportSignal(context.Background(), req, SignalCanvasNoise, nil) {
+		t.Fatal("expected built-in signal canvas_noise to remain accepted")
+	}
+	if eng.ReportSignal(context.Background(), req, "unlisted_signal", nil) {
+		t.Fatal("expected unlisted_signal to be rejected")
+	}
+	if len(signals) != 2 || signals[0].Name != "headless_probe" || signals[1].Name != SignalCanvasNoise {
+		t.Fatalf("unexpected signals: %+v", signals)
 	}
 }

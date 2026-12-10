@@ -240,7 +240,7 @@ func TestFlaggedInheritAndLift(t *testing.T) {
 	}
 
 	// Edges cleared -> Linked returns nothing for dev1.
-	linked, _ := s.Linked(ctx, owner, []opentivec.Identifier{dev1}, tLift.Add(time.Minute))
+	linked, _ := s.Linked(ctx, owner, []opentivec.Identifier{dev1}, nil, tLift.Add(time.Minute))
 	if len(linked) != 0 {
 		t.Fatalf("expected edges cleared after lift, got %+v", linked)
 	}
@@ -260,7 +260,7 @@ func TestLinkSpreadAndCap(t *testing.T) {
 	_ = s.Link(ctx, owner, dev, ip, time.Hour, true, now)
 
 	// Device spreads to subject and ip.
-	got, err := s.Linked(ctx, owner, []opentivec.Identifier{dev}, now)
+	got, err := s.Linked(ctx, owner, []opentivec.Identifier{dev}, nil, now)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("expected 2 linked from device, got %+v, err=%v", got, err)
 	}
@@ -271,13 +271,13 @@ func TestLinkSpreadAndCap(t *testing.T) {
 	}
 
 	// Subject spreads to device only.
-	got, _ = s.Linked(ctx, owner, []opentivec.Identifier{subj}, now)
+	got, _ = s.Linked(ctx, owner, []opentivec.Identifier{subj}, nil, now)
 	if len(got) != 1 || got[0].Kind != opentivec.KindDevice {
 		t.Fatalf("expected 1 device linked from subject, got %+v", got)
 	}
 
 	// IP never spreads.
-	got, _ = s.Linked(ctx, owner, []opentivec.Identifier{ip}, now)
+	got, _ = s.Linked(ctx, owner, []opentivec.Identifier{ip}, nil, now)
 	if len(got) != 0 {
 		t.Fatalf("expected IP never spreads, got %+v", got)
 	}
@@ -288,7 +288,7 @@ func TestLinkSpreadAndCap(t *testing.T) {
 		u := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: fmt.Sprintf("u%02d", i), Label: "u"}
 		_ = s.Link(ctx, owner, devCap, u, time.Hour, false, now.Add(time.Duration(i)*time.Second))
 	}
-	got, _ = s.Linked(ctx, owner, []opentivec.Identifier{devCap}, now.Add(2*time.Minute))
+	got, _ = s.Linked(ctx, owner, []opentivec.Identifier{devCap}, nil, now.Add(2*time.Minute))
 	if len(got) != 64 {
 		t.Fatalf("expected 64 capped edges, got %d", len(got))
 	}
@@ -301,42 +301,170 @@ func TestFingerprintStoreChurnRecoverAndConflict(t *testing.T) {
 	owner := "t:1"
 
 	f1 := makeFeatures("machine-a")
-	churn, err := s.StoreFingerprint(ctx, owner, "dig-a", "id-a", f1, "1.2.3.0", now)
+	churn, err := s.StoreFingerprint(ctx, owner, "dig-a", "id-a", f1, "1.2.3.0", nil, now)
 	if err != nil || churn != 0 {
 		t.Fatalf("initial StoreFingerprint: churn=%d, err=%v", churn, err)
 	}
 
 	// Unique recovery via network.
-	match, err := s.RecoverFingerprint(ctx, owner, f1, "1.2.3.0", nil, now.Add(time.Hour))
+	match, err := s.RecoverFingerprint(ctx, owner, f1, "1.2.3.0", nil, nil, now.Add(time.Hour))
 	if err != nil || match.ID != "id-a" || match.Device != "dig-a" || match.Account {
 		t.Fatalf("expected network recovery match, got %+v, err=%v", match, err)
 	}
 
 	// Recovery via accountDevices sets Account=true, and duplicate in network does not conflict.
-	match, err = s.RecoverFingerprint(ctx, owner, f1, "1.2.3.0", []string{"dig-a"}, now.Add(time.Hour))
+	match, err = s.RecoverFingerprint(ctx, owner, f1, "1.2.3.0", []string{"dig-a"}, nil, now.Add(time.Hour))
 	if err != nil || match.ID != "id-a" || !match.Account {
 		t.Fatalf("expected account recovery match, got %+v, err=%v", match, err)
 	}
 
 	// Conflict abort: another distinct device ID with identical fingerprint on same network.
-	_, err = s.StoreFingerprint(ctx, owner, "dig-b", "id-b", f1, "1.2.3.0", now.Add(2*time.Hour))
+	_, err = s.StoreFingerprint(ctx, owner, "dig-b", "id-b", f1, "1.2.3.0", nil, now.Add(2*time.Hour))
 	if err != nil {
 		t.Fatalf("StoreFingerprint b: %v", err)
 	}
-	match, err = s.RecoverFingerprint(ctx, owner, f1, "1.2.3.0", nil, now.Add(3*time.Hour))
+	match, err = s.RecoverFingerprint(ctx, owner, f1, "1.2.3.0", nil, nil, now.Add(3*time.Hour))
 	if err != nil || match.ID != "" {
 		t.Fatalf("expected strict abort on conflict, got %+v, err=%v", match, err)
 	}
 
 	// Churn detection when features change drastically.
 	fOther := makeFeatures("completely-different")
-	churn, err = s.StoreFingerprint(ctx, owner, "dig-a", "id-a", fOther, "1.2.3.0", now.Add(4*time.Hour))
+	churn, err = s.StoreFingerprint(ctx, owner, "dig-a", "id-a", fOther, "1.2.3.0", nil, now.Add(4*time.Hour))
 	if err != nil || churn != 1 {
 		t.Fatalf("expected churn=1, got %d, err=%v", churn, err)
 	}
-	churn, err = s.StoreFingerprint(ctx, owner, "dig-a", "id-a", f1, "1.2.3.0", now.Add(5*time.Hour))
+	churn, err = s.StoreFingerprint(ctx, owner, "dig-a", "id-a", f1, "1.2.3.0", nil, now.Add(5*time.Hour))
 	if err != nil || churn != 2 {
 		t.Fatalf("expected churn=2, got %d, err=%v", churn, err)
+	}
+}
+
+func TestLinkedCustomSpreads(t *testing.T) {
+	ctx := context.Background()
+	s := memory.New()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	owner := "a.com"
+
+	apiKey := opentivec.Identifier{Kind: "api_key", Digest: "k1", Label: "k1"}
+	appDev := opentivec.Identifier{Kind: "app_device", Digest: "ad1", Label: "ad1"}
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d1", Label: "d1"}
+	subj := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "u1", Label: "u1"}
+	ip := opentivec.Identifier{Kind: opentivec.KindIP, Digest: "ip1", Label: "1.2.3.4"}
+
+	_ = s.Link(ctx, owner, apiKey, ip, time.Hour, true, now)
+	_ = s.Link(ctx, owner, apiKey, subj, time.Hour, true, now)
+	_ = s.Link(ctx, owner, appDev, subj, time.Hour, true, now)
+	_ = s.Link(ctx, owner, appDev, ip, time.Hour, true, now)
+	_ = s.Link(ctx, owner, dev, subj, time.Hour, true, now)
+
+	customSpreads := map[string][]string{
+		"api_key":    {opentivec.KindIP},
+		"app_device": {opentivec.KindSubject, opentivec.KindIP},
+	}
+
+	// api_key spreads only to ip, not subject.
+	got, err := s.Linked(ctx, owner, []opentivec.Identifier{apiKey}, customSpreads, now)
+	if err != nil || len(got) != 1 || got[0].Kind != opentivec.KindIP || got[0].Digest != "ip1" || !got[0].Linked {
+		t.Fatalf("expected api_key -> [ip], got %+v, err=%v", got, err)
+	}
+
+	// app_device spreads to both subject and ip.
+	got, err = s.Linked(ctx, owner, []opentivec.Identifier{appDev}, customSpreads, now)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("expected app_device -> [subject, ip], got %+v, err=%v", got, err)
+	}
+
+	// device is not in customSpreads, so it does not spread.
+	got, err = s.Linked(ctx, owner, []opentivec.Identifier{dev}, customSpreads, now)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("expected device not to spread under customSpreads, got %+v, err=%v", got, err)
+	}
+
+	// Empty non-nil spreads disables all spreading (distinct from nil default).
+	got, err = s.Linked(ctx, owner, []opentivec.Identifier{dev}, map[string][]string{}, now)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("expected empty spreads to return nothing, got %+v, err=%v", got, err)
+	}
+}
+
+func TestFingerprintCustomProfile(t *testing.T) {
+	ctx := context.Background()
+	s := memory.New()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	owner := "t:mobile"
+
+	mobileProfile := &fingerprint.Profile{
+		Weights: map[string]int{
+			"model":  3,
+			"os":     3,
+			"screen": 2,
+			"lang":   1,
+		},
+		SameThreshold:  0.75,
+		StableWeight:   3,
+		MinStableEqual: 2,
+		MinCommon:      3,
+		ChurnThreshold: 0.5,
+	}
+
+	f1 := fingerprint.Features{
+		"model":  "m-1",
+		"os":     "ios-18",
+		"screen": "1179x2556",
+		"lang":   "zh-CN",
+	}
+	churn, err := s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", f1, "10.0.1.0", mobileProfile, now)
+	if err != nil || churn != 0 {
+		t.Fatalf("initial StoreFingerprint: churn=%d, err=%v", churn, err)
+	}
+
+	// Default browser profile cannot match 4-feature mobile fingerprint.
+	match, err := s.RecoverFingerprint(ctx, owner, f1, "10.0.1.0", nil, nil, now.Add(time.Minute))
+	if err != nil || match.ID != "" {
+		t.Fatalf("expected no match under default browser profile, got %+v, err=%v", match, err)
+	}
+
+	// Custom mobile profile matches even when low-weight feature (lang) changes (8/9 = 0.89 >= 0.75, stable=2, common=4).
+	fMinor := fingerprint.Features{
+		"model":  "m-1",
+		"os":     "ios-18",
+		"screen": "1179x2556",
+		"lang":   "en-US",
+	}
+	match, err = s.RecoverFingerprint(ctx, owner, fMinor, "10.0.1.0", nil, mobileProfile, now.Add(2*time.Minute))
+	if err != nil || match.ID != "id-m1" || match.Device != "dig-m1" {
+		t.Fatalf("expected match under mobile profile, got %+v, err=%v", match, err)
+	}
+
+	// Changing a stable feature fails MinStableEqual (1 < 2) and SameThreshold (6/9 < 0.75).
+	fDiffStable := fingerprint.Features{
+		"model":  "m-2",
+		"os":     "ios-18",
+		"screen": "1179x2556",
+		"lang":   "zh-CN",
+	}
+	match, err = s.RecoverFingerprint(ctx, owner, fDiffStable, "10.0.1.0", nil, mobileProfile, now.Add(3*time.Minute))
+	if err != nil || match.ID != "" {
+		t.Fatalf("expected no match when stable feature differs, got %+v, err=%v", match, err)
+	}
+
+	// Minor change does not trigger churn.
+	churn, err = s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", fMinor, "10.0.1.0", mobileProfile, now.Add(4*time.Minute))
+	if err != nil || churn != 0 {
+		t.Fatalf("expected churn=0 for minor change, got %d, err=%v", churn, err)
+	}
+
+	// Drastic change triggers churn under mobile profile (share 1/9 < 0.5, common 4 >= 3).
+	fChurn := fingerprint.Features{
+		"model":  "m-99",
+		"os":     "android-15",
+		"screen": "1080x2400",
+		"lang":   "en-US",
+	}
+	churn, err = s.StoreFingerprint(ctx, owner, "dig-m1", "id-m1", fChurn, "10.0.1.0", mobileProfile, now.Add(5*time.Minute))
+	if err != nil || churn != 1 {
+		t.Fatalf("expected churn=1 under mobile profile, got %d, err=%v", churn, err)
 	}
 }
 

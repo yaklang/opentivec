@@ -107,6 +107,8 @@ type Signal struct {
 // Decision is the result of evaluating an incoming HTTP request.
 type Decision struct {
 	Allowed       bool
+	Exempt        bool
+	ExemptReason  string
 	Hits          []Hit
 	DeviceID      string
 	DeviceIssued  time.Time
@@ -119,6 +121,53 @@ type Decision struct {
 	BusyEgress    bool
 	TwinSplit     bool
 	ReleasedMs    int64
+}
+
+// IdentifierExtractor extracts additional custom strong identifiers (e.g. app_device, api_key, openid, ja4)
+// from an HTTP request. Returned identifiers participate in ban lookup, banning, and co-occurrence linking.
+type IdentifierExtractor func(r *http.Request) []Identifier
+
+// ExemptFunc evaluates whether a request should be exempted from blocking (e.g. verified crawlers,
+// allowlisted partners, known internal testers). Return a non-empty reason to allow the request
+// while keeping Decision.Hits populated for audit logging.
+type ExemptFunc func(r *http.Request, d *Decision) string
+
+// SharedNetworkClassifier allows callers to extend shared-network detection (e.g. untrusted forwarding peers).
+// Return a non-empty reason string if ip should be treated as a shared egress.
+type SharedNetworkClassifier func(r *http.Request, ip string) string
+
+// LinkRule defines a co-occurrence edge automatically recorded between two identifier kinds.
+type LinkRule struct {
+	From            string
+	To              string
+	TTL             time.Duration
+	BothWays        bool
+	SkipIfSharedNet bool
+}
+
+// SpreadPolicy configures how bans spread across co-occurring identifiers and how edges are recorded.
+type SpreadPolicy struct {
+	// Edges maps a source identifier kind to the target kinds a ban may spread to.
+	// Example: {"device": {"subject", "ip"}, "subject": {"device"}}.
+	Edges map[string][]string
+	// LinkRules defines which co-occurring identifier pairs are recorded during request evaluation.
+	LinkRules []LinkRule
+}
+
+// DefaultSpreadPolicy returns the built-in entity spreading and co-occurrence rules:
+//   - Spread: device -> {subject, ip}, subject -> {device}; ip never spreads to devices.
+//   - Links: device <-> subject (30d), device -> non-shared ip (7d).
+func DefaultSpreadPolicy() SpreadPolicy {
+	return SpreadPolicy{
+		Edges: map[string][]string{
+			KindDevice:  {KindSubject, KindIP},
+			KindSubject: {KindDevice},
+		},
+		LinkRules: []LinkRule{
+			{From: KindDevice, To: KindSubject, TTL: 30 * 24 * time.Hour, BothWays: true},
+			{From: KindDevice, To: KindIP, TTL: 7 * 24 * time.Hour, BothWays: false, SkipIfSharedNet: true},
+		},
+	}
 }
 
 // SubjectResolver extracts a verified account identifier from an HTTP request.

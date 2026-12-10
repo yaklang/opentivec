@@ -1,15 +1,16 @@
-// Package fingerprint parses and compares 24-feature browser fingerprints with weighted tolerance.
-// Only digests are stored: the browser hashes each feature to 8 hex characters, and the server
+// Package fingerprint parses and compares weighted device/client fingerprints with tolerance.
+// Only digests are stored: clients hash each feature to fixed-length hex digests, and the server
 // re-hashes each digest with the tenant/site scope so stored digests mean nothing outside it.
 package fingerprint
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"strings"
 )
 
-// Weights of the 24 browser features by stability on one machine:
+// Weights of the default 24 browser features by stability on one machine:
 //   - 3: hardware and system (GPU, WebGL params/precision, fonts, CPU, memory, platform, Math, codecs)
 //   - 2: settings or updates (canvas, audio, timezone, timezone offset, Intl, voices, vendor)
 //   - 1: monitor or window (screen, available area, color depth, pixel ratio, touch, pointer, languages, storage quota)
@@ -21,26 +22,100 @@ var Weights = map[string]int{
 
 const (
 	// SameThreshold is the weighted share of equal features for "the same machine".
-	// 0.82 tolerates moving a laptop to an external monitor with scaling and browser language change
-	// (screen, avail, pixel ratio, language, Intl, canvas: 8/49 -> 0.837), while different hardware
-	// (CPU, GPU, params, platform: 12/49 -> 0.755) remains a distinct machine.
 	SameThreshold   = 0.82
-	MinStableEqual  = 3   // at least this many weight-3 features equal
+	MinStableEqual  = 3   // at least this many stable features equal
 	MinCommon       = 10  // compared over at least this many features
 	ChurnThreshold  = 0.5 // similarity below this counts as a major fingerprint churn
 	FeatureHexChars = 8
+	StableWeight    = 3
 )
 
-// Features maps a 2-letter feature code to its scoped digest.
+// Features maps a feature code to its scoped digest.
 type Features map[string]string
 
-// Parse reads the browser's "code:digest,code:digest" payload, keeping known features with valid
-// 8-char hex digests, each re-hashed with scope.
-func Parse(raw, scope string) Features {
+// Matcher compares two feature maps to determine identity equivalence and churn.
+// Custom implementations can replace or extend the default weighted matcher.
+type Matcher interface {
+	Same(a, b Features) bool
+	Churned(prev, next Features) bool
+}
+
+// Profile defines a configurable feature set, stability weights, and matching thresholds.
+// Use DefaultBrowserProfile() for the built-in 24-feature web profile, or construct a custom
+// Profile for mobile apps, mini-programs, or TLS/HTTP2 fingerprints.
+type Profile struct {
+	Weights         map[string]int
+	SameThreshold   float64
+	StableWeight    int
+	MinStableEqual  int
+	MinCommon       int
+	ChurnThreshold  float64
+	FeatureHexChars int
+}
+
+// DefaultBrowserProfile returns a copy of the built-in 24-feature browser fingerprint profile.
+func DefaultBrowserProfile() *Profile {
+	return &Profile{
+		Weights:         maps.Clone(Weights),
+		SameThreshold:   SameThreshold,
+		StableWeight:    StableWeight,
+		MinStableEqual:  MinStableEqual,
+		MinCommon:       MinCommon,
+		ChurnThreshold:  ChurnThreshold,
+		FeatureHexChars: FeatureHexChars,
+	}
+}
+
+// WithFeatures returns a cloned Profile with extra feature weights merged in.
+func (p *Profile) WithFeatures(extra map[string]int) *Profile {
+	base := p.normalized()
+	out := *base
+	out.Weights = maps.Clone(base.Weights)
+	for k, v := range extra {
+		if v > 0 {
+			out.Weights[k] = v
+		}
+	}
+	return &out
+}
+
+func (p *Profile) normalized() *Profile {
+	if p == nil {
+		return DefaultBrowserProfile()
+	}
+	out := *p
+	if len(out.Weights) == 0 {
+		out.Weights = Weights
+	}
+	if out.SameThreshold <= 0 {
+		out.SameThreshold = SameThreshold
+	}
+	if out.StableWeight <= 0 {
+		out.StableWeight = StableWeight
+	}
+	if out.MinStableEqual <= 0 {
+		out.MinStableEqual = MinStableEqual
+	}
+	if out.MinCommon <= 0 {
+		out.MinCommon = MinCommon
+	}
+	if out.ChurnThreshold <= 0 {
+		out.ChurnThreshold = ChurnThreshold
+	}
+	if out.FeatureHexChars <= 0 {
+		out.FeatureHexChars = FeatureHexChars
+	}
+	return &out
+}
+
+// Parse reads a "code:digest,code:digest" payload using the profile's feature whitelist and
+// digest length, re-hashing each valid digest with scope.
+func (p *Profile) Parse(raw, scope string) Features {
+	cfg := p.normalized()
 	out := Features{}
 	for _, item := range strings.Split(raw, ",") {
 		code, digest, ok := strings.Cut(item, ":")
-		if !ok || Weights[code] == 0 || len(digest) != FeatureHexChars {
+		if !ok || cfg.Weights[code] <= 0 || len(digest) != cfg.FeatureHexChars {
 			continue
 		}
 		if _, err := hex.DecodeString(digest); err != nil {
@@ -52,21 +127,25 @@ func Parse(raw, scope string) Features {
 	return out
 }
 
-// Similarity returns the weighted share of equal common features, how many weight-3 features matched,
+// Similarity returns the weighted share of equal common features, how many stable features matched,
 // and the total number of common features compared.
-func Similarity(a, b Features) (share float64, stableEqual, common int) {
+func (p *Profile) Similarity(a, b Features) (share float64, stableEqual, common int) {
+	cfg := p.normalized()
 	total, equal := 0, 0
 	for code, digest := range a {
 		other, ok := b[code]
 		if !ok {
 			continue
 		}
-		weight := Weights[code]
+		weight := cfg.Weights[code]
+		if weight <= 0 {
+			continue
+		}
 		common++
 		total += weight
 		if digest == other {
 			equal += weight
-			if weight == 3 {
+			if weight >= cfg.StableWeight {
 				stableEqual++
 			}
 		}
@@ -77,14 +156,32 @@ func Similarity(a, b Features) (share float64, stableEqual, common int) {
 	return float64(equal) / float64(total), stableEqual, common
 }
 
-// Same reports whether two fingerprints belong to the same machine.
-func Same(a, b Features) bool {
-	share, stable, common := Similarity(a, b)
-	return share >= SameThreshold && stable >= MinStableEqual && common >= MinCommon
+// Same reports whether two fingerprints belong to the same machine under this profile.
+func (p *Profile) Same(a, b Features) bool {
+	cfg := p.normalized()
+	share, stable, common := cfg.Similarity(a, b)
+	return share >= cfg.SameThreshold && stable >= cfg.MinStableEqual && common >= cfg.MinCommon
 }
 
 // Churned reports whether the change from prev to next indicates anti-fingerprint randomization.
-func Churned(prev, next Features) bool {
-	share, _, common := Similarity(prev, next)
-	return common >= MinCommon && share < ChurnThreshold
+func (p *Profile) Churned(prev, next Features) bool {
+	cfg := p.normalized()
+	share, _, common := cfg.Similarity(prev, next)
+	return common >= cfg.MinCommon && share < cfg.ChurnThreshold
 }
+
+var defaultProfile = DefaultBrowserProfile()
+
+// Parse parses a feature payload using DefaultBrowserProfile.
+func Parse(raw, scope string) Features { return defaultProfile.Parse(raw, scope) }
+
+// Similarity compares two feature maps using DefaultBrowserProfile.
+func Similarity(a, b Features) (share float64, stableEqual, common int) {
+	return defaultProfile.Similarity(a, b)
+}
+
+// Same reports whether two fingerprints match under DefaultBrowserProfile.
+func Same(a, b Features) bool { return defaultProfile.Same(a, b) }
+
+// Churned reports whether a fingerprint change counts as churn under DefaultBrowserProfile.
+func Churned(prev, next Features) bool { return defaultProfile.Churned(prev, next) }

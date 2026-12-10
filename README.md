@@ -112,6 +112,59 @@ store := redisstore.New(rdb)
 - **Network recovery scope**: `/24` IPv4 (or `/48` IPv6) fingerprint recovery only serves **banned** devices and requires a unique candidate within the 7-day window.
 - **Host-page isolation**: `web/collector.js` wraps every probe and callback in `try/catch`, never mutates host globals or prototypes, and never inserts visible DOM nodes.
 
+## Extensibility
+
+OpenTIVec exposes extension hooks for custom identifiers, ban-spreading rules, non-browser fingerprint profiles, exemptions, and browser probes:
+
+```go
+policy := opentivec.DefaultSpreadPolicy()
+policy.Edges["api_key"] = []string{opentivec.KindIP}
+policy.LinkRules = append(policy.LinkRules, opentivec.LinkRule{
+	From:            "api_key",
+	To:              opentivec.KindIP,
+	TTL:             24 * time.Hour,
+	SkipIfSharedNet: true,
+})
+
+profile := fingerprint.DefaultBrowserProfile().WithFeatures(map[string]int{
+	"x1": 3, // custom high-stability browser probe
+})
+
+engine, _ := opentivec.NewEngine(opentivec.Config{
+	Secret:             secret,
+	Store:              store,
+	FingerprintProfile: profile,
+	SpreadPolicy:       &policy,
+	IdentifierExtractors: []opentivec.IdentifierExtractor{
+		func(r *http.Request) []opentivec.Identifier {
+			key := r.Header.Get("X-API-Key")
+			if key == "" {
+				return nil
+			}
+			d := opentivec.IdentityDigest(secret, "api_key", key)
+			return []opentivec.Identifier{{Kind: "api_key", Digest: d, Label: d[:8]}}
+		},
+	},
+	ExemptFunc: func(r *http.Request, d *opentivec.Decision) string {
+		if r.Header.Get("X-Verified-Crawler") == "1" {
+			return "verified_crawler" // Decision.Allowed=true, Decision.Hits preserved for audit
+		}
+		return ""
+	},
+})
+```
+
+To register custom browser probes before loading `/otv/collector.js`, assign sync or async functions to `window.__otv_probes` (each return value is SHA-256 hashed to 8 hex chars and isolated in `try/catch`):
+
+```html
+<script>
+  window.__otv_probes = {
+    x1: () => navigator.webdriver ? "1" : "0",
+  };
+</script>
+<script src="/otv/collector.js"></script>
+```
+
 ## Testing
 
 ```bash

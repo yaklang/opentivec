@@ -236,6 +236,27 @@
           out.push(`${code}:${(await digest(String(value))).slice(0, 8)}`);
         } catch (_) {}
       }
+      try {
+        const customProbes = window.__otv_probes;
+        if (customProbes && typeof customProbes === "object") {
+          for (const [code, probe] of Object.entries(customProbes)) {
+            if (
+              !code ||
+              code.includes(":") ||
+              code.includes(",") ||
+              typeof probe !== "function" ||
+              Object.prototype.hasOwnProperty.call(probes, code)
+            ) {
+              continue;
+            }
+            try {
+              const value = await probe();
+              if (value === undefined || value === null || value === "") continue;
+              out.push(`${code}:${(await digest(String(value))).slice(0, 8)}`);
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
       return out.join(",");
     }
 
