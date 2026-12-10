@@ -6,10 +6,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/middleware"
 	"github.com/yaklang/opentivec/store/memory"
 )
@@ -24,10 +26,26 @@ func main() {
 		secret = "opentivec-e2e-test-secret-0123456789"
 	}
 
+	policy := opentivec.DefaultSpreadPolicy()
+	policy.Edges["api_key"] = []string{opentivec.KindDevice, opentivec.KindIP}
+	policy.Edges[opentivec.KindDevice] = append(policy.Edges[opentivec.KindDevice], "api_key")
+	policy.LinkRules = append(policy.LinkRules, opentivec.LinkRule{
+		From:     "api_key",
+		To:       opentivec.KindDevice,
+		TTL:      24 * time.Hour,
+		BothWays: true,
+	})
+
+	fpProfile := fingerprint.DefaultBrowserProfile().WithFeatures(map[string]int{
+		"xp": 3, // custom probe feature used in E2E
+	})
+
 	engine, err := opentivec.NewEngine(opentivec.Config{
 		Secret:               secret,
 		Store:                memory.New(),
 		PrivateIPsIndividual: true,
+		FingerprintProfile:   fpProfile,
+		SpreadPolicy:         &policy,
 		ClientIPResolver: func(r *http.Request) string {
 			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 				return strings.TrimSpace(strings.Split(xff, ",")[0])
@@ -41,6 +59,22 @@ func main() {
 		SubjectResolver: func(r *http.Request) string {
 			return strings.TrimSpace(r.Header.Get("X-Verified-User"))
 		},
+		IdentifierExtractors: []opentivec.IdentifierExtractor{
+			func(r *http.Request) []opentivec.Identifier {
+				key := strings.TrimSpace(r.Header.Get("X-API-Key"))
+				if key == "" {
+					return nil
+				}
+				d := opentivec.IdentityDigest(secret, "api_key", key)
+				return []opentivec.Identifier{{Kind: "api_key", Digest: d, Label: d[:8]}}
+			},
+		},
+		ExemptFunc: func(r *http.Request, d *opentivec.Decision) string {
+			if tok := strings.TrimSpace(r.Header.Get("X-Exempt-Token")); tok == "internal-qa" {
+				return tok
+			}
+			return ""
+		},
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -51,6 +85,12 @@ func main() {
 	protected := http.NewServeMux()
 	otv.Mount(protected)
 	protected.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if d, ok := middleware.DecisionFromContext(r.Context()); ok {
+			if d.Exempt {
+				w.Header().Set("X-OTV-Exempt", d.ExemptReason)
+			}
+			w.Header().Set("X-OTV-Hits", strconv.Itoa(len(d.Hits)))
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(`<!doctype html><html><head><title>OpenTIVec E2E</title><script src="/otv/collector.js"></script></head><body><h1>OK</h1></body></html>`))
 	})
@@ -63,6 +103,7 @@ func main() {
 		}
 		var req struct {
 			DeviceID   string `json:"device_id"`
+			APIKey     string `json:"api_key"`
 			IP         string `json:"ip"`
 			Host       string `json:"host"`
 			Reason     string `json:"reason"`
@@ -80,6 +121,10 @@ func main() {
 			ttl = time.Hour
 		}
 		var ids []opentivec.Identifier
+		if req.APIKey != "" {
+			d := opentivec.IdentityDigest(secret, "api_key", req.APIKey)
+			ids = append(ids, opentivec.Identifier{Kind: "api_key", Digest: d, Label: d[:8]})
+		}
 		if req.DeviceID != "" {
 			d := opentivec.IdentityDigest(secret, opentivec.KindDevice, req.DeviceID)
 			ids = append(ids, opentivec.Identifier{Kind: opentivec.KindDevice, Digest: d, Label: d[:8]})

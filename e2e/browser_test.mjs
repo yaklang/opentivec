@@ -170,12 +170,13 @@ async function readClientStorage(page) {
   });
 }
 
-// Visits "/" with X-Forwarded-For set to ip, waits for /otv/report to complete, and returns device & storage state.
-async function visit(machine, ip) {
-  await machine.context.setExtraHTTPHeaders({ "X-Forwarded-For": ip });
+// Visits "/" with X-Forwarded-For set to ip (plus optional extra headers), waits for /otv/report to complete, and returns device & storage state.
+async function visit(machine, ip, extraHeaders = {}) {
+  await machine.context.setExtraHTTPHeaders({ "X-Forwarded-For": ip, ...extraHeaders });
   const page = await machine.context.newPage();
   let restoreSent = false;
   let features = [];
+  let featureMap = {};
 
   page.on("request", (req) => {
     if (!req.url().includes("/otv/report") || req.method() !== "POST") return;
@@ -183,10 +184,12 @@ async function visit(machine, ip) {
       const body = JSON.parse(req.postData() || "{}");
       if (body.type === "finger") {
         restoreSent = Boolean(body.data && body.data.restore);
-        features = ((body.data && body.data.f) || "")
-          .split(",")
-          .filter(Boolean)
-          .map((item) => item.split(":")[0]);
+        const items = ((body.data && body.data.f) || "").split(",").filter(Boolean);
+        features = items.map((item) => item.split(":")[0]);
+        for (const item of items) {
+          const [k, v] = item.split(":");
+          if (k && v) featureMap[k] = v;
+        }
       }
     } catch (_) {}
   });
@@ -211,32 +214,36 @@ async function visit(machine, ip) {
   const token = await cookieToken(machine);
   return {
     status: response ? response.status() : 0,
+    headers: response ? response.headers() : {},
     reportStatus: reportRes ? reportRes.status() : 0,
     token,
     deviceId: deviceIdOf(token),
     restoreSent,
     features,
+    featureMap,
     storage,
   };
 }
 
 // Lightweight probe to check allow/block status without waiting for collector execution.
-async function probe(machine, ip) {
-  await machine.context.setExtraHTTPHeaders({ "X-Forwarded-For": ip });
+async function probe(machine, ip, extraHeaders = {}) {
+  await machine.context.setExtraHTTPHeaders({ "X-Forwarded-For": ip, ...extraHeaders });
   const page = await machine.context.newPage();
   const response = await page.goto(`${BASE_URL}/`, { waitUntil: "commit" });
   const status = response ? response.status() : 0;
+  const headers = response ? response.headers() : {};
   await page.close();
   const token = await cookieToken(machine);
-  return { status, blocked: status === 403, token, deviceId: deviceIdOf(token) };
+  return { status, headers, blocked: status === 403, token, deviceId: deviceIdOf(token) };
 }
 
-async function adminBan({ deviceId, ip, reason = "e2e-test", ttlSeconds = 3600 }) {
+async function adminBan({ deviceId, apiKey, ip, reason = "e2e-test", ttlSeconds = 3600 }) {
   const res = await fetch(`${BASE_URL}/admin/ban`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       device_id: deviceId,
+      api_key: apiKey,
       ip,
       host: HOST,
       reason,
@@ -440,6 +447,90 @@ async function main() {
       } finally {
         await original.context.close();
         await twin.context.close();
+      }
+    });
+
+    // 7. Browser custom probes (window.__otv_probes) + custom server fingerprint.Profile
+    await runCase("7. Custom browser probe (window.__otv_probes) is hashed, isolated, and accepted", async () => {
+      const profile = hardwareProfile(7);
+      const machine = await createMachine(browser, profile);
+      await machine.context.addInitScript(() => {
+        window.__otv_probes = {
+          xp: async () => "custom-hardware-token-42",
+          bad: () => {
+            throw new Error("probe failure must be isolated");
+          },
+        };
+      });
+      try {
+        const res = await visit(machine, "198.51.104.10");
+        assert.equal(res.status, 200);
+        assert.equal(res.reportStatus, 200);
+        assert.ok(res.featureMap.xp, "expected custom probe 'xp' in reported features");
+        assert.match(res.featureMap.xp, /^[0-9a-f]{8}$/, "custom probe digest must be 8 hex chars");
+        assert.equal(res.featureMap.bad, undefined, "failing custom probe must be omitted");
+        assert.ok(res.features.length >= 21, `expected built-in + custom features, got ${res.features.length}`);
+      } finally {
+        await machine.context.close();
+      }
+    });
+
+    // 8. Custom identifier (api_key) + custom SpreadPolicy (api_key <-> device)
+    await runCase("8. Custom identifier (api_key) spreads ban to co-occurring device across IPs", async () => {
+      const machine = await createMachine(browser, hardwareProfile(8));
+      try {
+        // First visit issues device cookie; second visit links api_key <-> device.
+        const first = await visit(machine, "198.51.105.10", { "X-API-Key": "sk-e2e-alpha" });
+        assert.equal(first.status, 200);
+        assert.ok(first.deviceId);
+        const linked = await probe(machine, "198.51.105.10", { "X-API-Key": "sk-e2e-alpha" });
+        assert.equal(linked.blocked, false);
+
+        // Ban ONLY the api_key (no device_id, no IP).
+        const entityId = await adminBan({
+          apiKey: "sk-e2e-alpha",
+          reason: "e2e-case8-apikey",
+        });
+        assert.ok(entityId, "expected entity_id from /admin/ban");
+
+        // Same device without X-API-Key and on a different IP must still be blocked via spread.
+        const afterSpread = await probe(machine, "198.51.106.99");
+        assert.equal(afterSpread.blocked, true, "ban on api_key must spread to linked device");
+
+        await adminLift(entityId);
+        const afterLift = await probe(machine, "198.51.106.99");
+        assert.equal(afterLift.blocked, false, "device should be allowed after lifting api_key ban");
+      } finally {
+        await machine.context.close();
+      }
+    });
+
+    // 9. ExemptFunc allows banned visitor while preserving audit hits
+    await runCase("9. ExemptFunc allows banned visitor while preserving Decision.Hits for audit", async () => {
+      const machine = await createMachine(browser, hardwareProfile(9));
+      try {
+        const first = await visit(machine, "198.51.107.10");
+        assert.ok(first.deviceId);
+        const entityId = await adminBan({
+          deviceId: first.deviceId,
+          reason: "e2e-case9-exempt",
+        });
+
+        const blocked = await probe(machine, "198.51.107.10");
+        assert.equal(blocked.blocked, true, "banned visitor without exempt token must be blocked");
+
+        const exempted = await probe(machine, "198.51.107.10", { "X-Exempt-Token": "internal-qa" });
+        assert.equal(exempted.status, 200, "exempt visitor should be allowed");
+        assert.equal(exempted.headers["x-otv-exempt"], "internal-qa", "expected exempt reason header");
+        assert.equal(exempted.headers["x-otv-hits"], "1", "expected audit hit count to be preserved");
+
+        // Removing exempt header restores block.
+        const blockedAgain = await probe(machine, "198.51.107.10");
+        assert.equal(blockedAgain.blocked, true, "removing exempt token must restore block");
+
+        await adminLift(entityId);
+      } finally {
+        await machine.context.close();
       }
     });
   } finally {
