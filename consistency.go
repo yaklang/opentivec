@@ -37,7 +37,8 @@ func CheckHTTPHeaderConsistency(r *http.Request) (mismatch bool, reason string) 
 	}
 
 	// d) Sec-Fetch-Site must be one of the 4 standard Fetch Metadata values when present.
-	if fetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); fetchSite != "" {
+	fetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if fetchSite != "" {
 		switch fetchSite {
 		case "same-origin", "same-site", "cross-site", "none":
 		default:
@@ -45,7 +46,70 @@ func CheckHTTPHeaderConsistency(r *http.Request) (mismatch bool, reason string) 
 		}
 	}
 
+	// e) Cross-era contradiction: Fetch Metadata (Sec-Fetch-*) did not exist before
+	// Chrome 76 (2019), Firefox 90 (2021), and Safari 16.4 (2023). Legacy OS/browser UAs
+	// paired with Sec-Fetch-* headers indicate randomized fake-UA bot pools.
+	hasSecFetch := fetchSite != "" ||
+		strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")) != "" ||
+		strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")) != ""
+	if hasSecFetch && uaLower != "" && isLegacyPreSecFetchUA(uaLower) {
+		return true, "legacy_ua_with_sec_fetch"
+	}
+
 	return false, ""
+}
+
+func isLegacyPreSecFetchUA(uaLower string) bool {
+	if strings.Contains(uaLower, "windows 98") ||
+		strings.Contains(uaLower, "windows 95") ||
+		strings.Contains(uaLower, "windows ce") ||
+		strings.Contains(uaLower, "windows nt 5.") ||
+		strings.Contains(uaLower, "ppc mac os x") ||
+		strings.Contains(uaLower, "mac os x 10_5") ||
+		strings.Contains(uaLower, "mac os x 10_6") ||
+		strings.Contains(uaLower, "mac os x 10_7") ||
+		strings.Contains(uaLower, "mac os x 10_8") ||
+		strings.Contains(uaLower, "presto/") ||
+		strings.Contains(uaLower, "msie ") {
+		return true
+	}
+	if v, ok := extractMajorVersion(uaLower, "chrome/"); ok && v > 0 && v < 76 {
+		return true
+	}
+	if v, ok := extractMajorVersion(uaLower, "firefox/"); ok && v > 0 && v < 90 {
+		return true
+	}
+	if v, ok := extractMajorVersion(uaLower, "iphone os "); ok && v > 0 && v < 15 {
+		return true
+	}
+	if !strings.Contains(uaLower, "chrome/") && strings.Contains(uaLower, "safari/") {
+		if v, ok := extractMajorVersion(uaLower, "version/"); ok && v > 0 && v < 15 {
+			return true
+		}
+	}
+	return false
+}
+
+func extractMajorVersion(s, marker string) (int, bool) {
+	idx := strings.Index(s, marker)
+	if idx < 0 {
+		return 0, false
+	}
+	rest := s[idx+len(marker):]
+	val := 0
+	digits := 0
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c < '0' || c > '9' {
+			break
+		}
+		val = val*10 + int(c-'0')
+		digits++
+		if digits > 4 {
+			break
+		}
+	}
+	return val, digits > 0
 }
 
 // CheckTLSConsistency compares a JA4 TLS fingerprint against the request's User-Agent.

@@ -659,7 +659,76 @@ func checkHTTPHeaderMismatch(r *http.Request, ua string) bool {
 			return true
 		}
 	}
+	hasSecFetch := r.Header.Get("Sec-Fetch-Site") != "" ||
+		r.Header.Get("Sec-Fetch-Mode") != "" ||
+		r.Header.Get("Sec-Fetch-Dest") != ""
+	if hasSecFetch && ua != "" {
+		var buf [384]byte
+		n := min(len(ua), len(buf))
+		for i := 0; i < n; i++ {
+			c := ua[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		if isLegacyPreSecFetchUALower(unsafe.String(&buf[0], n)) {
+			return true
+		}
+	}
 	return false
+}
+
+func isLegacyPreSecFetchUALower(lu string) bool {
+	if strings.Contains(lu, "windows 98") ||
+		strings.Contains(lu, "windows 95") ||
+		strings.Contains(lu, "windows ce") ||
+		strings.Contains(lu, "windows nt 5.") ||
+		strings.Contains(lu, "ppc mac os x") ||
+		strings.Contains(lu, "mac os x 10_5") ||
+		strings.Contains(lu, "mac os x 10_6") ||
+		strings.Contains(lu, "mac os x 10_7") ||
+		strings.Contains(lu, "mac os x 10_8") ||
+		strings.Contains(lu, "presto/") ||
+		strings.Contains(lu, "msie ") {
+		return true
+	}
+	if v, ok := extractMajorVerLower(lu, "chrome/"); ok && v > 0 && v < 76 {
+		return true
+	}
+	if v, ok := extractMajorVerLower(lu, "firefox/"); ok && v > 0 && v < 90 {
+		return true
+	}
+	if v, ok := extractMajorVerLower(lu, "iphone os "); ok && v > 0 && v < 15 {
+		return true
+	}
+	if !strings.Contains(lu, "chrome/") && strings.Contains(lu, "safari/") {
+		if v, ok := extractMajorVerLower(lu, "version/"); ok && v > 0 && v < 15 {
+			return true
+		}
+	}
+	return false
+}
+
+func extractMajorVerLower(s, marker string) (int, bool) {
+	idx := strings.Index(s, marker)
+	if idx < 0 {
+		return 0, false
+	}
+	rest := s[idx+len(marker):]
+	val, digits := 0, 0
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c < '0' || c > '9' {
+			break
+		}
+		val = val*10 + int(c-'0')
+		digits++
+		if digits > 4 {
+			break
+		}
+	}
+	return val, digits > 0
 }
 
 func checkTLSMismatch(ua, ja4 string) bool {
@@ -846,6 +915,7 @@ func isScannerUALower(lu string) bool {
 
 func isGoodBotUALower(lu string) bool {
 	if strings.Contains(lu, "googlebot") ||
+		strings.Contains(lu, "googleother") ||
 		strings.Contains(lu, "bingbot") ||
 		strings.Contains(lu, "baiduspider") ||
 		strings.Contains(lu, "yandexbot") ||

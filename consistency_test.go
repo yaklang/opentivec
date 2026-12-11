@@ -120,6 +120,34 @@ func TestCheckHTTPHeaderConsistency(t *testing.T) {
 			wantReason: "navigate_with_xhr",
 		},
 		{
+			name: "legacy Windows 98 / Opera Presto UA cannot send Sec-Fetch",
+			headers: map[string]string{
+				"User-Agent":     "Opera/9.35 (Macintosh; PPC Mac OS X 10_6_4; en-US) Presto/2.13.188 Version/10.00",
+				"Sec-Fetch-Site": "none",
+				"Sec-Fetch-Mode": "navigate",
+			},
+			wantMatch:  true,
+			wantReason: "legacy_ua_with_sec_fetch",
+		},
+		{
+			name: "legacy Chrome 39 UA cannot send Sec-Fetch",
+			headers: map[string]string{
+				"User-Agent":     "Mozilla/5.0 (Windows NT 6.1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/39.0.884.0 Safari/537.36",
+				"Sec-Fetch-Site": "none",
+			},
+			wantMatch:  true,
+			wantReason: "legacy_ua_with_sec_fetch",
+		},
+		{
+			name: "modern Chrome 131 with Sec-Fetch is clean",
+			headers: map[string]string{
+				"User-Agent":     chromeWinUA,
+				"Sec-Fetch-Site": "none",
+				"Sec-Fetch-Mode": "navigate",
+			},
+			wantMatch: false,
+		},
+		{
 			name: "invalid sec-fetch-site value",
 			headers: map[string]string{
 				"User-Agent":     chromeWinUA,
