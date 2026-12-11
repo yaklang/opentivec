@@ -84,22 +84,22 @@ func (c *TypeClassifier) initPriors() {
 	)
 
 	// --- 0: TypeHumanBrowser ---
-	c.bias[idxHuman] = -0.3
+	c.bias[idxHuman] = -0.6
 	w := &c.weights[idxHuman]
-	w[DimHasUA] = 0.4
-	w[DimUABrowserChrome] = 1.2
-	w[DimUABrowserFirefox] = 1.2
-	w[DimUABrowserSafari] = 1.2
-	w[DimUABrowserEdge] = 1.2
-	w[DimUAOSWindows] = 0.6
-	w[DimUAOSMacOS] = 0.6
-	w[DimUAOSLinux] = 0.5
+	w[DimHasUA] = 0.1
+	w[DimUABrowserChrome] = 1.4
+	w[DimUABrowserFirefox] = 1.4
+	w[DimUABrowserSafari] = 1.4
+	w[DimUABrowserEdge] = 1.4
+	w[DimUAOSWindows] = 0.8
+	w[DimUAOSMacOS] = 0.8
+	w[DimUAOSLinux] = 0.7
 	w[DimUAIsMobile] = -2.5
 	w[DimUABrowserWebView] = -2.5
-	w[DimUAIsGoodBot] = -4.0
-	w[DimUAIsHeadless] = -4.0
-	w[DimUAIsScriptLib] = -3.5
-	w[DimUAIsScanner] = -4.5
+	w[DimUAIsGoodBot] = -5.0
+	w[DimUAIsHeadless] = -5.0
+	w[DimUAIsScriptLib] = -4.5
+	w[DimUAIsScanner] = -5.5
 	w[DimHeaderBrowserCompleteness] = 1.8
 	w[DimHasAcceptLang] = 0.6
 	w[DimHasAcceptEncodingBr] = 0.5
@@ -123,9 +123,9 @@ func (c *TypeClassifier) initPriors() {
 	w[DimAntiFPCompositeSeverity] = -2.5
 
 	// --- 1: TypeMobileClient ---
-	c.bias[idxMobile] = -0.8
+	c.bias[idxMobile] = -0.9
 	w = &c.weights[idxMobile]
-	w[DimHasUA] = 0.3
+	w[DimHasUA] = 0.1
 	w[DimUAIsMobile] = 3.5
 	w[DimUAOSAndroid] = 1.5
 	w[DimUAOSiOS] = 1.5
@@ -134,10 +134,10 @@ func (c *TypeClassifier) initPriors() {
 	w[DimUABrowserSafari] = 0.6
 	w[DimHeaderBrowserCompleteness] = 1.0
 	w[DimHasAcceptLang] = 0.4
-	w[DimUAIsGoodBot] = -4.0
-	w[DimUAIsHeadless] = -3.5
-	w[DimUAIsScriptLib] = -3.0
-	w[DimUAIsScanner] = -4.0
+	w[DimUAIsGoodBot] = -6.0
+	w[DimUAIsHeadless] = -5.0
+	w[DimUAIsScriptLib] = -4.5
+	w[DimUAIsScanner] = -5.5
 	w[DimCrossLayerHeaderMismatch] = -2.0
 	w[DimCrossLayerTLSTCPMismatch] = -2.0
 	w[DimAntiFPCompositeSeverity] = -2.5

@@ -236,8 +236,8 @@ func hasTier2Context(in Input) bool {
 
 func fillUAFeatures(v *EVec64, ua string) {
 	isScanner := isScannerUA(ua)
-	isGoodBot := !isScanner && isGoodBotUA(ua)
 	isHeadless := isHeadlessUA(ua)
+	isGoodBot := !isScanner && !isHeadless && isGoodBotUA(ua)
 	isScript := !isScanner && !isGoodBot && !isHeadless && isScriptLibUA(ua)
 
 	if isScanner {
@@ -251,6 +251,10 @@ func fillUAFeatures(v *EVec64, ua string) {
 	}
 	if isScript {
 		v[DimUAIsScriptLib] = 1
+	} else if !isScanner && !isGoodBot && !isHeadless && isBareNonBrowserUA(ua) {
+		// Bare "name/version" UAs without Mozilla/Opera, browser engine, or mobile/desktop OS
+		// tokens are programmatic HTTP clients rather than human browsers.
+		v[DimUAIsScriptLib] = 0.65
 	}
 
 	isEdge := isEdgeUA(ua)
@@ -712,15 +716,38 @@ func isScannerUA(ua string) bool {
 		containsFoldASCII(ua, "nmap") ||
 		containsFoldASCII(ua, "masscan") ||
 		containsFoldASCII(ua, "zgrab") ||
+		containsFoldASCII(ua, "zmap") ||
 		containsFoldASCII(ua, "acunetix") ||
+		containsFoldASCII(ua, "awvs") ||
 		containsFoldASCII(ua, "nessus") ||
+		containsFoldASCII(ua, "openvas") ||
+		containsFoldASCII(ua, "arachni") ||
+		containsFoldASCII(ua, "w3af") ||
+		containsFoldASCII(ua, "qualys") ||
+		containsFoldASCII(ua, "appscan") ||
+		containsFoldASCII(ua, "netsparker") ||
+		containsFoldASCII(ua, "zaproxy") ||
 		containsFoldASCII(ua, "gobuster") ||
 		containsFoldASCII(ua, "dirbuster") ||
+		containsFoldASCII(ua, "feroxbuster") ||
 		containsFoldASCII(ua, "ffuf") ||
 		containsFoldASCII(ua, "wpscan") ||
 		containsFoldASCII(ua, "wfuzz") ||
 		containsFoldASCII(ua, "burp") ||
-		containsFoldASCII(ua, "xray")
+		containsFoldASCII(ua, "xray") ||
+		containsFoldASCII(ua, "hydra") ||
+		containsFoldASCII(ua, "metasploit") ||
+		containsFoldASCII(ua, "censys") ||
+		containsFoldASCII(ua, "shodan") ||
+		containsFoldASCII(ua, "subfinder") ||
+		containsFoldASCII(ua, "skipfish") ||
+		containsFoldASCII(ua, "havij") ||
+		containsFoldASCII(ua, "banner detection") ||
+		containsFoldASCII(ua, "scanner") ||
+		containsFoldASCII(ua, "pentest") ||
+		containsFoldASCII(ua, "exploit") ||
+		containsFoldASCII(ua, "fuzzer") ||
+		containsFoldASCII(ua, "security")
 }
 
 func isGoodBotUA(ua string) bool {
@@ -739,7 +766,29 @@ func isGoodBotUA(ua string) bool {
 		containsFoldASCII(ua, "telegrambot") ||
 		containsFoldASCII(ua, "uptimerobot") ||
 		containsFoldASCII(ua, "pingdom") ||
-		containsFoldASCII(ua, "datadog")
+		containsFoldASCII(ua, "datadog") ||
+		containsFoldASCII(ua, "spider") ||
+		containsFoldASCII(ua, "crawler") ||
+		containsFoldASCII(ua, "archiver") ||
+		containsFoldASCII(ua, "bot/") ||
+		containsFoldASCII(ua, "bot;") ||
+		containsFoldASCII(ua, "bot)") ||
+		containsFoldASCII(ua, "bot ") ||
+		hasSuffixFoldASCII(ua, "bot") ||
+		containsFoldASCII(ua, "+http://") ||
+		containsFoldASCII(ua, "+https://") ||
+		containsFoldASCII(ua, "monitor") ||
+		containsFoldASCII(ua, "checker") ||
+		containsFoldASCII(ua, "validator") ||
+		containsFoldASCII(ua, "fetcher") ||
+		containsFoldASCII(ua, "lighthouse") ||
+		containsFoldASCII(ua, "feed") ||
+		containsFoldASCII(ua, "rss") ||
+		containsFoldASCII(ua, "preview") ||
+		containsFoldASCII(ua, "scraper") ||
+		containsFoldASCII(ua, "indexer") ||
+		containsFoldASCII(ua, "probe") ||
+		containsFoldASCII(ua, "exporter")
 }
 
 func isHeadlessUA(ua string) bool {
@@ -756,10 +805,12 @@ func isHeadlessUA(ua string) bool {
 
 func isScriptLibUA(ua string) bool {
 	return containsFoldASCII(ua, "curl/") ||
+		containsFoldASCII(ua, "libcurl") ||
 		containsFoldASCII(ua, "wget/") ||
 		containsFoldASCII(ua, "go-http-client") ||
 		containsFoldASCII(ua, "python-requests") ||
 		containsFoldASCII(ua, "python-urllib") ||
+		containsFoldASCII(ua, "python/") ||
 		containsFoldASCII(ua, "aiohttp") ||
 		containsFoldASCII(ua, "httpx/") ||
 		containsFoldASCII(ua, "axios/") ||
@@ -767,10 +818,64 @@ func isScriptLibUA(ua string) bool {
 		containsFoldASCII(ua, "undici") ||
 		containsFoldASCII(ua, "okhttp") ||
 		containsFoldASCII(ua, "java/") ||
+		containsFoldASCII(ua, "java1.") ||
+		containsFoldASCII(ua, "httpclient") ||
+		containsFoldASCII(ua, "http-client") ||
+		containsFoldASCII(ua, "http_client") ||
 		containsFoldASCII(ua, "libwww-perl") ||
+		containsFoldASCII(ua, "lwp-") ||
 		containsFoldASCII(ua, "scrapy") ||
+		containsFoldASCII(ua, "guzzle") ||
+		containsFoldASCII(ua, "faraday") ||
+		containsFoldASCII(ua, "reqwest") ||
+		containsFoldASCII(ua, "resty") ||
+		containsFoldASCII(ua, "got/") ||
+		containsFoldASCII(ua, "php/") ||
+		containsFoldASCII(ua, "ruby") ||
+		containsFoldASCII(ua, "dart/") ||
+		containsFoldASCII(ua, "winhttp") ||
+		containsFoldASCII(ua, "cfnetwork") ||
+		containsFoldASCII(ua, "nsurlsession") ||
 		containsFoldASCII(ua, "postmanruntime") ||
-		containsFoldASCII(ua, "httpie")
+		containsFoldASCII(ua, "httpie") ||
+		containsFoldASCII(ua, "buildkit/") ||
+		containsFoldASCII(ua, "docker/") ||
+		containsFoldASCII(ua, "git/") ||
+		containsFoldASCII(ua, "urllib")
+}
+
+func isBareNonBrowserUA(ua string) bool {
+	if ua == "" {
+		return false
+	}
+	if containsFoldASCII(ua, "mozilla/") ||
+		containsFoldASCII(ua, "opera/") ||
+		containsFoldASCII(ua, "applewebkit") ||
+		containsFoldASCII(ua, "gecko/") ||
+		containsFoldASCII(ua, "presto/") ||
+		containsFoldASCII(ua, "trident/") ||
+		containsFoldASCII(ua, "msie ") ||
+		containsFoldASCII(ua, "chrome/") ||
+		containsFoldASCII(ua, "firefox/") ||
+		containsFoldASCII(ua, "safari/") ||
+		containsFoldASCII(ua, "android") ||
+		containsFoldASCII(ua, "iphone") ||
+		containsFoldASCII(ua, "ipad") ||
+		containsFoldASCII(ua, "dalvik/") ||
+		containsFoldASCII(ua, "windows") ||
+		containsFoldASCII(ua, "macintosh") ||
+		containsFoldASCII(ua, "mac os x") ||
+		containsFoldASCII(ua, "x11;") {
+		return false
+	}
+	return true
+}
+
+func hasSuffixFoldASCII(s, suffix string) bool {
+	if len(s) < len(suffix) {
+		return false
+	}
+	return equalFoldASCII(s[len(s)-len(suffix):], suffix)
 }
 
 func isFirefoxUA(ua string) bool {
