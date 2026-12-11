@@ -44,7 +44,7 @@ func TestPutLookupJoinAndMatchedKind(t *testing.T) {
 	}
 
 	// Pass IP before Device: MatchedKind must still be the strongest matching identifier (device).
-	hits, releasedMs, err := s.LookupBans(ctx, "example.com", "t1", []opentivec.Identifier{ip, dev}, now.Add(time.Minute))
+	hits, releasedMs, err := s.LookupBans(ctx, "example.com:443", "t1", []opentivec.Identifier{ip, dev}, now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("LookupBans: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestPutLookupJoinAndMatchedKind(t *testing.T) {
 	if ent2 != ent1 {
 		t.Fatalf("expected joined entity %q, got %q", ent1, ent2)
 	}
-	hits, _, err = s.LookupBans(ctx, "example.com", "t1", []opentivec.Identifier{ip, dev, subj}, now.Add(2*time.Minute))
+	hits, _, err = s.LookupBans(ctx, "example.com:443", "t1", []opentivec.Identifier{ip, dev, subj}, now.Add(2*time.Minute))
 	if err != nil {
 		t.Fatalf("LookupBans after join: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestPutLookupJoinAndMatchedKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PutBan tenant: %v", err)
 	}
-	hits, _, err = s.LookupBans(ctx, "example.com", "t1", []opentivec.Identifier{subj}, now.Add(3*time.Minute))
+	hits, _, err = s.LookupBans(ctx, "example.com:443", "t1", []opentivec.Identifier{subj}, now.Add(3*time.Minute))
 	if err != nil {
 		t.Fatalf("LookupBans site+tenant: %v", err)
 	}

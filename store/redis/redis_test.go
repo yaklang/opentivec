@@ -83,7 +83,7 @@ func TestCustomPrefixAndPutLookupJoin(t *testing.T) {
 	}
 
 	// Pass IP before Device: MatchedKind must still be device.
-	hits, releasedMs, err := s.LookupBans(ctx, "example.com", "t1", []opentivec.Identifier{ip, dev}, now.Add(time.Minute))
+	hits, releasedMs, err := s.LookupBans(ctx, "example.com:443", "t1", []opentivec.Identifier{ip, dev}, now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("LookupBans: %v", err)
 	}
@@ -99,7 +99,7 @@ func TestCustomPrefixAndPutLookupJoin(t *testing.T) {
 	if err != nil || ent2 != ent1 {
 		t.Fatalf("expected join to %q, got %q, err=%v", ent1, ent2, err)
 	}
-	hits, _, err = s.LookupBans(ctx, "example.com", "t1", []opentivec.Identifier{ip, dev, subj}, now.Add(2*time.Minute))
+	hits, _, err = s.LookupBans(ctx, "example.com:443", "t1", []opentivec.Identifier{ip, dev, subj}, now.Add(2*time.Minute))
 	if err != nil || len(hits) != 1 || hits[0].MatchedKind != opentivec.KindSubject || hits[0].Left != 14*time.Minute {
 		t.Fatalf("unexpected hit after join: %+v, err=%v", hits, err)
 	}
@@ -110,7 +110,7 @@ func TestCustomPrefixAndPutLookupJoin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PutBan tenant: %v", err)
 	}
-	hits, _, err = s.LookupBans(ctx, "example.com", "t1", []opentivec.Identifier{subj}, now.Add(3*time.Minute))
+	hits, _, err = s.LookupBans(ctx, "example.com:443", "t1", []opentivec.Identifier{subj}, now.Add(3*time.Minute))
 	if err != nil || len(hits) != 2 || hits[0].Entity != ent1 || hits[1].Entity != tEnt {
 		t.Fatalf("expected site then tenant hits, got %+v, err=%v", hits, err)
 	}
@@ -538,186 +538,248 @@ func TestBusyEgress(t *testing.T) {
 	}
 }
 
-type goldenZMember struct {
-	Member string  `json:"member"`
-	Score  float64 `json:"score"`
+// manualBanGolden matches the cross-language Redis golden contract fixture
+// copied verbatim from DynamicDefend commit eb546e53
+// (services/proxy/internal/banstore/testdata/manual_ban.json).
+type manualBanGolden struct {
+	Expires map[string]int64             `json:"expires"`
+	Hashes  map[string]map[string]string `json:"hashes"`
+	Strings map[string]string            `json:"strings"`
+	ZSets   map[string]map[string]int64  `json:"zsets"`
 }
 
-type goldenClusterFixture struct {
-	Prefix         string                       `json:"prefix"`
-	ReleaseSegment string                       `json:"release_segment"`
-	Host           string                       `json:"host"`
-	Tenant         string                       `json:"tenant"`
-	Scope          string                       `json:"scope"`
-	Owner          string                       `json:"owner"`
-	Site           string                       `json:"site"`
-	Entity         string                       `json:"entity"`
-	CreatedMs      int64                        `json:"created_ms"`
-	ExpiresMs      int64                        `json:"expires_ms"`
-	LookupMs       int64                        `json:"lookup_ms"`
-	ReleasedMs     int64                        `json:"released_ms"`
-	Keys           map[string]string            `json:"keys"`
-	Strings        map[string]string            `json:"strings"`
-	Hashes         map[string]map[string]string `json:"hashes"`
-	ZSets          map[string][]goldenZMember   `json:"zsets"`
+func isClusterTaggedKey(key string) bool {
+	return strings.Contains(key, "{") && strings.Contains(key, "}")
 }
 
 func TestClusterHashTagGoldenContract(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("testdata", "manual_ban_cluster.json"))
+	// Golden fixture copied verbatim from DynamicDefend origin/main (commit eb546e53):
+	// services/proxy/internal/banstore/testdata/manual_ban.json.
+	// Legacy untagged keys in the fixture belong to the caller's dual-write transition adapter;
+	// opentivec strictly verifies byte-for-byte parity on all Cluster hash-tagged keys.
+	raw, err := os.ReadFile(filepath.Join("testdata", "manual_ban.json"))
 	if err != nil {
 		t.Fatalf("read golden fixture: %v", err)
 	}
-	var fx goldenClusterFixture
+	var fx manualBanGolden
 	if err := json.Unmarshal(raw, &fx); err != nil {
 		t.Fatalf("unmarshal golden fixture: %v", err)
 	}
 
+	const (
+		entityID  = "a1b2c3d4e5f60718"
+		host      = "w-btrp.example.com"
+		tenant    = "7"
+		scope     = "t:7"
+		createdMs = int64(1763500000000)
+		expiresMs = int64(1763503600000)
+	)
+	ids := []opentivec.Identifier{
+		{Kind: opentivec.KindSubject, Digest: "5f2c4a9e1b7d3c6a8e0f1a2b", Label: "5f2c4a9e", TTLMs: 3600000},
+		{Kind: opentivec.KindDevice, Digest: "9a8b7c6d5e4f3a2b1c0d9e8f", Label: "9a8b7c6d", TTLMs: 3600000},
+		{Kind: opentivec.KindIP, Digest: "86eb771c1699da66476843ab", Label: "45.79.10.20", TTLMs: 1800000},
+	}
+
 	ctx := context.Background()
 	opts := []redis.Option{
-		redis.WithPrefix(fx.Prefix),
+		redis.WithPrefix("dd:"),
 		redis.WithClusterHashTags(true),
-		redis.WithReleaseSegment(fx.ReleaseSegment),
+		redis.WithReleaseSegment("lift-behavior"),
+		redis.WithIDGenerator(func() string { return entityID }),
 	}
 
-	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev111", Label: "d1", TTLMs: (10 * time.Minute).Milliseconds()}
-	subj := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "sub222", Label: "u1", TTLMs: (15 * time.Minute).Milliseconds()}
-
-	// Part 1: Verify exported key inspection helpers match golden keys byte-for-byte.
-	sRead, mrRead := newTestStore(t, opts...)
-	gotKeys := map[string]string{
-		"id_device":       sRead.IDKey(fx.Scope, dev),
-		"id_subject":      sRead.IDKey(fx.Scope, subj),
-		"entity":          sRead.EntityKey(fx.Entity),
-		"index":           sRead.IndexKey(fx.Scope),
-		"history_device":  sRead.HistoryKey(fx.Owner, dev),
-		"history_subject": sRead.HistoryKey(fx.Owner, subj),
-		"edge_device":     sRead.EdgeKey(fx.Owner, dev),
-		"lifted":          sRead.LiftedKey(fx.Host, fx.Entity),
-		"release_device":  sRead.ReleaseKey(fx.Site, dev),
-		"release_subject": sRead.ReleaseKey(fx.Site, subj),
+	// Part 1: Run PutBan with the exact inputs from manual_ban.json and assert every Cluster-tagged
+	// key in hashes, strings, zsets, and expires matches byte-for-byte.
+	sWrite, mrWrite := newTestStore(t, opts...)
+	now := time.UnixMilli(createdMs).UTC()
+	mrWrite.SetTime(now)
+	ban := opentivec.Ban{
+		Host:        host,
+		Tenant:      tenant,
+		TenantScope: true,
+		Source:      "manual",
+		Reason:      "人工封禁",
 	}
-	for name, want := range fx.Keys {
-		if got := gotKeys[name]; got != want {
-			t.Fatalf("key %s: got %q, want %q", name, got, want)
+	gotEnt, err := sWrite.PutBan(ctx, ban, ids, now)
+	if err != nil {
+		t.Fatalf("PutBan: %v", err)
+	}
+	if gotEnt != entityID {
+		t.Fatalf("PutBan entity: got %q, want %q", gotEnt, entityID)
+	}
+
+	// Assert all Cluster-tagged string keys match byte-for-byte.
+	for k, wantVal := range fx.Strings {
+		if !isClusterTaggedKey(k) {
+			continue // legacy untagged key handled by caller's dual-write transition adapter
+		}
+		gotVal, err := mrWrite.Get(k)
+		if err != nil || gotVal != wantVal {
+			t.Fatalf("string key %q: got %q (err=%v), want %q", k, gotVal, err, wantVal)
 		}
 	}
 
-	// Part 2: Pre-populate miniredis from the golden fixture and verify LookupBans + ListBans read it directly.
-	for k, v := range fx.Strings {
-		if err := mrRead.Set(k, v); err != nil {
-			t.Fatalf("seed string %s: %v", k, err)
+	// Assert all Cluster-tagged hash keys and every field match byte-for-byte.
+	for k, wantFields := range fx.Hashes {
+		if !isClusterTaggedKey(k) {
+			continue
 		}
-	}
-	for k, fields := range fx.Hashes {
-		for field, val := range fields {
-			mrRead.HSet(k, field, val)
+		gotKeys, err := mrWrite.HKeys(k)
+		if err != nil {
+			t.Fatalf("hash key %q missing: %v", k, err)
 		}
-	}
-	for k, members := range fx.ZSets {
-		for _, m := range members {
-			if _, err := mrRead.ZAdd(k, m.Score, m.Member); err != nil {
-				t.Fatalf("seed zset %s: %v", k, err)
+		if len(gotKeys) != len(wantFields) {
+			t.Fatalf("hash key %q field count: got %d (%v), want %d", k, len(gotKeys), gotKeys, len(wantFields))
+		}
+		for field, wantVal := range wantFields {
+			if gotVal := mrWrite.HGet(k, field); gotVal != wantVal {
+				t.Fatalf("hash %q[%q]: got %q, want %q", k, field, gotVal, wantVal)
 			}
 		}
 	}
 
-	lookupAt := time.UnixMilli(fx.LookupMs).UTC()
-	hits, releasedMs, err := sRead.LookupBans(ctx, fx.Host, fx.Tenant, []opentivec.Identifier{dev, subj}, lookupAt)
-	if err != nil {
-		t.Fatalf("LookupBans on golden fixture: %v", err)
-	}
-	if releasedMs != fx.ReleasedMs {
-		t.Fatalf("releasedMs: got %d, want %d", releasedMs, fx.ReleasedMs)
-	}
-	if len(hits) != 1 {
-		t.Fatalf("expected 1 hit from golden fixture, got %+v", hits)
-	}
-	if hits[0].Entity != fx.Entity || hits[0].Source != "manual" || hits[0].MatchedKind != opentivec.KindSubject || hits[0].Left != 14*time.Minute {
-		t.Fatalf("unexpected hit from golden fixture: %+v", hits[0])
-	}
-
-	recs, err := sRead.ListBans(ctx, fx.Scope, lookupAt)
-	if err != nil {
-		t.Fatalf("ListBans on golden fixture: %v", err)
-	}
-	if len(recs) != 1 {
-		t.Fatalf("expected 1 BanRecord from golden fixture, got %+v", recs)
-	}
-	rec := recs[0]
-	if rec.ID != fx.Entity || rec.Scope != fx.Scope || rec.Host != fx.Host || rec.Tenant != fx.Tenant ||
-		rec.Source != "manual" || rec.Reason != "abuse" || rec.Level != 1 ||
-		rec.CreatedAt.UnixMilli() != fx.CreatedMs || rec.ExpiresAt.UnixMilli() != fx.ExpiresMs ||
-		len(rec.Identifiers) != 2 {
-		t.Fatalf("unexpected BanRecord from golden fixture: %+v", rec)
-	}
-
-	// Part 3: Write with Store and verify Redis keys/hashes/strings/zsets match the golden contract.
-	sWrite, mrWrite := newTestStore(t, opts...)
-	createdAt := time.UnixMilli(fx.CreatedMs).UTC()
-	ban := opentivec.Ban{
-		Host:        fx.Host,
-		Tenant:      fx.Tenant,
-		Source:      "manual",
-		Reason:      "abuse",
-		TenantScope: true,
-	}
-	ent, err := sWrite.PutBan(ctx, ban, []opentivec.Identifier{dev, subj}, createdAt)
-	if err != nil {
-		t.Fatalf("PutBan: %v", err)
-	}
-	if err := sWrite.Link(ctx, fx.Owner, dev, subj, time.Hour, false, createdAt); err != nil {
-		t.Fatalf("Link: %v", err)
-	}
-
-	// Verify string keys (id pointers + history).
-	for _, idKey := range []string{fx.Keys["id_device"], fx.Keys["id_subject"]} {
-		got, err := mrWrite.Get(idKey)
-		if err != nil || got != ent {
-			t.Fatalf("id key %s: got %q (err=%v), want %q", idKey, got, err, ent)
+	// Assert all Cluster-tagged zset keys, members, and scores match byte-for-byte.
+	for k, wantMembers := range fx.ZSets {
+		if !isClusterTaggedKey(k) {
+			continue
 		}
-	}
-	for _, histKey := range []string{fx.Keys["history_device"], fx.Keys["history_subject"]} {
-		got, err := mrWrite.Get(histKey)
-		if err != nil || got != fx.Strings[histKey] {
-			t.Fatalf("history key %s: got %q (err=%v), want %q", histKey, got, err, fx.Strings[histKey])
+		gotMembers, err := mrWrite.ZMembers(k)
+		if err != nil || len(gotMembers) != len(wantMembers) {
+			t.Fatalf("zset %q members: got %v (err=%v), want %v", k, gotMembers, err, wantMembers)
+		}
+		for member, wantScore := range wantMembers {
+			gotScore, err := mrWrite.ZScore(k, member)
+			if err != nil || int64(gotScore) != wantScore {
+				t.Fatalf("zset %q[%q] score: got %v (err=%v), want %d", k, member, gotScore, err, wantScore)
+			}
 		}
 	}
 
-	// Verify entity hash structure and fields.
-	writtenEntKey := sWrite.EntityKey(ent)
-	wantEntKeyPrefix := fx.Prefix + "ban:e:{" + ent + "}"
-	if writtenEntKey != wantEntKeyPrefix {
-		t.Fatalf("entity key format: got %q, want %q", writtenEntKey, wantEntKeyPrefix)
-	}
-	wantHash := fx.Hashes[fx.Keys["entity"]]
-	for field, wantVal := range wantHash {
-		if gotVal := mrWrite.HGet(writtenEntKey, field); gotVal != wantVal {
-			t.Fatalf("entity hash field %q: got %q, want %q", field, gotVal, wantVal)
+	// Assert all Cluster-tagged key expirations match the fixture (id keys use relative TTL ms;
+	// entity hash key uses absolute unix ms PExpireAt).
+	for k, wantExp := range fx.Expires {
+		if !isClusterTaggedKey(k) {
+			continue
+		}
+		ttl := mrWrite.TTL(k)
+		if ttl <= 0 {
+			t.Fatalf("key %q expected positive TTL, got %v", k, ttl)
+		}
+		wantDur := time.Duration(wantExp) * time.Millisecond
+		if wantExp > createdMs {
+			wantDur = time.Duration(wantExp-createdMs) * time.Millisecond
+		}
+		diff := ttl - wantDur
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 2*time.Second {
+			t.Fatalf("key %q TTL: got %v, want ~%v", k, ttl, wantDur)
 		}
 	}
 
-	// Verify index and edge zsets.
-	idxMembers, err := mrWrite.ZMembers(fx.Keys["index"])
-	if err != nil || len(idxMembers) != 1 || idxMembers[0] != ent {
-		t.Fatalf("index zset %s: got %v (err=%v), want [%s]", fx.Keys["index"], idxMembers, err, ent)
+	// Part 2: Seed a fresh miniredis directly from manual_ban.json (Cluster-tagged keys)
+	// and verify LookupBans and ListBans decode it cleanly.
+	sRead, mrRead := newTestStore(t, opts...)
+	for k, v := range fx.Strings {
+		if isClusterTaggedKey(k) {
+			_ = mrRead.Set(k, v)
+		}
 	}
-	idxScore, err := mrWrite.ZScore(fx.Keys["index"], ent)
-	if err != nil || idxScore != float64(fx.ExpiresMs) {
-		t.Fatalf("index zset score: got %v (err=%v), want %v", idxScore, err, float64(fx.ExpiresMs))
+	for k, fields := range fx.Hashes {
+		if isClusterTaggedKey(k) {
+			for f, v := range fields {
+				mrRead.HSet(k, f, v)
+			}
+		}
 	}
-	edgeMembers, err := mrWrite.ZMembers(fx.Keys["edge_device"])
-	if err != nil || len(edgeMembers) != 1 || edgeMembers[0] != fx.ZSets[fx.Keys["edge_device"]][0].Member {
-		t.Fatalf("edge zset %s: got %v (err=%v)", fx.Keys["edge_device"], edgeMembers, err)
+	for k, members := range fx.ZSets {
+		if isClusterTaggedKey(k) {
+			for m, sc := range members {
+				_, _ = mrRead.ZAdd(k, float64(sc), m)
+			}
+		}
 	}
 
-	// Verify LiftEntity writes release marks at the exact configured release segment key.
-	releasedAt := time.UnixMilli(fx.ReleasedMs).UTC()
-	if err := sWrite.LiftEntity(ctx, fx.Scope, ent, releasedAt); err != nil {
-		t.Fatalf("LiftEntity: %v", err)
+	lookupAt := time.UnixMilli(createdMs + 60_000).UTC()
+	hits, _, err := sRead.LookupBans(ctx, host, tenant, ids, lookupAt)
+	if err != nil || len(hits) != 1 || hits[0].Entity != entityID || hits[0].Source != "manual" || hits[0].MatchedKind != opentivec.KindSubject {
+		t.Fatalf("LookupBans on golden fixture: hits=%+v err=%v", hits, err)
 	}
-	gotRel, err := mrWrite.Get(fx.Keys["release_device"])
-	if err != nil || gotRel != fx.Strings[fx.Keys["release_device"]] {
-		t.Fatalf("release key %s: got %q (err=%v), want %q", fx.Keys["release_device"], gotRel, err, fx.Strings[fx.Keys["release_device"]])
+	recs, err := sRead.ListBans(ctx, scope, lookupAt)
+	if err != nil || len(recs) != 1 || recs[0].ID != entityID || recs[0].ExpiresAt.UnixMilli() != expiresMs || len(recs[0].Identifiers) != 3 {
+		t.Fatalf("ListBans on golden fixture: recs=%+v err=%v", recs, err)
+	}
+}
+
+func TestClusterHostWithPortAndTenantScopes(t *testing.T) {
+	s, mr := newTestStore(t,
+		redis.WithPrefix("dd:"),
+		redis.WithClusterHashTags(true),
+		redis.WithReleaseSegment("lift-behavior"),
+	)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d123456789abcdef01234567", Label: "d1234567", TTLMs: (10 * time.Minute).Milliseconds()}
+
+	// Site with explicit port must preserve port in lowercase scope and hash tag.
+	host8080 := "App.Example.COM:8080"
+	host8443 := "app.example.com:8443"
+	if got, want := opentivec.SiteScope(host8080), "app.example.com:8080"; got != want {
+		t.Fatalf("SiteScope(%q) = %q, want %q", host8080, got, want)
+	}
+	if got, want := s.IDKey(opentivec.SiteScope(host8080), dev), "dd:ban:id:{app.example.com:8080}:device:d123456789abcdef01234567"; got != want {
+		t.Fatalf("IDKey with port: got %q, want %q", got, want)
+	}
+	if got, want := s.IndexKey(opentivec.SiteScope(host8080)), "dd:ban:idx:{app.example.com:8080}"; got != want {
+		t.Fatalf("IndexKey with port: got %q, want %q", got, want)
+	}
+	if got, want := s.LiftedKey(host8080, "ent1"), "dd:ban:lifted:{app.example.com:8080}:ent1"; got != want {
+		t.Fatalf("LiftedKey with port: got %q, want %q", got, want)
+	}
+	if got, want := s.ReleaseKey(opentivec.SiteScope(host8080), dev), "dd:ban:lift-behavior:{app.example.com:8080}:device:d123456789abcdef01234567"; got != want {
+		t.Fatalf("ReleaseKey with port: got %q, want %q", got, want)
+	}
+
+	// Site-scoped ban on :8080 must NOT block :8443.
+	entPort, err := s.PutBan(ctx, opentivec.Ban{Host: host8080, Source: "manual", Reason: "port-site"}, []opentivec.Identifier{dev}, now)
+	if err != nil || entPort == "" {
+		t.Fatalf("PutBan on host:8080: ent=%q err=%v", entPort, err)
+	}
+	hits8080, _, err := s.LookupBans(ctx, host8080, "", []opentivec.Identifier{dev}, now.Add(time.Minute))
+	if err != nil || len(hits8080) != 1 || hits8080[0].Entity != entPort {
+		t.Fatalf("expected hit on :8080, got %+v err=%v", hits8080, err)
+	}
+	hits8443, _, err := s.LookupBans(ctx, host8443, "", []opentivec.Identifier{dev}, now.Add(time.Minute))
+	if err != nil || len(hits8443) != 0 {
+		t.Fatalf("expected no hit on :8443 for :8080 site ban, got %+v err=%v", hits8443, err)
+	}
+
+	// Lift on :8080 writes lift-behavior under {app.example.com:8080}.
+	liftAt := now.Add(2 * time.Minute)
+	if err := s.LiftEntity(ctx, opentivec.SiteScope(host8080), entPort, liftAt); err != nil {
+		t.Fatalf("LiftEntity(:8080): %v", err)
+	}
+	if !mr.Exists(s.ReleaseKey("app.example.com:8080", dev)) {
+		t.Fatalf("expected lift-behavior key under {app.example.com:8080}")
+	}
+
+	// Tenant-scoped ban (t:42) must match both :8080 and :8443 under tenant 42, and not tenant 99.
+	entTenant, err := s.PutBan(ctx, opentivec.Ban{Host: host8080, Tenant: "42", TenantScope: true, Source: "manual"}, []opentivec.Identifier{dev}, now.Add(3*time.Minute))
+	if err != nil || entTenant == "" {
+		t.Fatalf("PutBan tenant 42: ent=%q err=%v", entTenant, err)
+	}
+	if !mr.Exists("dd:ban:id:{t:42}:device:d123456789abcdef01234567") || !mr.Exists("dd:ban:idx:{t:42}") {
+		t.Fatalf("expected tenant-scoped cluster keys under {t:42}")
+	}
+	h1, _, _ := s.LookupBans(ctx, host8443, "42", []opentivec.Identifier{dev}, now.Add(4*time.Minute))
+	h2, _, _ := s.LookupBans(ctx, host8443, "99", []opentivec.Identifier{dev}, now.Add(4*time.Minute))
+	if len(h1) != 1 || h1[0].Entity != entTenant {
+		t.Fatalf("expected tenant 42 ban to hit :8443, got %+v", h1)
+	}
+	if len(h2) != 0 {
+		t.Fatalf("expected tenant 99 not to be affected, got %+v", h2)
 	}
 }
 

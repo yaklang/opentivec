@@ -209,9 +209,10 @@ func JA4HeaderResolver(header string) JA4Resolver {
 // SignalHandler receives anti-fingerprint risk signals (churn, canvas noise, env mismatch).
 type SignalHandler func(ctx context.Context, r *http.Request, sig Signal)
 
-// SiteScope normalizes a host into a site scope string.
+// SiteScope normalizes a host into a site scope string, preserving any explicit port
+// (e.g. "App.Example.com:8080" -> "app.example.com:8080").
 func SiteScope(host string) string {
-	return strings.ToLower(WithoutPort(host))
+	return strings.ToLower(strings.TrimSpace(host))
 }
 
 // TenantScope returns the canonical tenant scope prefix.

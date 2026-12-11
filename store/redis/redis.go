@@ -1,4 +1,10 @@
 // Package redis provides a Redis-backed implementation of opentivec.Store using go-redis/v9.
+//
+// Scope boundary: this package manages entity bans, co-occurrence edges, repeat-ban history,
+// lift release marks (release / lift-behavior), device fingerprints, twin probation, and
+// busy-egress tracking. Static IP-rule and platform allowlist exception keys (such as
+// ban:lift-rule:{host}:<id> and ban:lift-platform-ip:{host}:<id>:<ip>) are outside the
+// opentivec entity model and must be managed by the caller or integration adapter.
 package redis
 
 import (
@@ -74,6 +80,15 @@ func WithReleaseSegment(segment string) Option {
 	}
 }
 
+// WithIDGenerator overrides the random entity ID generator (defaults to 16 lowercase hex chars).
+func WithIDGenerator(fn func() string) Option {
+	return func(s *Store) {
+		if fn != nil {
+			s.newIDFn = fn
+		}
+	}
+}
+
 // Store is a Redis-backed opentivec.Store.
 type Store struct {
 	client          goredis.UniversalClient
@@ -81,6 +96,7 @@ type Store struct {
 	timeout         time.Duration
 	clusterHashTags bool
 	releaseSegment  string
+	newIDFn         func() string
 }
 
 // New creates a Redis-backed Store with the given client and options.
@@ -90,6 +106,7 @@ func New(client goredis.UniversalClient, opts ...Option) *Store {
 		prefix:         defaultPrefix,
 		timeout:        defaultTimeout,
 		releaseSegment: defaultReleaseSegment,
+		newIDFn:        newID,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -258,7 +275,11 @@ func (s *Store) PutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.I
 	}
 
 	if entity == "" {
-		entity = newID()
+		if s.newIDFn != nil {
+			entity = s.newIDFn()
+		} else {
+			entity = newID()
+		}
 		priors, err := s.escalate(ctx, owner, localIDs)
 		if err != nil {
 			return "", err
