@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	defaultPrefix    = "otv:"
-	defaultTimeout   = 150 * time.Millisecond
+	defaultPrefix         = "otv:"
+	defaultReleaseSegment = "release"
+	defaultTimeout        = 150 * time.Millisecond
 	historyWindow    = 7 * 24 * time.Hour
 	maxBan           = 7 * 24 * time.Hour
 	minBanMs         = int64(1000)
@@ -57,19 +58,38 @@ func WithTimeout(d time.Duration) Option {
 	}
 }
 
+// WithClusterHashTags enables or disables Redis Cluster hash-tag key layouts (default false).
+func WithClusterHashTags(enabled bool) Option {
+	return func(s *Store) {
+		s.clusterHashTags = enabled
+	}
+}
+
+// WithReleaseSegment sets the key segment used for release mark keys (default "release").
+func WithReleaseSegment(segment string) Option {
+	return func(s *Store) {
+		if segment != "" {
+			s.releaseSegment = segment
+		}
+	}
+}
+
 // Store is a Redis-backed opentivec.Store.
 type Store struct {
-	client  goredis.UniversalClient
-	prefix  string
-	timeout time.Duration
+	client          goredis.UniversalClient
+	prefix          string
+	timeout         time.Duration
+	clusterHashTags bool
+	releaseSegment  string
 }
 
 // New creates a Redis-backed Store with the given client and options.
 func New(client goredis.UniversalClient, opts ...Option) *Store {
 	s := &Store{
-		client:  client,
-		prefix:  defaultPrefix,
-		timeout: defaultTimeout,
+		client:         client,
+		prefix:         defaultPrefix,
+		timeout:        defaultTimeout,
+		releaseSegment: defaultReleaseSegment,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -86,52 +106,98 @@ func (s *Store) withTimeout(ctx context.Context) (context.Context, context.Cance
 	return context.WithCancel(ctx)
 }
 
+func (s *Store) tag(v string) string {
+	if s.clusterHashTags {
+		return "{" + v + "}"
+	}
+	return v
+}
+
 func (s *Store) idKey(scope string, id opentivec.Identifier) string {
-	return s.prefix + "ban:id:" + scope + ":" + id.Kind + ":" + id.Digest
+	return s.prefix + "ban:id:" + s.tag(scope) + ":" + id.Kind + ":" + id.Digest
 }
 
 func (s *Store) entityKey(entity string) string {
-	return s.prefix + "ban:e:" + entity
+	return s.prefix + "ban:e:" + s.tag(entity)
 }
 
 func (s *Store) indexKey(scope string) string {
-	return s.prefix + "ban:idx:" + scope
+	return s.prefix + "ban:idx:" + s.tag(scope)
 }
 
 func (s *Store) historyKey(owner string, id opentivec.Identifier) string {
-	return s.prefix + "ban:n:" + owner + ":" + id.Kind + ":" + id.Digest
+	return s.prefix + "ban:n:" + s.tag(owner+":"+id.Kind+":"+id.Digest)
 }
 
 func (s *Store) edgeKey(owner string, id opentivec.Identifier) string {
-	return s.prefix + "ban:edge:" + owner + ":" + id.Kind + ":" + id.Digest
+	return s.prefix + "ban:edge:" + s.tag(owner+":"+id.Kind+":"+id.Digest)
+}
+
+func (s *Store) liftedKey(host, entity string) string {
+	return s.prefix + "ban:lifted:" + s.tag(opentivec.SiteScope(host)) + ":" + entity
 }
 
 func (s *Store) releaseKey(site string, id opentivec.Identifier) string {
-	return s.prefix + "ban:release:" + site + ":" + id.Kind + ":" + id.Digest
+	return s.prefix + "ban:" + s.releaseSegment + ":" + s.tag(site) + ":" + id.Kind + ":" + id.Digest
+}
+
+// IDKey returns the Redis key used for an identifier ban pointer.
+func (s *Store) IDKey(scope string, id opentivec.Identifier) string {
+	return s.idKey(scope, id)
+}
+
+// EntityKey returns the Redis key used for a ban entity hash.
+func (s *Store) EntityKey(entity string) string {
+	return s.entityKey(entity)
+}
+
+// IndexKey returns the Redis key used for a scope's ban index zset.
+func (s *Store) IndexKey(scope string) string {
+	return s.indexKey(scope)
+}
+
+// HistoryKey returns the Redis key used for repeat-offense escalation history.
+func (s *Store) HistoryKey(owner string, id opentivec.Identifier) string {
+	return s.historyKey(owner, id)
+}
+
+// EdgeKey returns the Redis key used for co-occurrence edges of an identifier.
+func (s *Store) EdgeKey(owner string, id opentivec.Identifier) string {
+	return s.edgeKey(owner, id)
+}
+
+// LiftedKey returns the Redis key used for a lifted ban entity marker.
+func (s *Store) LiftedKey(host, entity string) string {
+	return s.liftedKey(host, entity)
+}
+
+// ReleaseKey returns the Redis key used for an identifier's post-lift release mark.
+func (s *Store) ReleaseKey(site string, id opentivec.Identifier) string {
+	return s.releaseKey(site, id)
 }
 
 func (s *Store) fpKey(owner, deviceDigest string) string {
-	return s.prefix + "dev:fp:" + owner + ":" + deviceDigest
+	return s.prefix + "dev:fp:" + s.tag(owner+":"+deviceDigest)
 }
 
 func (s *Store) netKey(owner, network string) string {
-	return s.prefix + "dev:net:" + owner + ":" + network
+	return s.prefix + "dev:net:" + s.tag(owner+":"+network)
 }
 
 func (s *Store) churnKey(owner, deviceDigest string) string {
-	return s.prefix + "dev:churn:" + owner + ":" + deviceDigest
+	return s.prefix + "dev:churn:" + s.tag(owner+":"+deviceDigest)
 }
 
 func (s *Store) recKey(owner, deviceDigest string) string {
-	return s.prefix + "dev:rec:" + owner + ":" + deviceDigest
+	return s.prefix + "dev:rec:" + s.tag(owner+":"+deviceDigest)
 }
 
 func (s *Store) egressDevKey(owner, ipDigest string) string {
-	return s.prefix + "egress:dev:" + owner + ":" + ipDigest
+	return s.prefix + "egress:dev:" + s.tag(owner+":"+ipDigest)
 }
 
 func (s *Store) egressBusyKey(owner, ipDigest string) string {
-	return s.prefix + "egress:busy:" + owner + ":" + ipDigest
+	return s.prefix + "egress:busy:" + s.tag(owner+":"+ipDigest)
 }
 
 // PutBan records or extends a ban entity for ids.
@@ -234,20 +300,29 @@ func (s *Store) PutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.I
 	}
 
 	if ban.GraceKey != "" {
-		err := s.client.Watch(ctx, func(tx *goredis.Tx) error {
-			active, err := tx.Exists(ctx, ban.GraceKey).Result()
-			if err != nil {
-				return err
-			}
-			if active != 0 {
-				entity = ""
-				return nil
-			}
-			return write(tx.TxPipeline())
-		}, ban.GraceKey)
-		return entity, err
+		if !s.clusterHashTags {
+			err := s.client.Watch(ctx, func(tx *goredis.Tx) error {
+				active, err := tx.Exists(ctx, ban.GraceKey).Result()
+				if err != nil {
+					return err
+				}
+				if active != 0 {
+					entity = ""
+					return nil
+				}
+				return write(tx.TxPipeline())
+			}, ban.GraceKey)
+			return entity, err
+		}
+		active, err := s.client.Exists(ctx, ban.GraceKey).Result()
+		if err != nil {
+			return "", err
+		}
+		if active != 0 {
+			return "", nil
+		}
 	}
-	return entity, write(s.client.TxPipeline())
+	return entity, write(s.client.Pipeline())
 }
 
 func (s *Store) escalate(ctx context.Context, owner string, ids []opentivec.Identifier) (int, error) {
@@ -351,9 +426,28 @@ func (s *Store) lookupPointers(ctx context.Context, scopes []string, ids []opent
 	pointerCount := len(keys)
 	keys = append(keys, extra...)
 
-	values, err := s.client.MGet(ctx, keys...).Result()
-	if err != nil {
-		return nil, nil, nil, err
+	if len(keys) == 0 {
+		return nil, map[string]string{}, nil, nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*goredis.StringCmd, len(keys))
+	for i, key := range keys {
+		cmds[i] = pipe.Get(ctx, key)
+	}
+	_, execErr := pipe.Exec(ctx)
+	values := make([]any, len(keys))
+	for i, cmd := range cmds {
+		val, err := cmd.Result()
+		if errors.Is(err, goredis.Nil) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		values[i] = val
+	}
+	if execErr != nil && !errors.Is(execErr, goredis.Nil) {
+		return nil, nil, nil, execErr
 	}
 
 	var entities []string
@@ -447,7 +541,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 		toCopy.Linked = true
 		merged, _ := json.Marshal(mergeIdentifiers(known, []opentivec.Identifier{toCopy}))
 
-		pipe := s.client.TxPipeline()
+		pipe := s.client.Pipeline()
 		pipe.Set(ctx, s.idKey(scope, toCopy), entity, left)
 		pipe.HSet(ctx, s.entityKey(entity), "ids", string(merged))
 		if _, err := pipe.Exec(ctx); err != nil {
@@ -487,7 +581,7 @@ func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time
 	_ = json.Unmarshal([]byte(fields["ids"]), &ids)
 
 	nowMsStr := strconv.FormatInt(now.UnixMilli(), 10)
-	pipe := s.client.TxPipeline()
+	pipe := s.client.Pipeline()
 	for _, id := range ids {
 		pipe.Del(ctx, s.idKey(entScope, id))
 		pipe.Del(ctx, s.historyKey(owner, id))
@@ -687,7 +781,7 @@ func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, devic
 	}
 
 	fpk := s.fpKey(owner, deviceDigest)
-	pipe := s.client.TxPipeline()
+	pipe := s.client.Pipeline()
 	pipe.Del(ctx, fpk)
 	pipe.HSet(ctx, fpk, values)
 	pipe.Expire(ctx, fpk, fingerprintTTL)

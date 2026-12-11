@@ -1,0 +1,60 @@
+{
+  "prefix": "dd:",
+  "release_segment": "lift-behavior",
+  "host": "example.com",
+  "tenant": "7",
+  "scope": "t:7",
+  "owner": "t:7",
+  "site": "example.com",
+  "entity": "a1b2c3d4e5f60718",
+  "created_ms": 1796904000000,
+  "expires_ms": 1796904900000,
+  "lookup_ms": 1796904060000,
+  "released_ms": 1796904120000,
+  "keys": {
+    "id_device": "dd:ban:id:{t:7}:device:dev111",
+    "id_subject": "dd:ban:id:{t:7}:subject:sub222",
+    "entity": "dd:ban:e:{a1b2c3d4e5f60718}",
+    "index": "dd:ban:idx:{t:7}",
+    "history_device": "dd:ban:n:{t:7:device:dev111}",
+    "history_subject": "dd:ban:n:{t:7:subject:sub222}",
+    "edge_device": "dd:ban:edge:{t:7:device:dev111}",
+    "lifted": "dd:ban:lifted:{example.com}:a1b2c3d4e5f60718",
+    "release_device": "dd:ban:lift-behavior:{example.com}:device:dev111",
+    "release_subject": "dd:ban:lift-behavior:{example.com}:subject:sub222"
+  },
+  "strings": {
+    "dd:ban:id:{t:7}:device:dev111": "a1b2c3d4e5f60718",
+    "dd:ban:id:{t:7}:subject:sub222": "a1b2c3d4e5f60718",
+    "dd:ban:n:{t:7:device:dev111}": "1",
+    "dd:ban:n:{t:7:subject:sub222}": "1",
+    "dd:ban:lift-behavior:{example.com}:device:dev111": "1796904120000"
+  },
+  "hashes": {
+    "dd:ban:e:{a1b2c3d4e5f60718}": {
+      "scope": "t:7",
+      "host": "example.com",
+      "tenant": "7",
+      "source": "manual",
+      "reason": "abuse",
+      "level": "1",
+      "created_ms": "1796904000000",
+      "expires_ms": "1796904900000",
+      "ids": "[{\"kind\":\"device\",\"digest\":\"dev111\",\"label\":\"d1\",\"ttl_ms\":600000},{\"kind\":\"subject\",\"digest\":\"sub222\",\"label\":\"u1\",\"ttl_ms\":900000}]"
+    }
+  },
+  "zsets": {
+    "dd:ban:idx:{t:7}": [
+      {
+        "member": "a1b2c3d4e5f60718",
+        "score": 1796904900000
+      }
+    ],
+    "dd:ban:edge:{t:7:device:dev111}": [
+      {
+        "member": "subject|sub222|u1",
+        "score": 1796904000000
+      }
+    ]
+  }
+}

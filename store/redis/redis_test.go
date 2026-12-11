@@ -2,8 +2,16 @@ package redis_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -527,5 +535,466 @@ func TestBusyEgress(t *testing.T) {
 	isBusy, _ = s.IsBusyEgress(ctx, "a.com", "ip1", now.Add(25*time.Hour))
 	if isBusy {
 		t.Fatalf("expected IsBusyEgress=false after window")
+	}
+}
+
+type goldenZMember struct {
+	Member string  `json:"member"`
+	Score  float64 `json:"score"`
+}
+
+type goldenClusterFixture struct {
+	Prefix         string                       `json:"prefix"`
+	ReleaseSegment string                       `json:"release_segment"`
+	Host           string                       `json:"host"`
+	Tenant         string                       `json:"tenant"`
+	Scope          string                       `json:"scope"`
+	Owner          string                       `json:"owner"`
+	Site           string                       `json:"site"`
+	Entity         string                       `json:"entity"`
+	CreatedMs      int64                        `json:"created_ms"`
+	ExpiresMs      int64                        `json:"expires_ms"`
+	LookupMs       int64                        `json:"lookup_ms"`
+	ReleasedMs     int64                        `json:"released_ms"`
+	Keys           map[string]string            `json:"keys"`
+	Strings        map[string]string            `json:"strings"`
+	Hashes         map[string]map[string]string `json:"hashes"`
+	ZSets          map[string][]goldenZMember   `json:"zsets"`
+}
+
+func TestClusterHashTagGoldenContract(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "manual_ban_cluster.json"))
+	if err != nil {
+		t.Fatalf("read golden fixture: %v", err)
+	}
+	var fx goldenClusterFixture
+	if err := json.Unmarshal(raw, &fx); err != nil {
+		t.Fatalf("unmarshal golden fixture: %v", err)
+	}
+
+	ctx := context.Background()
+	opts := []redis.Option{
+		redis.WithPrefix(fx.Prefix),
+		redis.WithClusterHashTags(true),
+		redis.WithReleaseSegment(fx.ReleaseSegment),
+	}
+
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev111", Label: "d1", TTLMs: (10 * time.Minute).Milliseconds()}
+	subj := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "sub222", Label: "u1", TTLMs: (15 * time.Minute).Milliseconds()}
+
+	// Part 1: Verify exported key inspection helpers match golden keys byte-for-byte.
+	sRead, mrRead := newTestStore(t, opts...)
+	gotKeys := map[string]string{
+		"id_device":       sRead.IDKey(fx.Scope, dev),
+		"id_subject":      sRead.IDKey(fx.Scope, subj),
+		"entity":          sRead.EntityKey(fx.Entity),
+		"index":           sRead.IndexKey(fx.Scope),
+		"history_device":  sRead.HistoryKey(fx.Owner, dev),
+		"history_subject": sRead.HistoryKey(fx.Owner, subj),
+		"edge_device":     sRead.EdgeKey(fx.Owner, dev),
+		"lifted":          sRead.LiftedKey(fx.Host, fx.Entity),
+		"release_device":  sRead.ReleaseKey(fx.Site, dev),
+		"release_subject": sRead.ReleaseKey(fx.Site, subj),
+	}
+	for name, want := range fx.Keys {
+		if got := gotKeys[name]; got != want {
+			t.Fatalf("key %s: got %q, want %q", name, got, want)
+		}
+	}
+
+	// Part 2: Pre-populate miniredis from the golden fixture and verify LookupBans + ListBans read it directly.
+	for k, v := range fx.Strings {
+		if err := mrRead.Set(k, v); err != nil {
+			t.Fatalf("seed string %s: %v", k, err)
+		}
+	}
+	for k, fields := range fx.Hashes {
+		for field, val := range fields {
+			mrRead.HSet(k, field, val)
+		}
+	}
+	for k, members := range fx.ZSets {
+		for _, m := range members {
+			if _, err := mrRead.ZAdd(k, m.Score, m.Member); err != nil {
+				t.Fatalf("seed zset %s: %v", k, err)
+			}
+		}
+	}
+
+	lookupAt := time.UnixMilli(fx.LookupMs).UTC()
+	hits, releasedMs, err := sRead.LookupBans(ctx, fx.Host, fx.Tenant, []opentivec.Identifier{dev, subj}, lookupAt)
+	if err != nil {
+		t.Fatalf("LookupBans on golden fixture: %v", err)
+	}
+	if releasedMs != fx.ReleasedMs {
+		t.Fatalf("releasedMs: got %d, want %d", releasedMs, fx.ReleasedMs)
+	}
+	if len(hits) != 1 {
+		t.Fatalf("expected 1 hit from golden fixture, got %+v", hits)
+	}
+	if hits[0].Entity != fx.Entity || hits[0].Source != "manual" || hits[0].MatchedKind != opentivec.KindSubject || hits[0].Left != 14*time.Minute {
+		t.Fatalf("unexpected hit from golden fixture: %+v", hits[0])
+	}
+
+	recs, err := sRead.ListBans(ctx, fx.Scope, lookupAt)
+	if err != nil {
+		t.Fatalf("ListBans on golden fixture: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 BanRecord from golden fixture, got %+v", recs)
+	}
+	rec := recs[0]
+	if rec.ID != fx.Entity || rec.Scope != fx.Scope || rec.Host != fx.Host || rec.Tenant != fx.Tenant ||
+		rec.Source != "manual" || rec.Reason != "abuse" || rec.Level != 1 ||
+		rec.CreatedAt.UnixMilli() != fx.CreatedMs || rec.ExpiresAt.UnixMilli() != fx.ExpiresMs ||
+		len(rec.Identifiers) != 2 {
+		t.Fatalf("unexpected BanRecord from golden fixture: %+v", rec)
+	}
+
+	// Part 3: Write with Store and verify Redis keys/hashes/strings/zsets match the golden contract.
+	sWrite, mrWrite := newTestStore(t, opts...)
+	createdAt := time.UnixMilli(fx.CreatedMs).UTC()
+	ban := opentivec.Ban{
+		Host:        fx.Host,
+		Tenant:      fx.Tenant,
+		Source:      "manual",
+		Reason:      "abuse",
+		TenantScope: true,
+	}
+	ent, err := sWrite.PutBan(ctx, ban, []opentivec.Identifier{dev, subj}, createdAt)
+	if err != nil {
+		t.Fatalf("PutBan: %v", err)
+	}
+	if err := sWrite.Link(ctx, fx.Owner, dev, subj, time.Hour, false, createdAt); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+
+	// Verify string keys (id pointers + history).
+	for _, idKey := range []string{fx.Keys["id_device"], fx.Keys["id_subject"]} {
+		got, err := mrWrite.Get(idKey)
+		if err != nil || got != ent {
+			t.Fatalf("id key %s: got %q (err=%v), want %q", idKey, got, err, ent)
+		}
+	}
+	for _, histKey := range []string{fx.Keys["history_device"], fx.Keys["history_subject"]} {
+		got, err := mrWrite.Get(histKey)
+		if err != nil || got != fx.Strings[histKey] {
+			t.Fatalf("history key %s: got %q (err=%v), want %q", histKey, got, err, fx.Strings[histKey])
+		}
+	}
+
+	// Verify entity hash structure and fields.
+	writtenEntKey := sWrite.EntityKey(ent)
+	wantEntKeyPrefix := fx.Prefix + "ban:e:{" + ent + "}"
+	if writtenEntKey != wantEntKeyPrefix {
+		t.Fatalf("entity key format: got %q, want %q", writtenEntKey, wantEntKeyPrefix)
+	}
+	wantHash := fx.Hashes[fx.Keys["entity"]]
+	for field, wantVal := range wantHash {
+		if gotVal := mrWrite.HGet(writtenEntKey, field); gotVal != wantVal {
+			t.Fatalf("entity hash field %q: got %q, want %q", field, gotVal, wantVal)
+		}
+	}
+
+	// Verify index and edge zsets.
+	idxMembers, err := mrWrite.ZMembers(fx.Keys["index"])
+	if err != nil || len(idxMembers) != 1 || idxMembers[0] != ent {
+		t.Fatalf("index zset %s: got %v (err=%v), want [%s]", fx.Keys["index"], idxMembers, err, ent)
+	}
+	idxScore, err := mrWrite.ZScore(fx.Keys["index"], ent)
+	if err != nil || idxScore != float64(fx.ExpiresMs) {
+		t.Fatalf("index zset score: got %v (err=%v), want %v", idxScore, err, float64(fx.ExpiresMs))
+	}
+	edgeMembers, err := mrWrite.ZMembers(fx.Keys["edge_device"])
+	if err != nil || len(edgeMembers) != 1 || edgeMembers[0] != fx.ZSets[fx.Keys["edge_device"]][0].Member {
+		t.Fatalf("edge zset %s: got %v (err=%v)", fx.Keys["edge_device"], edgeMembers, err)
+	}
+
+	// Verify LiftEntity writes release marks at the exact configured release segment key.
+	releasedAt := time.UnixMilli(fx.ReleasedMs).UTC()
+	if err := sWrite.LiftEntity(ctx, fx.Scope, ent, releasedAt); err != nil {
+		t.Fatalf("LiftEntity: %v", err)
+	}
+	gotRel, err := mrWrite.Get(fx.Keys["release_device"])
+	if err != nil || gotRel != fx.Strings[fx.Keys["release_device"]] {
+		t.Fatalf("release key %s: got %q (err=%v), want %q", fx.Keys["release_device"], gotRel, err, fx.Strings[fx.Keys["release_device"]])
+	}
+}
+
+// crc16CCITT implements Redis Cluster's CRC16-CCITT (XMODEM, poly 0x1021, init 0x0000).
+func crc16CCITT(data []byte) uint16 {
+	var crc uint16
+	for _, b := range data {
+		crc ^= uint16(b) << 8
+		for range 8 {
+			if crc&0x8000 != 0 {
+				crc = (crc << 1) ^ 0x1021
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	return crc
+}
+
+func redisHashSlot(key string) uint16 {
+	if s := strings.IndexByte(key, '{'); s >= 0 {
+		if e := strings.IndexByte(key[s+1:], '}'); e > 0 {
+			return crc16CCITT([]byte(key[s+1 : s+1+e])) % 16384
+		}
+	}
+	return crc16CCITT([]byte(key)) % 16384
+}
+
+func cmdKeys(cmd goredis.Cmder) []string {
+	args := cmd.Args()
+	if len(args) < 2 {
+		return nil
+	}
+	name := strings.ToUpper(fmt.Sprint(args[0]))
+	switch name {
+	case "MGET", "DEL", "UNLINK", "EXISTS", "WATCH", "TOUCH":
+		keys := make([]string, 0, len(args)-1)
+		for _, a := range args[1:] {
+			keys = append(keys, fmt.Sprint(a))
+		}
+		return keys
+	case "MSET", "MSETNX":
+		var keys []string
+		for i := 1; i < len(args); i += 2 {
+			keys = append(keys, fmt.Sprint(args[i]))
+		}
+		return keys
+	case "MULTI", "EXEC", "DISCARD", "UNWATCH", "PING", "SELECT", "AUTH", "HELLO", "CLIENT":
+		return nil
+	default:
+		return []string{fmt.Sprint(args[1])}
+	}
+}
+
+type clusterSlotGuardHook struct {
+	mu         sync.Mutex
+	violations []string
+}
+
+func (h *clusterSlotGuardHook) record(msg string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.violations = append(h.violations, msg)
+}
+
+func (h *clusterSlotGuardHook) reset() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.violations = nil
+}
+
+func (h *clusterSlotGuardHook) list() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, len(h.violations))
+	copy(out, h.violations)
+	return out
+}
+
+func (h *clusterSlotGuardHook) checkKeys(label string, keys []string) {
+	if len(keys) <= 1 {
+		return
+	}
+	first := redisHashSlot(keys[0])
+	for _, k := range keys[1:] {
+		if slot := redisHashSlot(k); slot != first {
+			h.record(fmt.Sprintf("%s cross-slot: %q (slot %d) vs %q (slot %d)", label, keys[0], first, k, slot))
+			return
+		}
+	}
+}
+
+func (h *clusterSlotGuardHook) DialHook(next goredis.DialHook) goredis.DialHook {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return next(ctx, network, addr)
+	}
+}
+
+func (h *clusterSlotGuardHook) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		keys := cmdKeys(cmd)
+		if len(keys) > 1 {
+			h.checkKeys(strings.ToUpper(cmd.Name()), keys)
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *clusterSlotGuardHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	fnName := ""
+	if v := reflect.ValueOf(next); v.IsValid() && v.Kind() == reflect.Func {
+		if fn := runtime.FuncForPC(v.Pointer()); fn != nil {
+			fnName = strings.ToLower(fn.Name())
+		}
+	}
+	isTxPipeline := strings.Contains(fnName, "txpipeline")
+
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		inMulti := isTxPipeline
+		var txKeys []string
+		for _, cmd := range cmds {
+			name := strings.ToUpper(cmd.Name())
+			if name == "MULTI" {
+				inMulti = true
+				continue
+			}
+			if name == "EXEC" {
+				h.checkKeys("MULTI/EXEC", txKeys)
+				txKeys = nil
+				inMulti = false
+				continue
+			}
+			keys := cmdKeys(cmd)
+			if len(keys) > 1 {
+				h.checkKeys("PIPELINE:"+name, keys)
+			}
+			if inMulti {
+				txKeys = append(txKeys, keys...)
+			}
+		}
+		if isTxPipeline {
+			h.checkKeys("MULTI/EXEC", txKeys)
+		}
+		return next(ctx, cmds)
+	}
+}
+
+func TestClusterNoCrossSlotCommands(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	guard := &clusterSlotGuardHook{}
+	client.AddHook(guard)
+
+	// Sanity check: ensure the guard detects cross-slot MGET and cross-slot TxPipeline.
+	_ = client.MGet(ctx, "k:{slotA}", "k:{slotB}").Err()
+	if len(guard.list()) == 0 {
+		t.Fatalf("slot guard failed to detect cross-slot MGET")
+	}
+	guard.reset()
+
+	tx := client.TxPipeline()
+	tx.Set(ctx, "k:{slotA}", "1", time.Minute)
+	tx.Set(ctx, "k:{slotB}", "2", time.Minute)
+	_, _ = tx.Exec(ctx)
+	if len(guard.list()) == 0 {
+		t.Fatalf("slot guard failed to detect cross-slot TxPipeline")
+	}
+	guard.reset()
+
+	// Run full store lifecycle under WithClusterHashTags(true).
+	s := redis.New(client,
+		redis.WithPrefix("dd:"),
+		redis.WithClusterHashTags(true),
+		redis.WithReleaseSegment("lift-behavior"),
+	)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	dev1 := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev-1", Label: "d1", TTLMs: (10 * time.Minute).Milliseconds()}
+	dev2 := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev-2", Label: "d2", TTLMs: (10 * time.Minute).Milliseconds()}
+	subj := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "sub-1", Label: "u1", TTLMs: (15 * time.Minute).Milliseconds()}
+	ip := opentivec.Identifier{Kind: opentivec.KindIP, Digest: "ip-1", Label: "1.2.3.4", TTLMs: (5 * time.Minute).Milliseconds()}
+
+	// PutBan: site scope (no GraceKey)
+	siteEnt, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com", Tenant: "7", Source: "behavior", Reason: "abuse"}, []opentivec.Identifier{dev1, ip}, now)
+	if err != nil || siteEnt == "" {
+		t.Fatalf("PutBan site: ent=%q err=%v", siteEnt, err)
+	}
+
+	// PutBan: tenant scope with inactive GraceKey
+	tenantEnt, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com", Tenant: "7", Source: "manual", TenantScope: true, GraceKey: "dd:grace:{example.com}:1"}, []opentivec.Identifier{subj}, now)
+	if err != nil || tenantEnt == "" {
+		t.Fatalf("PutBan tenant with GraceKey: ent=%q err=%v", tenantEnt, err)
+	}
+
+	// PutBan: active GraceKey skip
+	_ = mr.Set("dd:grace:{example.com}:active", "1")
+	if skipped, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com", Tenant: "7", GraceKey: "dd:grace:{example.com}:active"}, []opentivec.Identifier{dev2}, now); err != nil || skipped != "" {
+		t.Fatalf("PutBan active grace: ent=%q err=%v", skipped, err)
+	}
+
+	// LookupBans with site + tenant scopes
+	hits, _, err := s.LookupBans(ctx, "example.com", "7", []opentivec.Identifier{dev1, subj, ip}, now.Add(time.Minute))
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("LookupBans: hits=%+v err=%v", hits, err)
+	}
+
+	// Flagged
+	if flagged, err := s.Flagged(ctx, "example.com", "7", dev1, now.Add(time.Minute)); err != nil || !flagged {
+		t.Fatalf("Flagged: flagged=%v err=%v", flagged, err)
+	}
+
+	// InheritBan across site + tenant scopes
+	if err := s.InheritBan(ctx, "example.com", "7", dev1, dev2, now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("InheritBan: %v", err)
+	}
+
+	// ListBans
+	if recs, err := s.ListBans(ctx, opentivec.SiteScope("example.com"), now.Add(2*time.Minute)); err != nil || len(recs) != 1 {
+		t.Fatalf("ListBans site: recs=%+v err=%v", recs, err)
+	}
+
+	// Link & Linked
+	owner := opentivec.Owner("example.com", "7")
+	if err := s.Link(ctx, owner, dev1, subj, time.Hour, true, now); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+	if linked, err := s.Linked(ctx, owner, []opentivec.Identifier{dev1, subj}, nil, now); err != nil || len(linked) != 0 {
+		// dev1 and subj are both in input ids so seen filters them; query dev1 alone too.
+		t.Fatalf("Linked both: linked=%+v err=%v", linked, err)
+	}
+	if linked, err := s.Linked(ctx, owner, []opentivec.Identifier{dev1}, nil, now); err != nil || len(linked) != 1 {
+		t.Fatalf("Linked dev1: linked=%+v err=%v", linked, err)
+	}
+
+	// LiftEntity
+	if err := s.LiftEntity(ctx, opentivec.SiteScope("example.com"), siteEnt, now.Add(3*time.Minute)); err != nil {
+		t.Fatalf("LiftEntity: %v", err)
+	}
+
+	// StoreFingerprint (touches fpKey + netKey in different slots) + churn + RecoverFingerprint
+	f1 := makeFeatures("cluster-a")
+	f2 := makeFeatures("cluster-b")
+	if _, err := s.StoreFingerprint(ctx, owner, "dig-1", "id-1", f1, "10.1.2.0", nil, now); err != nil {
+		t.Fatalf("StoreFingerprint 1: %v", err)
+	}
+	if _, err := s.StoreFingerprint(ctx, owner, "dig-1", "id-1", f2, "10.1.2.0", nil, now.Add(time.Minute)); err != nil {
+		t.Fatalf("StoreFingerprint 2 (churn): %v", err)
+	}
+	if match, err := s.RecoverFingerprint(ctx, owner, f2, "10.1.2.0", []string{"dig-1"}, nil, now.Add(2*time.Minute)); err != nil || match.ID != "id-1" {
+		t.Fatalf("RecoverFingerprint: match=%+v err=%v", match, err)
+	}
+
+	// MarkRecovered & CheckTwin
+	if err := s.MarkRecovered(ctx, owner, "dig-1", now); err != nil {
+		t.Fatalf("MarkRecovered: %v", err)
+	}
+	if _, err := s.CheckTwin(ctx, owner, "dig-1", now.Add(-time.Hour), now.Add(time.Minute)); err != nil {
+		t.Fatalf("CheckTwin orig: %v", err)
+	}
+	if twin, err := s.CheckTwin(ctx, owner, "dig-1", now, now.Add(2*time.Minute)); err != nil || !twin {
+		t.Fatalf("CheckTwin recovered: twin=%v err=%v", twin, err)
+	}
+
+	// RecordEgressDevice & IsBusyEgress
+	for i := range 3 {
+		if _, err := s.RecordEgressDevice(ctx, owner, "ip-egress", fmt.Sprintf("dev-%d", i), time.Hour, 3, now); err != nil {
+			t.Fatalf("RecordEgressDevice %d: %v", i, err)
+		}
+	}
+	if busy, err := s.IsBusyEgress(ctx, owner, "ip-egress", now.Add(time.Minute)); err != nil || !busy {
+		t.Fatalf("IsBusyEgress: busy=%v err=%v", busy, err)
+	}
+
+	if violations := guard.list(); len(violations) > 0 {
+		t.Fatalf("detected %d Redis Cluster cross-slot violations:\n%s", len(violations), strings.Join(violations, "\n"))
 	}
 }
