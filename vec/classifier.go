@@ -278,8 +278,14 @@ func (c *TypeClassifier) Predict(v EVec128) Prediction {
 // Train performs one online SGD update on cross-entropy loss with L2 weight decay.
 // Unknown labels or non-positive learning rates are ignored.
 func (c *TypeClassifier) Train(v EVec128, label EntityType, lr float32) {
+	c.TrainWeighted(v, label, lr, 1.0)
+}
+
+// TrainWeighted performs a sample-weighted online SGD update on cross-entropy loss with L2 decay.
+// Use sampleWeight > 1 for minority classes when training on class-imbalanced traffic datasets.
+func (c *TypeClassifier) TrainWeighted(v EVec128, label EntityType, lr, sampleWeight float32) {
 	targetIdx := entityTypeIndex(label)
-	if targetIdx < 0 || lr <= 0 {
+	if targetIdx < 0 || lr <= 0 || sampleWeight <= 0 {
 		return
 	}
 	probs := c.softmax(v)
@@ -289,10 +295,11 @@ func (c *TypeClassifier) Train(v EVec128, label EntityType, lr float32) {
 		if k == targetIdx {
 			grad -= 1.0
 		}
-		c.bias[k] -= lr * grad
+		g := grad * sampleWeight
+		c.bias[k] -= lr * g
 		wk := &c.weights[k]
 		for j := 0; j < Dim128; j++ {
-			wk[j] -= lr * (grad*v[j] + l2*wk[j])
+			wk[j] -= lr * (g*v[j] + l2*wk[j])
 		}
 	}
 }

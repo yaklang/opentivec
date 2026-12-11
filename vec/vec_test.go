@@ -436,3 +436,19 @@ func BenchmarkPredictLabel(b *testing.B) {
 	}
 	_ = sink
 }
+
+func TestTypeClassifierTrainWeighted(t *testing.T) {
+	clf := NewTypeClassifier()
+	req := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+	req.Header.Set("User-Agent", "CustomInternalTool/2.1")
+	v := Extract128(Input{Request: req})
+
+	// Train with higher sample weight for minority scanner class.
+	for i := 0; i < 15; i++ {
+		clf.TrainWeighted(v, TypeScanner, 0.1, 4.0)
+	}
+	label, conf := clf.PredictLabel(v)
+	if label != TypeScanner || conf < 0.7 {
+		t.Fatalf("expected TypeScanner with conf>=0.7 after weighted training, got %s (%.2f)", label, conf)
+	}
+}
