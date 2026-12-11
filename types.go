@@ -130,6 +130,7 @@ type Decision struct {
 	TwinSplit     bool
 	ReleasedMs    int64
 	Signals       []string
+	Trust         TrustAssessment
 }
 
 // IdentifierExtractor extracts additional custom strong identifiers (e.g. app_device, api_key, openid, ja4)

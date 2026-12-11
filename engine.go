@@ -78,6 +78,8 @@ type Config struct {
 	// EnableCadenceCheck enables per-identity robotic request cadence detection during Evaluate.
 	// Defaults to false.
 	EnableCadenceCheck bool
+	// Trust configures fail-closed entity trust scoring (strong identities only; IP/weak signals stay TrustNone).
+	Trust TrustConfig
 
 	// FingerprintProfile configures feature parsing and default weighted matching.
 	// Defaults to fingerprint.DefaultBrowserProfile().
@@ -133,6 +135,7 @@ type Engine struct {
 	signalHandler      SignalHandler
 	enableHeaderChecks bool
 	enableCadenceCheck bool
+	trustCfg           TrustConfig
 	fpProfile         *fingerprint.Profile
 	fpMatcher         fingerprint.Matcher
 	spreadPolicy      SpreadPolicy
@@ -257,6 +260,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		signalHandler:        cfg.SignalHandler,
 		enableHeaderChecks:   enableHeaderChecks,
 		enableCadenceCheck:   cfg.EnableCadenceCheck,
+		trustCfg:             cfg.Trust.normalized(),
 		fpProfile:            fpProfile,
 		fpMatcher:            fpMatcher,
 		spreadPolicy:         spreadPolicy,
@@ -333,6 +337,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 				dec.Allowed = true
 				dec.Exempt = true
 				dec.ExemptReason = reason
+				dec.Trust = AssessTrust(TrustInput{ActiveBan: true, Signals: dec.Signals}, e.trustCfg)
 				return dec, nil
 			}
 		}
@@ -342,13 +347,50 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 				dec.DeviceID = nextID
 			}
 		}
+		dec.Trust = AssessTrust(TrustInput{ActiveBan: true, TwinSplit: dec.TwinSplit, Signals: dec.Signals}, e.trustCfg)
 		return dec, nil
 	}
+
+	dec.Trust = e.assessRequestTrust(ctx, r.Host, tenant, subject, deviceID, issued, dec.Signals, now)
 
 	if len(ids) > 0 {
 		e.recordObservations(ctx, owner, ids, issued, sharedReason, now)
 	}
 	return dec, nil
+}
+
+func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, deviceID string, issued time.Time, signals []string, now time.Time) TrustAssessment {
+	var deviceAge time.Duration
+	if deviceID != "" && !issued.IsZero() && now.After(issued) {
+		deviceAge = now.Sub(issued)
+	}
+	in := TrustInput{
+		HasVerifiedSubject: subject != "",
+		HasDeviceIdentity:  deviceID != "",
+		DeviceAge:          deviceAge,
+		CleanHistoryAge:    deviceAge,
+		Signals:            signals,
+	}
+	// Fast path: if already vetoed by signals or lacking strong identity, skip store Flagged checks.
+	prelim := AssessTrust(in, e.trustCfg)
+	if prelim.Level == TrustNone {
+		return prelim
+	}
+	// Check 7-day ban history on strong identifiers (fail-closed on recent ban history).
+	if subject != "" {
+		subID := Identifier{Kind: KindSubject, Digest: IdentityDigest(e.secret, KindSubject, Owner(host, tenant)+"\x00"+subject)}
+		if flagged, err := e.store.Flagged(ctx, host, tenant, subID, now); err == nil && flagged {
+			in.Flagged = true
+			return AssessTrust(in, e.trustCfg)
+		}
+	}
+	if deviceID != "" {
+		if flagged, err := e.store.Flagged(ctx, host, tenant, e.deviceIdentifier(deviceID), now); err == nil && flagged {
+			in.Flagged = true
+			return AssessTrust(in, e.trustCfg)
+		}
+	}
+	return prelim
 }
 
 // BanVisitor bans the visitor identified by r for ttl, expanding co-occurrence links.
