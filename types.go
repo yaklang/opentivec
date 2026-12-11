@@ -27,9 +27,12 @@ const (
 	SignalEnvMismatch      = "env_mismatch"
 	SignalWorkerMismatch   = "worker_mismatch"
 	SignalProtoTamper      = "proto_tamper"
-	SignalHeaderMismatch   = "header_mismatch"
-	SignalTLSMismatch      = "tls_mismatch"
-	SignalBotCadence       = "bot_cadence"
+	SignalHeaderMismatch     = "header_mismatch"
+	SignalTLSMismatch        = "tls_mismatch"
+	SignalBotCadence         = "bot_cadence"
+	SignalWebDriver          = "webdriver"
+	SignalChromeInconsistent = "chrome_inconsistent"
+	SignalGPUOSMismatch      = "gpu_os_mismatch"
 )
 
 // Shared network classification reasons.
@@ -265,8 +268,11 @@ func BuildBanIdentifiers(ids []Identifier, sharedIP, keepSharedIP bool, ttl time
 
 // AllowedClientSignals is the whitelist of browser-reported anti-fingerprint anomaly signals.
 var AllowedClientSignals = map[string]bool{
-	SignalCanvasNoise:    true,
-	SignalEnvMismatch:    true,
-	SignalWorkerMismatch: true,
-	SignalProtoTamper:    true,
+	SignalCanvasNoise:        true,
+	SignalEnvMismatch:        true,
+	SignalWorkerMismatch:     true,
+	SignalProtoTamper:        true,
+	SignalWebDriver:          true,
+	SignalChromeInconsistent: true,
+	SignalGPUOSMismatch:      true,
 }

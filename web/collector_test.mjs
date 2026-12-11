@@ -58,8 +58,8 @@ function createMockEnv(opts = {}) {
       return null;
     },
     getParameter(p) {
-      if (p === 37445) return "Google Inc. (Intel)";
-      if (p === 37446) return "ANGLE (Intel, UHD 620)";
+      if (p === 37445) return opts.webglVendor ?? "Google Inc. (Intel)";
+      if (p === 37446) return opts.webglRenderer ?? "ANGLE (Intel, UHD 620)";
       return p;
     },
     getSupportedExtensions() {
@@ -208,6 +208,7 @@ function createMockEnv(opts = {}) {
     maxTouchPoints: opts.maxTouchPoints ?? 0,
     language: opts.language || "en-US",
     languages: ["en-US", "en"],
+    webdriver: opts.webdriver ?? false,
     storage: {
       async estimate() {
         return { quota: 1024 * 1024 * 1024 };
@@ -251,6 +252,9 @@ function createMockEnv(opts = {}) {
     devicePixelRatio: 1,
     OfflineAudioContext: MockOfflineAudioContext,
   };
+  if (!opts.omitChrome) {
+    sandbox.chrome = opts.chrome !== undefined ? opts.chrome : {};
+  }
   const workerState = { terminated: false, revoked: false };
   if (opts.workerResult !== undefined || opts.workerThrow) {
     sandbox.Blob = class MockBlob {
@@ -337,6 +341,9 @@ test("collector.js includes required placeholder, branding, storage keys, and si
   assert.ok(source.includes("env_mismatch"), "missing env_mismatch check");
   assert.ok(source.includes("worker_mismatch"), "missing worker_mismatch check");
   assert.ok(source.includes("proto_tamper"), "missing proto_tamper check");
+  assert.ok(source.includes("webdriver"), "missing webdriver check");
+  assert.ok(source.includes("chrome_inconsistent"), "missing chrome_inconsistent check");
+  assert.ok(source.includes("gpu_os_mismatch"), "missing gpu_os_mismatch check");
 });
 
 test("collector.js reports all 24 8-hex-char digests and persists returned token", async () => {
@@ -555,4 +562,131 @@ test("collector.js reports worker_mismatch on cross-thread drift and silently sk
     []
   );
   assert.equal(cspEnv.workerState.revoked, true);
+});
+
+test("collector.js reports webdriver when navigator.webdriver is true and stays silent otherwise", async () => {
+  const botEnv = await runCollector(source, { webdriver: true });
+  assert.deepEqual(
+    botEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
+    ["webdriver"]
+  );
+
+  const cleanEnv = await runCollector(source, { webdriver: false });
+  assert.deepEqual(
+    cleanEnv.posts.filter((p) => p.body.type === "abnormal"),
+    []
+  );
+});
+
+test("collector.js reports chrome_inconsistent on desktop Chrome UA without window.chrome", async () => {
+  // Desktop Chrome UA without window.chrome -> chrome_inconsistent
+  const missingChromeEnv = await runCollector(source, {
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+    platform: "Win32",
+    omitChrome: true,
+  });
+  assert.deepEqual(
+    missingChromeEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
+    ["chrome_inconsistent"]
+  );
+
+  // Desktop Chrome UA with window.chrome -> silent
+  const normalChromeEnv = await runCollector(source, {
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+    platform: "Win32",
+  });
+  assert.deepEqual(
+    normalChromeEnv.posts.filter((p) => p.body.type === "abnormal"),
+    []
+  );
+
+  // Excluded non-desktop-Chrome UAs without window.chrome -> silent
+  const exemptUAs = [
+    {
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+      platform: "Win32",
+    },
+    {
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36 OPR/114.0.0.0",
+      platform: "Win32",
+    },
+    {
+      userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/131.0.0.0 Mobile Safari/537.36",
+      platform: "Linux armv8l",
+      maxTouchPoints: 5,
+    },
+    {
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) CriOS/131.0.0.0 Mobile/15E148",
+      platform: "iPhone",
+      maxTouchPoints: 5,
+    },
+    {
+      userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0",
+      platform: "Linux x86_64",
+    },
+  ];
+  for (const cfg of exemptUAs) {
+    const env = await runCollector(source, { ...cfg, omitChrome: true });
+    assert.deepEqual(
+      env.posts.filter((p) => p.body.type === "abnormal"),
+      [],
+      `unexpected chrome_inconsistent for UA: ${cfg.userAgent}`
+    );
+  }
+});
+
+test("collector.js reports gpu_os_mismatch on contradictory OS and WebGL renderer and stays silent when consistent", async () => {
+  // macOS claiming Direct3D / D3D11 -> gpu_os_mismatch
+  const macD3D = await runCollector(source, {
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
+    platform: "MacIntel",
+    webglRenderer: "ANGLE (Intel, Intel(R) UHD Graphics Direct3D11 vs_5_0 ps_5_0)",
+  });
+  assert.deepEqual(
+    macD3D.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
+    ["gpu_os_mismatch"]
+  );
+
+  // Windows claiming Apple M / Apple GPU -> gpu_os_mismatch
+  const winApple = await runCollector(source, {
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
+    platform: "Win32",
+    webglRenderer: "ANGLE (Apple, Apple M2 Pro, OpenGL 4.1)",
+  });
+  assert.deepEqual(
+    winApple.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
+    ["gpu_os_mismatch"]
+  );
+
+  const winAppleGPU = await runCollector(source, {
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
+    platform: "Win32",
+    webglRenderer: "Apple GPU",
+  });
+  assert.deepEqual(
+    winAppleGPU.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
+    ["gpu_os_mismatch"]
+  );
+
+  // Consistent macOS + Apple M2 -> silent
+  const macConsistent = await runCollector(source, {
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
+    platform: "MacIntel",
+    webglRenderer: "ANGLE (Apple, Apple M2, OpenGL 4.1)",
+  });
+  assert.deepEqual(
+    macConsistent.posts.filter((p) => p.body.type === "abnormal"),
+    []
+  );
+
+  // Consistent Windows + Direct3D11 -> silent
+  const winConsistent = await runCollector(source, {
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
+    platform: "Win32",
+    webglRenderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 Direct3D11 vs_5_0 ps_5_0)",
+  });
+  assert.deepEqual(
+    winConsistent.posts.filter((p) => p.body.type === "abnormal"),
+    []
+  );
 });

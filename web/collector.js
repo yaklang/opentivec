@@ -148,14 +148,8 @@
     //   weight 3: gl, gp, gx, ft, hc, dm, pf, mp, mc
     //   weight 2: cv, au, tz, to, it, vo, sr
     //   weight 1: sc, sa, cd, pr, tp, pt, lg, sq
-    async function featureDigests(canvas, audio) {
-      const details = (() => {
-        try {
-          return webglDetails();
-        } catch (_) {
-          return {};
-        }
-      })();
+    async function featureDigests(canvas, audio, details) {
+      details = details || {};
 
       const probes = {
         gl: () => details.renderer,
@@ -372,7 +366,10 @@
     //   env_mismatch: User-Agent contradicts navigator.platform or touch capability
     //   proto_tamper: native browser APIs replaced with non-native JS functions
     //   worker_mismatch: Web Worker navigator/timezone contradicts main thread
-    async function antiFingerprintSignals() {
+    //   webdriver: navigator.webdriver is explicitly true
+    //   chrome_inconsistent: desktop Chrome UA without window.chrome
+    //   gpu_os_mismatch: WebGL renderer contradicts OS claimed by UA/platform
+    async function antiFingerprintSignals(renderer) {
       const signals = [];
       const workerPromise = workerMismatch().catch(() => false);
       try {
@@ -390,6 +387,31 @@
       } catch (_) {}
       try {
         if (protoTampered()) signals.push("proto_tamper");
+      } catch (_) {}
+      try {
+        if (navigator.webdriver === true) signals.push("webdriver");
+      } catch (_) {}
+      try {
+        const ua = navigator.userAgent || "";
+        const isDesktopChrome =
+          ua.includes("Chrome/") && !/Edg\/|OPR\/|Android|Mobile|CriOS/.test(ua);
+        if (isDesktopChrome && typeof window.chrome === "undefined") {
+          signals.push("chrome_inconsistent");
+        }
+      } catch (_) {}
+      try {
+        const glRenderer = String(renderer || "");
+        if (glRenderer) {
+          const ua = navigator.userAgent || "";
+          const platform = navigator.platform || "";
+          const isMac = ua.includes("Macintosh") || platform.includes("MacIntel");
+          const isWin = ua.includes("Windows") || platform.includes("Win32");
+          const hasD3D = glRenderer.includes("Direct3D") || glRenderer.includes("D3D11");
+          const hasAppleGPU = glRenderer.includes("Apple GPU") || glRenderer.includes("Apple M");
+          if ((isMac && hasD3D) || (isWin && hasAppleGPU)) {
+            signals.push("gpu_os_mismatch");
+          }
+        }
       } catch (_) {}
       try {
         if (await workerPromise) signals.push("worker_mismatch");
@@ -487,9 +509,14 @@
         readCopy().catch(() => ""),
       ]);
 
+      let details = {};
+      try {
+        details = webglDetails();
+      } catch (_) {}
+
       let features = "";
       try {
-        features = await featureDigests(canvas, audio);
+        features = await featureDigests(canvas, audio, details);
       } catch (_) {}
 
       const data = {};
@@ -506,7 +533,7 @@
 
       let signals = [];
       try {
-        signals = await antiFingerprintSignals();
+        signals = await antiFingerprintSignals(details.renderer);
       } catch (_) {}
       for (const action of signals) {
         await post({ type: "abnormal", data: { action } });
