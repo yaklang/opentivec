@@ -102,6 +102,7 @@ var vetoSignals = map[string]bool{
 	SignalChromeInconsistent: true,
 	SignalGPUOSMismatch:      true,
 	SignalBotCadence:         true,
+	SignalIdentityDrift:      true,
 }
 
 // AssessTrust computes a fail-closed TrustAssessment from strong identity and veto signals.

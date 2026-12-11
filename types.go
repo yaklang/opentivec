@@ -33,6 +33,7 @@ const (
 	SignalWebDriver          = "webdriver"
 	SignalChromeInconsistent = "chrome_inconsistent"
 	SignalGPUOSMismatch      = "gpu_os_mismatch"
+	SignalIdentityDrift      = "identity_drift"
 )
 
 // Shared network classification reasons.
@@ -131,6 +132,7 @@ type Decision struct {
 	ReleasedMs    int64
 	Signals       []string
 	Trust         TrustAssessment
+	Entity        ResolvedEntity
 }
 
 // IdentifierExtractor extracts additional custom strong identifiers (e.g. app_device, api_key, openid, ja4)
@@ -199,6 +201,19 @@ type JA4Resolver func(r *http.Request) string
 
 // JA4HeaderResolver returns a JA4Resolver reading the named HTTP header.
 func JA4HeaderResolver(header string) JA4Resolver {
+	return func(r *http.Request) string {
+		if r == nil {
+			return ""
+		}
+		return strings.TrimSpace(r.Header.Get(header))
+	}
+}
+
+// H2FingerprintResolver extracts an optional HTTP/2 transport fingerprint (e.g. Akamai/SETTINGS+WINDOW_UPDATE+pseudo-header order).
+type H2FingerprintResolver func(r *http.Request) string
+
+// H2HeaderResolver returns an H2FingerprintResolver reading the named HTTP header.
+func H2HeaderResolver(header string) H2FingerprintResolver {
 	return func(r *http.Request) string {
 		if r == nil {
 			return ""

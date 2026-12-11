@@ -68,9 +68,12 @@ type Config struct {
 	SubjectResolver  SubjectResolver
 	SessionResolver  SessionResolver
 	TenantResolver   TenantResolver
-	ClientIPResolver ClientIPResolver
-	JA4Resolver      JA4Resolver
-	SignalHandler    SignalHandler
+	ClientIPResolver      ClientIPResolver
+	JA4Resolver           JA4Resolver
+	H2FingerprintResolver H2FingerprintResolver
+	SignalHandler         SignalHandler
+	// Resolver configures the cookieless soft-entity disambiguator and strong-ID drift detector.
+	Resolver ResolverConfig
 
 	// EnableHeaderChecks enables HTTP cross-header consistency checks during Evaluate.
 	// Defaults to true.
@@ -130,9 +133,10 @@ type Engine struct {
 	subjectResolver    SubjectResolver
 	sessionResolver    SessionResolver
 	tenantResolver     TenantResolver
-	clientIPResolver   ClientIPResolver
-	ja4Resolver        JA4Resolver
-	signalHandler      SignalHandler
+	clientIPResolver      ClientIPResolver
+	ja4Resolver           JA4Resolver
+	h2FingerprintResolver H2FingerprintResolver
+	signalHandler         SignalHandler
 	enableHeaderChecks bool
 	enableCadenceCheck bool
 	trustCfg           TrustConfig
@@ -152,6 +156,7 @@ type Engine struct {
 	linkCache   ttlCache
 	egressCache ttlCache
 	cadence     cadenceTracker
+	resolver    *EntityResolver
 }
 
 // NewEngine validates cfg, applies defaults, and returns a ready Engine.
@@ -255,9 +260,11 @@ func NewEngine(cfg Config) (*Engine, error) {
 		subjectResolver:      cfg.SubjectResolver,
 		sessionResolver:      cfg.SessionResolver,
 		tenantResolver:       cfg.TenantResolver,
-		clientIPResolver:     cfg.ClientIPResolver,
-		ja4Resolver:          cfg.JA4Resolver,
-		signalHandler:        cfg.SignalHandler,
+		clientIPResolver:      cfg.ClientIPResolver,
+		ja4Resolver:           cfg.JA4Resolver,
+		h2FingerprintResolver: cfg.H2FingerprintResolver,
+		signalHandler:         cfg.SignalHandler,
+		resolver:              NewEntityResolver(cfg.Resolver),
 		enableHeaderChecks:   enableHeaderChecks,
 		enableCadenceCheck:   cfg.EnableCadenceCheck,
 		trustCfg:             cfg.Trust.normalized(),
@@ -321,6 +328,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	}
 
 	e.evaluateSignals(ctx, r, owner, tenant, deviceID, subject, ip, ids, now, &dec)
+	e.resolveRequestEntity(ctx, r, owner, tenant, deviceID, subject, ip, ids, sharedReason != "", now, &dec)
 
 	hits, releasedMs, err := e.store.LookupBans(ctx, r.Host, tenant, ids, now)
 	if err != nil {
@@ -588,6 +596,47 @@ func (e *Engine) evaluateSignals(ctx context.Context, r *http.Request, owner, te
 		key := owner + "|" + ids[0].Kind + ":" + ids[0].Digest
 		if botCadence, cv := e.cadence.Observe(key, now); botCadence {
 			emit(SignalBotCadence, map[string]string{"cv": strconv.FormatFloat(cv, 'f', 4, 64)})
+		}
+	}
+}
+
+func (e *Engine) resolveRequestEntity(ctx context.Context, r *http.Request, owner, tenant, deviceID, subject, ip string, ids []Identifier, sharedIP bool, now time.Time, dec *Decision) {
+	if e.resolver == nil {
+		return
+	}
+	var ja4, h2fp string
+	if e.ja4Resolver != nil {
+		ja4 = e.ja4Resolver(r)
+	}
+	if e.h2FingerprintResolver != nil {
+		h2fp = e.h2FingerprintResolver(r)
+	}
+	profile := ExtractClientProfile(r, ja4, h2fp)
+
+	strongID := ""
+	for _, id := range ids {
+		if id.Kind != KindIP && id.Kind != KindSession {
+			strongID = id.Kind + ":" + id.Digest
+			break
+		}
+	}
+
+	res := e.resolver.Resolve(owner, ip, sharedIP, strongID, profile, now)
+	dec.Entity = res
+	if res.DriftDetected {
+		dec.Signals = append(dec.Signals, SignalIdentityDrift)
+		if e.signalHandler != nil {
+			e.signalHandler(ctx, r, Signal{
+				Name:       SignalIdentityDrift,
+				Host:       r.Host,
+				Tenant:     tenant,
+				DeviceID:   deviceID,
+				Subject:    subject,
+				IP:         ip,
+				Count:      1,
+				Detail:     map[string]string{"reason": res.DriftReason, "entity": res.EntityKey},
+				ObservedAt: now,
+			})
 		}
 	}
 }

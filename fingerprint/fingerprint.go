@@ -22,12 +22,13 @@ var Weights = map[string]int{
 
 const (
 	// SameThreshold is the weighted share of equal features for "the same machine".
-	SameThreshold   = 0.82
-	MinStableEqual  = 3   // at least this many stable features equal
-	MinCommon       = 10  // compared over at least this many features
-	ChurnThreshold  = 0.5 // similarity below this counts as a major fingerprint churn
-	FeatureHexChars = 8
-	StableWeight    = 3
+	SameThreshold     = 0.82
+	MinStableEqual    = 3   // at least this many stable features equal
+	MaxStableMismatch = 2   // reject merge when >= this many stable features explicitly contradict
+	MinCommon         = 10  // compared over at least this many features
+	ChurnThreshold    = 0.5 // similarity below this counts as a major fingerprint churn
+	FeatureHexChars   = 8
+	StableWeight      = 3
 )
 
 // Features maps a feature code to its scoped digest.
@@ -44,25 +45,27 @@ type Matcher interface {
 // Use DefaultBrowserProfile() for the built-in 24-feature web profile, or construct a custom
 // Profile for mobile apps, mini-programs, or TLS/HTTP2 fingerprints.
 type Profile struct {
-	Weights         map[string]int
-	SameThreshold   float64
-	StableWeight    int
-	MinStableEqual  int
-	MinCommon       int
-	ChurnThreshold  float64
-	FeatureHexChars int
+	Weights           map[string]int
+	SameThreshold     float64
+	StableWeight      int
+	MinStableEqual    int
+	MaxStableMismatch int // when > 0, reject Same() if >= this many stable features differ
+	MinCommon         int
+	ChurnThreshold    float64
+	FeatureHexChars   int
 }
 
 // DefaultBrowserProfile returns a copy of the built-in 24-feature browser fingerprint profile.
 func DefaultBrowserProfile() *Profile {
 	return &Profile{
-		Weights:         maps.Clone(Weights),
-		SameThreshold:   SameThreshold,
-		StableWeight:    StableWeight,
-		MinStableEqual:  MinStableEqual,
-		MinCommon:       MinCommon,
-		ChurnThreshold:  ChurnThreshold,
-		FeatureHexChars: FeatureHexChars,
+		Weights:           maps.Clone(Weights),
+		SameThreshold:     SameThreshold,
+		StableWeight:      StableWeight,
+		MinStableEqual:    MinStableEqual,
+		MaxStableMismatch: MaxStableMismatch,
+		MinCommon:         MinCommon,
+		ChurnThreshold:    ChurnThreshold,
+		FeatureHexChars:   FeatureHexChars,
 	}
 }
 
@@ -160,7 +163,30 @@ func (p *Profile) Similarity(a, b Features) (share float64, stableEqual, common 
 func (p *Profile) Same(a, b Features) bool {
 	cfg := p.normalized()
 	share, stable, common := cfg.Similarity(a, b)
-	return share >= cfg.SameThreshold && stable >= cfg.MinStableEqual && common >= cfg.MinCommon
+	if share < cfg.SameThreshold || stable < cfg.MinStableEqual || common < cfg.MinCommon {
+		return false
+	}
+	if cfg.MaxStableMismatch > 0 && cfg.StableMismatches(a, b) >= cfg.MaxStableMismatch {
+		return false
+	}
+	return true
+}
+
+// StableMismatches counts how many common high-stability features (weight >= StableWeight)
+// have explicitly different digests between a and b.
+func (p *Profile) StableMismatches(a, b Features) int {
+	cfg := p.normalized()
+	mismatches := 0
+	for code, digest := range a {
+		other, ok := b[code]
+		if !ok {
+			continue
+		}
+		if cfg.Weights[code] >= cfg.StableWeight && digest != other {
+			mismatches++
+		}
+	}
+	return mismatches
 }
 
 // Churned reports whether the change from prev to next indicates anti-fingerprint randomization.
