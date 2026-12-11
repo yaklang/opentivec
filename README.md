@@ -18,7 +18,11 @@ Instead of relying solely on IP addresses (which break under NAT/CGNAT and are t
 ## Installation
 
 ```bash
+# Zero-dependency core module (engine, vec, adaptive, fingerprint, middleware, store/memory, web)
 go get github.com/yaklang/opentivec
+
+# Optional Redis backend (separate nested module so core users do not pull go-redis)
+go get github.com/yaklang/opentivec/store/redis
 ```
 
 ## Quick Start (`net/http`)
