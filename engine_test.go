@@ -841,3 +841,17 @@ func TestEvaluateDetectionSignals(t *testing.T) {
 		t.Fatalf("expected no header_mismatch when disabled, got dec=%v handler=%+v", decDisabled.Signals, disabledSignals)
 	}
 }
+
+func TestFingerprintMatcherColdStartSharesProfile(t *testing.T) {
+	e, err := NewEngine(Config{Secret: "s", Store: &stubStore{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := &ModelSnapshot{}
+	if m := e.fpProfileMatcher(snap); m != fingerprint.Matcher(e.fpProfile) {
+		t.Fatal("cold-start matcher must reuse the frozen profile")
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = e.fpProfileMatcher(snap) }); allocs != 0 {
+		t.Fatalf("fpProfileMatcher allocs = %v, want 0", allocs)
+	}
+}

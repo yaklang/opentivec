@@ -112,7 +112,11 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 
 		switch rep.Type {
 		case collect.ReportTypeFinger:
-			token, _, _, _, _ := h.Engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
+			token, _, _, _, err := h.Engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			if !h.Engine.LocalCopyEnabled() {
 				token = ""
 			}

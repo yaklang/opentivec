@@ -1,0 +1,227 @@
+package opentivec_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/fingerprint"
+	"github.com/yaklang/opentivec/store/memory"
+	"github.com/yaklang/opentivec/telemetry"
+)
+
+const hardeningHost = "example.com"
+
+func reportFeatures(t *testing.T, eng *opentivec.Engine, r *http.Request, seed string, overrides map[string]string) fingerprint.Features {
+	t.Helper()
+	var rep struct {
+		Data struct {
+			F string `json:"f"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(rawReportPayload(seed, overrides)), &rep); err != nil {
+		t.Fatal(err)
+	}
+	return eng.ParseFingerprint(rep.Data.F, r)
+}
+
+func hardeningRequest(user string, cookie *http.Cookie) *http.Request {
+	r := httptest.NewRequest(http.MethodGet, "http://"+hardeningHost+"/app", nil)
+	if user != "" {
+		r.Header.Set("X-Verified-User", user)
+	}
+	if cookie != nil {
+		r.AddCookie(cookie)
+	}
+	return r
+}
+
+func deviceCookie(rec *httptest.ResponseRecorder) *http.Cookie {
+	for _, c := range rec.Result().Cookies() {
+		if c.Value != "" {
+			return c
+		}
+	}
+	return nil
+}
+
+func newHardeningEngine(t *testing.T, st opentivec.Store, now *time.Time, sink telemetry.Sink) *opentivec.Engine {
+	t.Helper()
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret:          "hardening-secret",
+		Store:           st,
+		Telemetry:       sink,
+		SubjectResolver: func(r *http.Request) string { return r.Header.Get("X-Verified-User") },
+		Now:             func() time.Time { return *now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return eng
+}
+
+func TestRecoveryCapacityKeepsFlaggedDeviceBanned(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	eng := newHardeningEngine(t, memory.New(), &now, nil)
+	ctx := context.Background()
+
+	req := hardeningRequest("", nil)
+	feats := reportFeatures(t, eng, req, "banned-machine", nil)
+	recA := httptest.NewRecorder()
+	_, claimsA, source, _, err := eng.ProcessFingerReport(recA, req, "", feats)
+	if err != nil || source != opentivec.SourceFresh {
+		t.Fatalf("initial report: source=%q err=%v", source, err)
+	}
+	if _, err := eng.BanVisitor(ctx, hardeningRequest("", deviceCookie(recA)), "test", "abuse", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	denied := 0
+	for i := range 17 {
+		now = now.Add(time.Second)
+		rec := httptest.NewRecorder()
+		r := hardeningRequest("", nil)
+		_, claims, source, _, err := eng.ProcessFingerReport(rec, r, "", feats)
+		if err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
+		}
+		cookie := deviceCookie(rec)
+		switch source {
+		case opentivec.SourceRecover:
+			if claims.DeviceID != claimsA.DeviceID || cookie == nil {
+				t.Fatalf("attempt %d recovered %q, want banned device %q", i, claims.DeviceID, claimsA.DeviceID)
+			}
+			dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", cookie))
+			if err != nil || dec.Allowed {
+				t.Fatalf("attempt %d: recovered credential escaped the ban: dec=%+v err=%v", i, dec, err)
+			}
+		case opentivec.SourceRecoverDenied:
+			denied++
+			if claims.DeviceID != "" || cookie != nil {
+				t.Fatalf("attempt %d: denied recovery issued identity %q", i, claims.DeviceID)
+			}
+		default:
+			t.Fatalf("attempt %d: source %q issued device %q, want recover or denial", i, source, claims.DeviceID)
+		}
+	}
+	if denied != 1 {
+		t.Fatalf("denied = %d, want exactly the 17th attempt denied at capacity", denied)
+	}
+}
+
+func TestBanTelemetryCarriesTrigger(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	var bans []*telemetry.BanEvent
+	sink := telemetry.SinkFunc(func(_ context.Context, ev telemetry.Event) {
+		if ev.Kind == telemetry.KindBan {
+			bans = append(bans, ev.Ban)
+		}
+	})
+	eng := newHardeningEngine(t, memory.New(), &now, sink)
+	ctx := context.Background()
+
+	if _, err := eng.BanVisitor(ctx, hardeningRequest("mallory", nil), "auto", "abuse", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	ids := []opentivec.Identifier{{Kind: opentivec.KindSubject, Digest: "subject-digest"}}
+	ban := opentivec.Ban{Host: hardeningHost, Source: "manual"}
+	if _, err := eng.BanIdentifiers(ctx, ban, ids, false, false, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	trigger := &telemetry.RiskFeatures{PriorBans: 2, BotCadence: true}
+	if _, err := eng.BanIdentifiersWithTrigger(ctx, ban, ids, false, false, time.Hour, trigger); err != nil {
+		t.Fatal(err)
+	}
+	trigger.PriorBans = 99
+
+	if len(bans) != 3 {
+		t.Fatalf("ban events = %d, want 3", len(bans))
+	}
+	if bans[0].Trigger == nil || bans[0].Trigger.LinkedAccounts != 1 || bans[0].Trigger.LinkedIPs != 1 {
+		t.Fatalf("BanVisitor trigger = %+v, want request snapshot", bans[0].Trigger)
+	}
+	if bans[1].Trigger != nil {
+		t.Fatalf("BanIdentifiers trigger = %+v, want nil", bans[1].Trigger)
+	}
+	if got := bans[2].Trigger; got == nil || got.PriorBans != 2 || !got.BotCadence {
+		t.Fatalf("BanIdentifiersWithTrigger trigger = %+v, want detached copy", got)
+	}
+}
+
+type inheritFailStore struct {
+	*memory.Store
+}
+
+func (inheritFailStore) InheritBan(context.Context, string, string, opentivec.Identifier, opentivec.Identifier, time.Time) error {
+	return errors.New("inherit unavailable")
+}
+
+func TestTwinSplitKeepsCredentialWhenInheritBanFails(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	eng := newHardeningEngine(t, inheritFailStore{memory.New()}, &now, nil)
+
+	reqA := hardeningRequest("alice", nil)
+	featsA := reportFeatures(t, eng, reqA, "machineA", nil)
+	recA := httptest.NewRecorder()
+	if _, _, source, _, err := eng.ProcessFingerReport(recA, reqA, "", featsA); err != nil || source != opentivec.SourceFresh {
+		t.Fatalf("A: source=%q err=%v", source, err)
+	}
+	cookieA := deviceCookie(recA)
+	if _, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("alice", cookieA)); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(10 * time.Minute)
+	reqB := hardeningRequest("alice", nil)
+	featsB := reportFeatures(t, eng, reqB, "machineA", map[string]string{"sc": "11112222"})
+	recB := httptest.NewRecorder()
+	if _, _, source, _, err := eng.ProcessFingerReport(recB, reqB, "", featsB); err != nil || source != opentivec.SourceRecover {
+		t.Fatalf("B: source=%q err=%v", source, err)
+	}
+	cookieB := deviceCookie(recB)
+
+	// The original returns, marking B as a twin copy.
+	now = now.Add(time.Minute)
+	if _, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("alice", cookieA)); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(time.Minute)
+	rec := httptest.NewRecorder()
+	dec, err := eng.Evaluate(rec, hardeningRequest("alice", cookieB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec.TwinSplit || deviceCookie(rec) != nil {
+		t.Fatalf("twin split issued a replacement without inheriting bans: dec=%+v", dec)
+	}
+
+	rec = httptest.NewRecorder()
+	_, claims, source, _, err := eng.ProcessFingerReport(rec, hardeningRequest("alice", cookieB), "", featsB)
+	if err != nil || source != opentivec.SourceTwinSplit || claims.DeviceID != "" || deviceCookie(rec) != nil {
+		t.Fatalf("report split: source=%q claims=%+v err=%v", source, claims, err)
+	}
+}
+
+func TestBannedSubjectHistoryVetoesTrust(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	eng := newHardeningEngine(t, memory.New(), &now, nil)
+
+	if _, err := eng.BanVisitor(context.Background(), hardeningRequest("mallory", nil), "auto", "abuse", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Hour)
+
+	dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("mallory", nil))
+	if err != nil || !dec.Allowed {
+		t.Fatalf("expired ban still active: dec=%+v err=%v", dec, err)
+	}
+	if dec.Trust.VetoReason != "recent_ban_history" {
+		t.Fatalf("trust = %+v, want recent_ban_history veto for subject banned within 7 days", dec.Trust)
+	}
+}

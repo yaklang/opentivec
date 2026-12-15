@@ -830,7 +830,7 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 			for code, digest := range features {
 				pValues[code] = digest
 			}
-			pipe := s.client.Pipeline()
+			pipe := s.client.TxPipeline()
 			pipe.Del(ctx, pfpk)
 			pipe.HSet(ctx, pfpk, pValues)
 			pipe.Expire(ctx, pfpk, twinWatch)
@@ -867,16 +867,23 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 		values[code] = digest
 	}
 
-	pipe := s.client.Pipeline()
-	pipe.Del(ctx, fpk)
-	pipe.HSet(ctx, fpk, values)
-	pipe.Expire(ctx, fpk, fingerprintTTL)
-	if network != "" {
-		nk := s.netKey(owner, network)
-		pipe.ZAdd(ctx, nk, goredis.Z{Score: float64(now.UnixMilli()), Member: deviceDigest})
-		pipe.ZRemRangeByRank(ctx, nk, 0, -(maxPerNetwork + 1))
-		pipe.Expire(ctx, nk, networkTTL)
+	// MULTI keeps readers from observing the emptied hash between DEL and HSET.
+	tx := s.client.TxPipeline()
+	tx.Del(ctx, fpk)
+	tx.HSet(ctx, fpk, values)
+	tx.Expire(ctx, fpk, fingerprintTTL)
+	if _, err := tx.Exec(ctx); err != nil {
+		return 0, false, err
 	}
+	if network == "" {
+		return churn, false, nil
+	}
+	// The network index lives in another Cluster slot, so it cannot join the transaction.
+	nk := s.netKey(owner, network)
+	pipe := s.client.Pipeline()
+	pipe.ZAdd(ctx, nk, goredis.Z{Score: float64(now.UnixMilli()), Member: deviceDigest})
+	pipe.ZRemRangeByRank(ctx, nk, 0, -(maxPerNetwork + 1))
+	pipe.Expire(ctx, nk, networkTTL)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return 0, false, err
 	}
@@ -1005,24 +1012,33 @@ if op == 'mark' then
     local expires = tonumber(ARGV[5])
     redis.call('HSET', key, token, (lastSeq+1)..'|'..now..'|'..expires..'|0')
     -- A shorter-lived credential must not shorten another token's conflict record.
-    redis.call('EXPIRE', key, math.max(lastExpiry, expires) - now + 1)
+    -- EXPIRE with a non-positive TTL would delete every probation record on the device.
+    redis.call('EXPIRE', key, math.max(1, math.max(lastExpiry, expires) - now + 1))
     return 1
 end
 
 if self and self.twin then return 1 end
 local issued = tonumber(ARGV[5])
+-- Mark every newer entry before answering: HGETALL order is unspecified.
+local result = 0
 for tok, entry in pairs(entries) do
     local newer = self and entry.seq > self.seq
     if not self then
-        if token == '' and issued == entry.issued then return entry.twin and 1 or 0 end
-        newer = issued <= entry.issued
+        if token == '' and issued == entry.issued then
+            if entry.twin then result = 1 end
+            newer = false
+        else
+            newer = issued <= entry.issued
+        end
     end
     if newer and not entry.twin then
         redis.call('HSET', key, tok, entry.seq..'|'..entry.issued..'|'..entry.expires..'|1')
     end
 end
-return 0
+return result
 `)
+
+var errProbationExpiry = errors.New("opentivec/redis: recovery credential must expire after issuance")
 
 // MarkRecovered registers a recovered credential without displacing an existing one.
 func (s *Store) MarkRecovered(ctx context.Context, owner, deviceDigest, tokenDigest string, issued, expiresAt time.Time) error {
@@ -1031,6 +1047,9 @@ func (s *Store) MarkRecovered(ctx context.Context, owner, deviceDigest, tokenDig
 	}
 	if deviceDigest == "" || tokenDigest == "" {
 		return nil
+	}
+	if !expiresAt.After(issued) {
+		return errProbationExpiry
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()

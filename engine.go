@@ -25,6 +25,9 @@ const (
 	SourceRecover   = "recover"
 	SourceFresh     = "fresh"
 	SourceTwinSplit = "twin_split"
+	// SourceRecoverDenied reports that a flagged device was matched but its recovery
+	// credential could not be registered; no identity is issued so the ban history holds.
+	SourceRecoverDenied = "recover_denied"
 )
 
 const (
@@ -502,7 +505,7 @@ func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, 
 	}
 	// Check 7-day ban history on strong identifiers (fail-closed on recent ban history).
 	if subject != "" {
-		subID := Identifier{Kind: KindSubject, Digest: IdentityDigest(e.secret, KindSubject, Owner(host, tenant)+"\x00"+subject)}
+		subID := Identifier{Kind: KindSubject, Digest: IdentityDigest(e.secret, KindSubject, subject)}
 		if flagged, err := e.store.Flagged(ctx, host, tenant, subID, now); err == nil && flagged {
 			in.Flagged = true
 			return AssessTrust(in, e.trustCfg)
@@ -518,6 +521,7 @@ func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, 
 }
 
 // BanVisitor bans the visitor identified by r for ttl, expanding co-occurrence links.
+// The ban telemetry event carries a risk snapshot of the triggering request.
 func (e *Engine) BanVisitor(ctx context.Context, r *http.Request, source, reason string, ttl time.Duration) (string, error) {
 	now := e.now()
 	ip := e.clientIP(r)
@@ -537,11 +541,19 @@ func (e *Engine) BanVisitor(ctx context.Context, r *http.Request, source, reason
 		Reason:      reason,
 		TenantScope: e.tenantScopeBan,
 	}
-	return e.BanIdentifiers(ctx, ban, ids, sharedReason != "", sharedReason == SharedReasonBusyEgress, ttl)
+	busyEgress := sharedReason == SharedReasonBusyEgress
+	_, trigger := buildDecisionRisk(&Decision{DeviceID: deviceID, Identifiers: ids, BusyEgress: busyEgress})
+	return e.BanIdentifiersWithTrigger(ctx, ban, ids, sharedReason != "", busyEgress, ttl, &trigger)
 }
 
 // BanIdentifiers expands linked identifiers, applies shared-IP rules, and persists the ban.
 func (e *Engine) BanIdentifiers(ctx context.Context, ban Ban, ids []Identifier, sharedIP, busyEgress bool, ttl time.Duration) (string, error) {
+	return e.BanIdentifiersWithTrigger(ctx, ban, ids, sharedIP, busyEgress, ttl, nil)
+}
+
+// BanIdentifiersWithTrigger is BanIdentifiers with a point-in-time risk snapshot of the
+// triggering request attached to the ban telemetry event (nil when there is none).
+func (e *Engine) BanIdentifiersWithTrigger(ctx context.Context, ban Ban, ids []Identifier, sharedIP, busyEgress bool, ttl time.Duration, trigger *telemetry.RiskFeatures) (string, error) {
 	now := e.now()
 	owner := Owner(ban.Host, ban.Tenant)
 
@@ -561,6 +573,7 @@ func (e *Engine) BanIdentifiers(ctx context.Context, ban Ban, ids []Identifier, 
 				Source:      ban.Source,
 				Reason:      ban.Reason,
 				Identifiers: toTelemetryRefs(banIDs),
+				Trigger:     cloneRiskFeatures(trigger),
 			}
 		})
 		if e.onBan != nil {
@@ -675,6 +688,10 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 			})
 			return tok, sealed, SourceRecover
 		}
+		// A fresh identity would erase the flagged device's ban history.
+		if flagged, err := e.store.Flagged(ctx, r.Host, e.tenant(r), Identifier{Kind: KindDevice, Digest: match.Device}, now); err != nil || flagged {
+			return "", DeviceTokenClaims{}, SourceRecoverDenied
+		}
 	}
 
 	id := NewDeviceID()
@@ -774,7 +791,7 @@ func (e *Engine) fpProfileMatcher(snap *ModelSnapshot) fingerprint.Matcher {
 	if snap != nil && snap.Matcher != nil {
 		return snap.Matcher
 	}
-	return cloneFingerprintProfile(e.fpProfile)
+	return e.fpProfile
 }
 
 // ReportSignal validates a client-reported anomaly against allowed signals and dispatches it to SignalHandler.
@@ -1040,7 +1057,10 @@ func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldClaims Dev
 	nextID := NewDeviceID()
 	from := e.deviceIdentifier(oldClaims.DeviceID)
 	to := e.deviceIdentifier(nextID)
-	_ = e.store.InheritBan(ctx, r.Host, e.tenant(r), from, to, now)
+	if err := e.store.InheritBan(ctx, r.Host, e.tenant(r), from, to, now); err != nil {
+		// An unbanned replacement would let a banned twin escape; keep the old credential.
+		return "", DeviceTokenClaims{}
+	}
 	tok, newClaims := e.issueDeviceClaims(w, r, DeviceTokenClaims{
 		DeviceID:  nextID,
 		IssuedAt:  now,
@@ -1137,6 +1157,14 @@ func buildDecisionRisk(dec *Decision) (infer.RiskInput, telemetry.RiskFeatures) 
 		}
 	}
 	return in, tf
+}
+
+func cloneRiskFeatures(f *telemetry.RiskFeatures) *telemetry.RiskFeatures {
+	if f == nil {
+		return nil
+	}
+	cp := *f
+	return &cp
 }
 
 func toTelemetryRefs(ids []Identifier) []telemetry.DigestRef {

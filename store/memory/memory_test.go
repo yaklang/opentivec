@@ -643,3 +643,55 @@ func TestConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSweepDropsExpiredChurnsAndRecoveries(t *testing.T) {
+	ctx := context.Background()
+	s := memory.New()
+	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	if err := s.MarkRecovered(ctx, "o", "dev-r", "tok-r", t0, t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for i, seed := range []string{"a", "b"} {
+		if _, err := s.StoreFingerprint(ctx, "o", "dev-c", "id-c", "", makeFeatures(seed), "", nil, t0.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if churns, recs := memory.ProbationStateSize(s); churns != 1 || recs != 1 {
+		t.Fatalf("before expiry: churns=%d recoveries=%d, want 1/1", churns, recs)
+	}
+
+	later := t0.Add(25 * time.Hour)
+	if _, err := s.StoreFingerprint(ctx, "o", "dev-z", "id-z", "", makeFeatures("z"), "", nil, later); err != nil {
+		t.Fatal(err)
+	}
+	if churns, recs := memory.ProbationStateSize(s); churns != 0 || recs != 0 {
+		t.Fatalf("after expiry: churns=%d recoveries=%d, want 0/0", churns, recs)
+	}
+}
+
+func TestCheckTwinTokenlessMarksEveryNewerProbation(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	newer := []string{"tok-2", "tok-3", "tok-4", "tok-5"}
+	for range 100 {
+		s := memory.New()
+		if err := s.MarkRecovered(ctx, "o", "dev", "tok-1", t0, t0.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		for i, tok := range newer {
+			if err := s.MarkRecovered(ctx, "o", "dev", tok, t0.Add(time.Duration(i+1)*time.Second), t0.Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		now := t0.Add(time.Minute)
+		if twin, err := s.CheckTwin(ctx, "o", "dev", "", t0, now); err != nil || twin {
+			t.Fatalf("tokenless check: twin=%v err=%v", twin, err)
+		}
+		for _, tok := range newer {
+			if twin, _ := s.CheckTwin(ctx, "o", "dev", tok, time.Time{}, now); !twin {
+				t.Fatalf("%s left unmarked after tokenless check", tok)
+			}
+		}
+	}
+}

@@ -28,6 +28,7 @@ const (
 	maxPerNetwork          = 200
 	maxCandidates          = 64
 	twinWatch              = 7 * 24 * time.Hour
+	sweepInterval          = time.Minute
 	maxProbationsPerDevice = 16
 	maxEgressTracked       = 64
 )
@@ -103,6 +104,7 @@ type Store struct {
 	recoveries   map[string]*probationTable
 	egressDevs   map[string]*egressSet
 	egressBusy   map[string]time.Time
+	nextSweep    time.Time
 }
 
 // New creates an initialized in-memory Store.
@@ -505,6 +507,7 @@ func (s *Store) StoreFingerprintWithStatus(_ context.Context, owner, deviceDiges
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.sweepLocked(now)
 
 	fk := fpKey(owner, deviceDigest)
 	if tokenDigest != "" {
@@ -644,6 +647,24 @@ func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fin
 	return match, nil
 }
 
+// sweepLocked drops expired churn counters and recovery tables at most once per
+// sweepInterval so devices that never return do not leak memory.
+func (s *Store) sweepLocked(now time.Time) {
+	if now.Before(s.nextSweep) {
+		return
+	}
+	s.nextSweep = now.Add(sweepInterval)
+	maps.DeleteFunc(s.churns, func(_ string, c counterEntry) bool {
+		return !now.Before(c.expiresAt)
+	})
+	// Probation churn counters left behind expire with the churn sweep above.
+	sec := now.Unix()
+	maps.DeleteFunc(s.recoveries, func(_ string, tbl *probationTable) bool {
+		maps.DeleteFunc(tbl.entries, func(_ string, pe *probationEntry) bool { return !pe.active(sec) })
+		return len(tbl.entries) == 0
+	})
+}
+
 func (s *Store) pruneProbations(tbl *probationTable, owner, deviceDigest string, now int64) {
 	maps.DeleteFunc(tbl.entries, func(tok string, pe *probationEntry) bool {
 		if pe.active(now) {
@@ -661,6 +682,7 @@ func (s *Store) MarkRecovered(_ context.Context, owner, deviceDigest, tokenDiges
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.sweepLocked(issued)
 
 	rk := recKey(owner, deviceDigest)
 	tbl := s.recoveries[rk]
@@ -718,15 +740,17 @@ func (s *Store) CheckTwin(_ context.Context, owner, deviceDigest, tokenDigest st
 		}
 	}
 
+	// Mark every newer entry before answering: map order is unspecified.
 	issuedSec := issued.Unix()
+	twin := false
 	for pe := range maps.Values(tbl.entries) {
-		if (tokenDigest != "" && issuedSec <= pe.issuedSec) || (tokenDigest == "" && issuedSec < pe.issuedSec) {
+		if tokenDigest == "" && issuedSec == pe.issuedSec {
+			twin = twin || pe.twin
+		} else if issuedSec <= pe.issuedSec {
 			pe.twin = true
-		} else if tokenDigest == "" && issuedSec == pe.issuedSec {
-			return pe.twin, nil
 		}
 	}
-	return false, nil
+	return twin, nil
 }
 
 // RecordEgressDevice records an established device using ipDigest under owner within window.

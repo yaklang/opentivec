@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1145,5 +1146,110 @@ func TestClusterNoCrossSlotCommands(t *testing.T) {
 
 	if violations := guard.list(); len(violations) > 0 {
 		t.Fatalf("detected %d Redis Cluster cross-slot violations:\n%s", len(violations), strings.Join(violations, "\n"))
+	}
+}
+
+func TestMarkRecoveredRejectsNonPositiveLifetime(t *testing.T) {
+	ctx := context.Background()
+	s, mr := newTestStore(t)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	mr.SetTime(now)
+
+	if err := s.MarkRecovered(ctx, "o", "dev", "tok-1", now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for _, exp := range []time.Time{now, now.Add(-time.Hour)} {
+		if err := s.MarkRecovered(ctx, "o", "dev", "tok-bad", now, exp); err == nil {
+			t.Fatalf("expiresAt %v accepted, want error", exp)
+		}
+	}
+	if twin, err := s.CheckTwin(ctx, "o", "dev", "tok-1", now, now.Add(time.Second)); err != nil || twin {
+		t.Fatalf("existing probation disturbed: twin=%v err=%v", twin, err)
+	}
+	if n := len(mr.Keys()); n != 1 {
+		t.Fatalf("keys = %v, want the probation hash to survive", mr.Keys())
+	}
+}
+
+func TestCheckTwinTokenlessMarksEveryNewerProbation(t *testing.T) {
+	ctx := context.Background()
+	s, mr := newTestStore(t)
+	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	mr.SetTime(t0)
+
+	// "a-" sorts first so the matching entry is visited before the newer ones.
+	if err := s.MarkRecovered(ctx, "o", "dev", "a-tok", t0, t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	newer := []string{"b-tok", "c-tok", "d-tok"}
+	for i, tok := range newer {
+		if err := s.MarkRecovered(ctx, "o", "dev", tok, t0.Add(time.Duration(i+1)*time.Second), t0.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := t0.Add(time.Minute)
+	if twin, err := s.CheckTwin(ctx, "o", "dev", "", t0, now); err != nil || twin {
+		t.Fatalf("tokenless check: twin=%v err=%v", twin, err)
+	}
+	for _, tok := range newer {
+		if twin, _ := s.CheckTwin(ctx, "o", "dev", tok, time.Time{}, now); !twin {
+			t.Fatalf("%s left unmarked after tokenless check", tok)
+		}
+	}
+}
+
+type pipelineRecorder struct {
+	mu      sync.Mutex
+	batches [][]string
+}
+
+func (h *pipelineRecorder) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+func (h *pipelineRecorder) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return next
+}
+func (h *pipelineRecorder) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		names := make([]string, len(cmds))
+		for i, cmd := range cmds {
+			names[i] = strings.ToUpper(cmd.Name())
+		}
+		h.mu.Lock()
+		h.batches = append(h.batches, names)
+		h.mu.Unlock()
+		return next(ctx, cmds)
+	}
+}
+
+func TestStoreFingerprintRewritesBaselineAtomically(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	rec := &pipelineRecorder{}
+	client.AddHook(rec)
+	s := redis.New(client, redis.WithClusterHashTags(true))
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	if err := s.MarkRecovered(ctx, "o", "dev", "tok", now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "tok", makeFeatures("p"), "", nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "", makeFeatures("b"), "net", nil, now); err != nil {
+		t.Fatal(err)
+	}
+	dels := 0
+	for _, batch := range rec.batches {
+		if !slices.Contains(batch, "DEL") {
+			continue
+		}
+		dels++
+		if batch[0] != "MULTI" || batch[len(batch)-1] != "EXEC" || slices.Contains(batch, "ZADD") {
+			t.Fatalf("DEL+HSET batch %v is not a single-slot MULTI/EXEC", batch)
+		}
+	}
+	if dels != 2 {
+		t.Fatalf("DEL batches = %d (%v), want baseline and probation rewrites", dels, rec.batches)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,6 +24,7 @@ type testStore struct {
 	recoverMatch opentivec.RecoverMatch
 	flagged      bool
 	twin         bool
+	fpErr        error
 }
 
 func (s *testStore) PutBan(_ context.Context, _ opentivec.Ban, _ []opentivec.Identifier, _ time.Time) (string, error) {
@@ -49,7 +51,7 @@ func (s *testStore) Linked(_ context.Context, _ string, _ []opentivec.Identifier
 }
 func (s *testStore) StoreFingerprint(_ context.Context, _, _, _, _ string, _ fingerprint.Features, _ string, _ fingerprint.Matcher, _ time.Time) (int, error) {
 	s.storedFPs++
-	return s.churn, nil
+	return s.churn, s.fpErr
 }
 func (s *testStore) RecoverFingerprint(_ context.Context, _ string, _ fingerprint.Features, _ string, _ []string, _ fingerprint.Matcher, _ time.Time) (opentivec.RecoverMatch, error) {
 	return s.recoverMatch, nil
@@ -251,5 +253,25 @@ func TestReportHandlerFingerAndAbnormal(t *testing.T) {
 	handler.ServeHTTP(recBig, reqBig)
 	if recBig.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413, got %d", recBig.Code)
+	}
+}
+
+func TestReportHandlerFailsWhenFingerprintStoreFails(t *testing.T) {
+	st := &testStore{fpErr: errors.New("store down")}
+	eng, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"type":"finger","data":{"f":"gl:a1b2c3d4,gp:11223344","restore":""}}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	New(eng).ReportHandler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 when fingerprint storage fails", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), `"d"`) {
+		t.Fatalf("failed report leaked a token body: %q", rec.Body.String())
 	}
 }
