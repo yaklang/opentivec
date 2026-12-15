@@ -5,6 +5,10 @@
 // busy-egress tracking. Static IP-rule and platform allowlist exception keys (such as
 // ban:lift-rule:{host}:<id> and ban:lift-platform-ip:{host}:<id>:<ip>) are outside the
 // opentivec entity model and must be managed by the caller or integration adapter.
+//
+// PutBan, InheritBan and LiftEntity can return redis.TxFailedErr if a concurrent
+// update invalidates the entity's membership. With cluster hash tags, the entity
+// and its cross-slot references commit separately.
 package redis
 
 import (
@@ -255,31 +259,38 @@ func (s *Store) PutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.I
 	}
 
 	var entity string
-	if entities, _, _, err := s.lookupPointers(ctx, []string{scope}, localIDs); err == nil && len(entities) > 0 {
+	entities, _, _, err := s.lookupPointers(ctx, []string{scope}, localIDs)
+	if err != nil {
+		return "", err
+	}
+	if len(entities) > 0 {
 		entity = entities[0]
 	}
 
 	var known []opentivec.Identifier
+	var previousIDs string
 	createdMs, expiresMs, level := nowMs, int64(0), 1
 	if entity != "" {
 		fields, err := s.client.HGetAll(ctx, s.entityKey(entity)).Result()
-		if err != nil || len(fields) == 0 {
+		if err != nil {
+			return "", err
+		}
+		expMs, _ := strconv.ParseInt(fields["expires_ms"], 10, 64)
+		if expMs <= nowMs {
 			entity = ""
 		} else {
-			expMs, _ := strconv.ParseInt(fields["expires_ms"], 10, 64)
-			if expMs <= nowMs {
-				entity = ""
-			} else {
-				_ = json.Unmarshal([]byte(fields["ids"]), &known)
-				createdMs, _ = strconv.ParseInt(fields["created_ms"], 10, 64)
-				expiresMs = expMs
-				level, _ = strconv.Atoi(fields["level"])
-				if ban.Reason == "" {
-					ban.Reason = fields["reason"]
-				}
-				if ban.Source == "" {
-					ban.Source = fields["source"]
-				}
+			previousIDs = fields["ids"]
+			if err := json.Unmarshal([]byte(previousIDs), &known); err != nil {
+				return "", err
+			}
+			createdMs, _ = strconv.ParseInt(fields["created_ms"], 10, 64)
+			expiresMs = expMs
+			level, _ = strconv.Atoi(fields["level"])
+			if ban.Reason == "" {
+				ban.Reason = fields["reason"]
+			}
+			if ban.Source == "" {
+				ban.Source = fields["source"]
 			}
 		}
 	}
@@ -304,15 +315,12 @@ func (s *Store) PutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.I
 		localIDs[i].TTLMs = scaleTTL(localIDs[i].TTLMs, level)
 		expiresMs = max(expiresMs, nowMs+localIDs[i].TTLMs)
 	}
-	merged := mergeIdentifiers(known, localIDs)
+	merged, added := mergeIdentifiers(known, localIDs)
 	encoded, _ := json.Marshal(merged)
 	entityTTL := max(time.Duration(expiresMs-nowMs)*time.Millisecond, time.Second)
 
-	write := func(pipe goredis.Pipeliner) error {
-		for _, id := range localIDs {
-			pipe.Set(ctx, s.idKey(scope, id), entity, time.Duration(id.TTLMs)*time.Millisecond)
-		}
-		pipe.HSet(ctx, s.entityKey(entity),
+	return s.commitBan(ctx, entity, previousIDs, ban.GraceKey, func(hash, refs goredis.Pipeliner) {
+		hash.HSet(ctx, s.entityKey(entity),
 			"scope", scope,
 			"host", host,
 			"tenant", ban.Tenant,
@@ -323,46 +331,96 @@ func (s *Store) PutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.I
 			"expires_ms", expiresMs,
 			"ids", string(encoded),
 		)
-		pipe.PExpire(ctx, s.entityKey(entity), entityTTL)
-		pipe.ZAdd(ctx, s.indexKey(scope), goredis.Z{Score: float64(expiresMs), Member: entity})
-		pipe.ZRemRangeByScore(ctx, s.indexKey(scope), "-inf", strconv.FormatInt(nowMs, 10))
+		hash.PExpire(ctx, s.entityKey(entity), entityTTL)
+		for _, id := range localIDs {
+			refs.Set(ctx, s.idKey(scope, id), entity, time.Duration(id.TTLMs)*time.Millisecond)
+		}
+		for _, id := range added {
+			if previousIDs != "" && id.Kind == opentivec.KindSubject {
+				s.recordHistory(ctx, refs, owner, id)
+			}
+		}
+		refs.ZAdd(ctx, s.indexKey(scope), goredis.Z{Score: float64(expiresMs), Member: entity})
+		refs.ZRemRangeByScore(ctx, s.indexKey(scope), "-inf", strconv.FormatInt(nowMs, 10))
+	})
+}
+
+// commitBan checks the membership snapshot used to compute additions or removals.
+// An extension, inheritance or lift based on stale ids must not commit its side effects.
+func (s *Store) commitBan(ctx context.Context, entity, previousIDs, graceKey string, write func(hash, refs goredis.Pipeliner)) (string, error) {
+	key := s.entityKey(entity)
+	var watch []string
+	if previousIDs != "" {
+		watch = append(watch, key)
+	}
+	if graceKey != "" {
+		if s.clusterHashTags {
+			// The grace key can live in a different slot from the entity.
+			active, err := s.client.Exists(ctx, graceKey).Result()
+			if err != nil || active != 0 {
+				return "", err
+			}
+		} else {
+			watch = append(watch, graceKey)
+		}
+	}
+	if len(watch) == 0 {
+		pipe := s.client.Pipeline()
+		write(pipe, pipe)
 		_, err := pipe.Exec(ctx)
-		return err
+		return entity, err
 	}
 
-	if ban.GraceKey != "" {
-		if !s.clusterHashTags {
-			err := s.client.Watch(ctx, func(tx *goredis.Tx) error {
-				active, err := tx.Exists(ctx, ban.GraceKey).Result()
-				if err != nil {
-					return err
-				}
-				if active != 0 {
-					entity = ""
-					return nil
-				}
-				return write(tx.TxPipeline())
-			}, ban.GraceKey)
-			return entity, err
+	var crossSlot goredis.Pipeliner
+	err := s.client.Watch(ctx, func(tx *goredis.Tx) error {
+		if graceKey != "" && !s.clusterHashTags {
+			active, err := tx.Exists(ctx, graceKey).Result()
+			if err != nil || active != 0 {
+				entity = ""
+				return err
+			}
 		}
-		active, err := s.client.Exists(ctx, ban.GraceKey).Result()
-		if err != nil {
-			return "", err
+		if previousIDs != "" {
+			current, err := tx.HGet(ctx, key, "ids").Result()
+			if err != nil && !errors.Is(err, goredis.Nil) {
+				return err
+			}
+			if current != previousIDs {
+				return goredis.TxFailedErr
+			}
 		}
-		if active != 0 {
-			return "", nil
+		pipe := tx.TxPipeline()
+		if s.clusterHashTags {
+			// Publish pointers, history and indexes only after the single-slot EXEC wins.
+			crossSlot = s.client.Pipeline()
+			write(pipe, crossSlot)
+		} else {
+			write(pipe, pipe)
 		}
+		_, err := pipe.Exec(ctx)
+		return err
+	}, watch...)
+	if err != nil {
+		return "", err
 	}
-	return entity, write(s.client.Pipeline())
+	if crossSlot != nil {
+		_, err = crossSlot.Exec(ctx)
+	}
+	return entity, err
+}
+
+func (s *Store) recordHistory(ctx context.Context, pipe goredis.Pipeliner, owner string, id opentivec.Identifier) *goredis.IntCmd {
+	key := s.historyKey(owner, id)
+	count := pipe.Incr(ctx, key)
+	pipe.Expire(ctx, key, historyWindow)
+	return count
 }
 
 func (s *Store) escalate(ctx context.Context, owner string, ids []opentivec.Identifier) (int, error) {
 	pipe := s.client.Pipeline()
 	counts := make([]*goredis.IntCmd, len(ids))
 	for i, id := range ids {
-		key := s.historyKey(owner, id)
-		counts[i] = pipe.Incr(ctx, key)
-		pipe.Expire(ctx, key, historyWindow)
+		counts[i] = s.recordHistory(ctx, pipe, owner, id)
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		return 0, err
@@ -566,16 +624,20 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 		left := min(pttl, entLeft)
 
 		var known []opentivec.Identifier
-		_ = json.Unmarshal([]byte(fields["ids"]), &known)
+		if err := json.Unmarshal([]byte(fields["ids"]), &known); err != nil {
+			return err
+		}
 		toCopy := to
 		toCopy.TTLMs = left.Milliseconds()
 		toCopy.Linked = true
-		merged, _ := json.Marshal(mergeIdentifiers(known, []opentivec.Identifier{toCopy}))
+		merged, _ := mergeIdentifiers(known, []opentivec.Identifier{toCopy})
+		encoded, _ := json.Marshal(merged)
 
-		pipe := s.client.Pipeline()
-		pipe.Set(ctx, s.idKey(scope, toCopy), entity, left)
-		pipe.HSet(ctx, s.entityKey(entity), "ids", string(merged))
-		if _, err := pipe.Exec(ctx); err != nil {
+		_, err = s.commitBan(ctx, entity, fields["ids"], "", func(hash, refs goredis.Pipeliner) {
+			hash.HSet(ctx, s.entityKey(entity), "ids", string(encoded))
+			refs.Set(ctx, s.idKey(scope, toCopy), entity, left)
+		})
+		if err != nil {
 			return err
 		}
 	}
@@ -609,24 +671,26 @@ func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time
 	site := opentivec.SiteScope(host)
 
 	var ids []opentivec.Identifier
-	_ = json.Unmarshal([]byte(fields["ids"]), &ids)
+	if err := json.Unmarshal([]byte(fields["ids"]), &ids); err != nil {
+		return err
+	}
 
 	nowMsStr := strconv.FormatInt(now.UnixMilli(), 10)
-	pipe := s.client.Pipeline()
-	for _, id := range ids {
-		pipe.Del(ctx, s.idKey(entScope, id))
-		pipe.Del(ctx, s.historyKey(owner, id))
-		pipe.Del(ctx, s.edgeKey(owner, id))
-		if site != "" {
-			pipe.Set(ctx, s.releaseKey(site, id), nowMsStr, releaseTTL)
+	_, err = s.commitBan(ctx, entityID, fields["ids"], "", func(hash, refs goredis.Pipeliner) {
+		hash.Del(ctx, s.entityKey(entityID))
+		for _, id := range ids {
+			refs.Del(ctx, s.idKey(entScope, id))
+			refs.Del(ctx, s.historyKey(owner, id))
+			refs.Del(ctx, s.edgeKey(owner, id))
+			if site != "" {
+				refs.Set(ctx, s.releaseKey(site, id), nowMsStr, releaseTTL)
+			}
 		}
-	}
-	pipe.Del(ctx, s.entityKey(entityID))
-	pipe.ZRem(ctx, s.indexKey(entScope), entityID)
-	if scope != entScope {
-		pipe.ZRem(ctx, s.indexKey(scope), entityID)
-	}
-	_, err = pipe.Exec(ctx)
+		refs.ZRem(ctx, s.indexKey(entScope), entityID)
+		if scope != entScope {
+			refs.ZRem(ctx, s.indexKey(scope), entityID)
+		}
+	})
 	return err
 }
 
@@ -1162,7 +1226,7 @@ func scaleTTL(ttlMs int64, level int) int64 {
 	return min(max(scaled, minBanMs), maxMs)
 }
 
-func mergeIdentifiers(known, ids []opentivec.Identifier) []opentivec.Identifier {
+func mergeIdentifiers(known, ids []opentivec.Identifier) (merged, added []opentivec.Identifier) {
 	seen := make(map[string]bool, len(known)+len(ids))
 	out := make([]opentivec.Identifier, 0, len(known)+len(ids))
 	for _, id := range known {
@@ -1172,6 +1236,7 @@ func mergeIdentifiers(known, ids []opentivec.Identifier) []opentivec.Identifier 
 			out = append(out, id)
 		}
 	}
+	firstNew := len(out)
 	for _, id := range ids {
 		key := id.Kind + ":" + id.Digest
 		if !seen[key] {
@@ -1179,7 +1244,7 @@ func mergeIdentifiers(known, ids []opentivec.Identifier) []opentivec.Identifier 
 			out = append(out, id)
 		}
 	}
-	return out
+	return out, out[firstNew:]
 }
 
 func newID() string {

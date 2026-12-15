@@ -17,6 +17,8 @@ type Store interface {
 	// PutBan records or extends a ban entity for ids.
 	// If any identifier already belongs to an active ban in the same scope, ids join that entity.
 	// Otherwise a new entity is created with TTL scaled by 2^priorBans (7-day window, capped at 7 days).
+	// A subject joining an existing entity for the first time adds one offense to its owner's
+	// seven-day history. Extensions preserve the entity's level and existing members' history.
 	// Returns the entity ID.
 	PutBan(ctx context.Context, ban Ban, ids []Identifier, now time.Time) (string, error)
 

@@ -96,6 +96,68 @@ func TestPutLookupJoinAndMatchedKind(t *testing.T) {
 	}
 }
 
+func TestSubjectHistoryOnBanExtension(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	start := time.Unix(1_800_000_000, 0)
+	ban := opentivec.Ban{Host: "app.example.com", Tenant: "north"}
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "same", TTLMs: 600_000}
+	sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "same", TTLMs: 60_000}
+	prior := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "prior", TTLMs: 60_000}
+	put := func(at time.Time, ids ...opentivec.Identifier) string {
+		t.Helper()
+		id, err := s.PutBan(ctx, ban, ids, at)
+		if err != nil || id == "" {
+			t.Fatalf("PutBan: id=%q err=%v", id, err)
+		}
+		return id
+	}
+	put(start.Add(-time.Hour), prior)
+	entity := put(start, dev)
+	s.SetGrace("grace", time.Minute, start)
+	skipped := ban
+	skipped.GraceKey = "grace"
+	if id, err := s.PutBan(ctx, skipped, []opentivec.Identifier{dev, sub}, start); err != nil || id != "" {
+		t.Fatalf("grace should suppress extension: id=%q err=%v", id, err)
+	}
+	if flagged, err := s.Flagged(ctx, ban.Host, ban.Tenant, sub, start); err != nil || flagged {
+		t.Fatalf("unexpected history during grace: flagged=%t err=%v", flagged, err)
+	}
+	joined := start.Add(time.Minute)
+	if put(joined, dev, prior, sub, prior) != entity {
+		t.Fatal("expected subjects to join the device ban")
+	}
+	// The subject pointer expires first. It is still a member of the same ban.
+	sub.Label = "updated"
+	if put(joined.Add(2*time.Minute), dev, sub, prior) != entity {
+		t.Fatal("expected the same entity after extending the subject pointer")
+	}
+	records, err := s.ListBans(ctx, ban.Scope(), joined.Add(3*time.Minute))
+	if err != nil || len(records) != 1 || records[0].Level != 1 || len(records[0].Identifiers) != 3 {
+		t.Fatalf("unexpected extended ban: %+v err=%v", records, err)
+	}
+	after := joined.Add(time.Hour)
+	check := func(at time.Time, tenant string, id opentivec.Identifier, want bool) {
+		t.Helper()
+		got, err := s.Flagged(ctx, "other.example.com", tenant, id, at)
+		if err != nil || got != want {
+			t.Errorf("Flagged(%s, %s, %v) = %t, %v, want %t", tenant, id.Kind, at, got, err, want)
+		}
+	}
+	check(after, "south", sub, false)
+	check(after, "north", sub, true)
+	// The prior offense and the extension count towards the next independent ban.
+	put(after, prior)
+	hits, _, err := s.LookupBans(ctx, ban.Host, ban.Tenant, []opentivec.Identifier{prior}, after)
+	if err != nil || len(hits) != 1 || hits[0].Left != 4*time.Minute {
+		t.Fatalf("expected level-three ban, got %+v err=%v", hits, err)
+	}
+	end := joined.Add(7 * 24 * time.Hour)
+	check(end.Add(-time.Second), "north", dev, false)
+	check(end.Add(-time.Second), "north", sub, true)
+	check(end, "north", sub, false)
+}
+
 func TestEscalationCapsAndGraceKey(t *testing.T) {
 	ctx := context.Background()
 	s := memory.New()
@@ -215,10 +277,16 @@ func TestFlaggedInheritAndLift(t *testing.T) {
 		t.Fatalf("expected flagged=true from 7d history after ban expires")
 	}
 
+	if id, err := s.PutBan(ctx, ban, []opentivec.Identifier{dev1, subj}, tInherit); err != nil || id != ent {
+		t.Fatalf("append before lift: id=%q err=%v", id, err)
+	}
 	// LiftEntity clears pointers, history, edges, and writes 10m release mark.
 	tLift := now.Add(4 * time.Minute)
 	if err := s.LiftEntity(ctx, opentivec.SiteScope("a.com"), ent, tLift); err != nil {
 		t.Fatalf("LiftEntity: %v", err)
+	}
+	if flagged, err := s.Flagged(ctx, "a.com", "t1", subj, tLift); err != nil || flagged {
+		t.Fatalf("subject history after lift: flagged=%t err=%v", flagged, err)
 	}
 	hits, relMs, err := s.LookupBans(ctx, "a.com", "t1", []opentivec.Identifier{dev1, dev2}, tLift.Add(time.Minute))
 	if err != nil || len(hits) != 0 {

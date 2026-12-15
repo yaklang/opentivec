@@ -190,19 +190,9 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 	} else {
 		entityID = newID()
 		createdAt = time.UnixMilli(now.UnixMilli())
-		priors := 0
 		for _, id := range localIDs {
-			hk := histKey(owner, id)
-			entry := s.history[hk]
-			if !now.Before(entry.expiresAt) {
-				entry.count = 0
-			}
-			entry.count++
-			entry.expiresAt = now.Add(historyWindow)
-			s.history[hk] = entry
-			priors = max(priors, entry.count-1)
+			level = max(level, s.recordHistoryLocked(owner, id, now))
 		}
-		level = priors + 1
 	}
 	if level < 1 {
 		level = 1
@@ -213,7 +203,14 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 		localIDs[i].TTLMs = scaleTTL(localIDs[i].TTLMs, level)
 		expiresMs = max(expiresMs, nowMs+localIDs[i].TTLMs)
 	}
-	merged := mergeIdentifiers(known, localIDs)
+	merged, added := mergeIdentifiers(known, localIDs)
+	if existing != nil {
+		for _, id := range added {
+			if id.Kind == opentivec.KindSubject {
+				s.recordHistoryLocked(owner, id, now)
+			}
+		}
+	}
 
 	for _, id := range localIDs {
 		s.pointers[ptrKey(scope, id)] = pointerEntry{
@@ -239,6 +236,18 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 	s.index[scope][entityID] = struct{}{}
 
 	return entityID, nil
+}
+
+func (s *Store) recordHistoryLocked(owner string, id opentivec.Identifier, now time.Time) int {
+	key := histKey(owner, id)
+	entry := s.history[key]
+	if !now.Before(entry.expiresAt) {
+		entry.count = 0
+	}
+	entry.count++
+	entry.expiresAt = now.Add(historyWindow)
+	s.history[key] = entry
+	return entry.count
 }
 
 // LookupBans checks all ids in site scope (and tenant scope when tenant != "").
@@ -336,7 +345,7 @@ func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to open
 		toCopy := to
 		toCopy.TTLMs = left.Milliseconds()
 		toCopy.Linked = true
-		ent.Identifiers = mergeIdentifiers(ent.Identifiers, []opentivec.Identifier{toCopy})
+		ent.Identifiers, _ = mergeIdentifiers(ent.Identifiers, []opentivec.Identifier{toCopy})
 		s.pointers[ptrKey(scope, toCopy)] = pointerEntry{
 			entityID:  ent.ID,
 			expiresAt: ptr.expiresAt,
@@ -879,7 +888,7 @@ func scaleTTL(ttlMs int64, level int) int64 {
 	return min(max(scaled, minBanMs), maxMs)
 }
 
-func mergeIdentifiers(known, ids []opentivec.Identifier) []opentivec.Identifier {
+func mergeIdentifiers(known, ids []opentivec.Identifier) (merged, added []opentivec.Identifier) {
 	seen := make(map[string]bool, len(known)+len(ids))
 	out := make([]opentivec.Identifier, 0, len(known)+len(ids))
 	for _, id := range known {
@@ -889,6 +898,7 @@ func mergeIdentifiers(known, ids []opentivec.Identifier) []opentivec.Identifier 
 			out = append(out, id)
 		}
 	}
+	firstNew := len(out)
 	for _, id := range ids {
 		key := id.Kind + ":" + id.Digest
 		if !seen[key] {
@@ -896,7 +906,7 @@ func mergeIdentifiers(known, ids []opentivec.Identifier) []opentivec.Identifier 
 			out = append(out, id)
 		}
 	}
-	return out
+	return out, out[firstNew:]
 }
 
 func evictOldest(m map[string]int64, limit int) {

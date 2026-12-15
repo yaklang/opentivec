@@ -115,6 +115,149 @@ func TestCustomPrefixAndPutLookupJoin(t *testing.T) {
 	if err != nil || len(hits) != 2 || hits[0].Entity != ent1 || hits[1].Entity != tEnt {
 		t.Fatalf("expected site then tenant hits, got %+v, err=%v", hits, err)
 	}
+	if hits[1].Left != 29*time.Minute {
+		t.Fatalf("expected a doubled 15-minute ban after the site extension, got %v remaining", hits[1].Left)
+	}
+}
+
+func TestSubjectHistoryOnBanExtension(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t)
+	now := time.Unix(1_800_000_000, 0)
+	ban := opentivec.Ban{Host: "App.Example.com:443", Tenant: "north", GraceKey: "grace"}
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev", TTLMs: 600_000}
+	sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "alice", TTLMs: 60_000, Linked: true}
+	key := s.HistoryKey(opentivec.TenantScope(ban.Tenant), sub)
+	entity, err := s.PutBan(ctx, ban, []opentivec.Identifier{dev}, now)
+	if err != nil || entity == "" {
+		t.Fatalf("PutBan: id=%q err=%v", entity, err)
+	}
+	advance := func(d time.Duration) {
+		now = now.Add(d)
+		mr.FastForward(d)
+	}
+	advance(time.Minute)
+	if err := mr.Set(ban.GraceKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := s.PutBan(ctx, ban, []opentivec.Identifier{dev, sub}, now); err != nil || id != "" || mr.Exists(key) {
+		t.Fatalf("grace should suppress extension and history: id=%q err=%v", id, err)
+	}
+	mr.Del(ban.GraceKey)
+	extend := func() {
+		t.Helper()
+		id, err := s.PutBan(ctx, ban, []opentivec.Identifier{dev, sub, sub}, now)
+		if err != nil || id != entity {
+			t.Fatalf("extension: id=%q err=%v", id, err)
+		}
+	}
+	extend()
+	advance(2 * time.Minute)
+	sub.Linked = false
+	extend()
+	window := 7 * 24 * time.Hour
+	if count, err := mr.Get(key); err != nil || count != "1" || mr.TTL(key) != window-2*time.Minute {
+		t.Errorf("unexpected subject history: count=%q ttl=%v err=%v", count, mr.TTL(key), err)
+	}
+	advance(window - 2*time.Minute - time.Second)
+	if flagged, err := s.Flagged(ctx, "other.example.com", ban.Tenant, sub, now); err != nil || !flagged {
+		t.Errorf("missing subject history after natural expiry: flagged=%t err=%v", flagged, err)
+	}
+	advance(time.Second)
+	if flagged, err := s.Flagged(ctx, ban.Host, ban.Tenant, sub, now); err != nil || flagged {
+		t.Fatalf("expected history to expire: flagged=%t err=%v", flagged, err)
+	}
+}
+
+// Interleave a second store's write after the first has read the entity.
+type interleavedRead struct {
+	goredis.UniversalClient
+	afterRead func()
+}
+
+func (c interleavedRead) HGetAll(ctx context.Context, key string) *goredis.MapStringStringCmd {
+	original := c.UniversalClient.HGetAll(ctx, key)
+	c.afterRead()
+	return original
+}
+
+func TestConcurrentSubjectExtension(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		for _, action := range []string{"extend", "inherit", "lift", "refresh-after-lift", "grace"} {
+			t.Run(fmt.Sprintf("%s/cluster_tags=%t", action, tagged), func(t *testing.T) {
+				testSubjectInterleaving(t, action, tagged)
+			})
+		}
+	}
+}
+
+func testSubjectInterleaving(t *testing.T, action string, tagged bool) {
+	ctx := t.Context()
+	opt := redis.WithClusterHashTags(tagged)
+	s, mr := newTestStore(t, opt)
+	now := time.Unix(1_800_000_000, 0)
+	ban := opentivec.Ban{Host: "example.com"}
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+	sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "s", TTLMs: 60_000}
+	entity, err := s.PutBan(ctx, ban, []opentivec.Identifier{dev}, now)
+	if err != nil || entity == "" {
+		t.Fatalf("initial ban: id=%q err=%v", entity, err)
+	}
+
+	ids := []opentivec.Identifier{dev, sub}
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	other := redis.New(interleavedRead{client, func() {
+		switch action {
+		case "refresh-after-lift":
+			if err := s.LiftEntity(ctx, ban.Scope(), entity, now); err != nil {
+				t.Fatal(err)
+			}
+		case "grace":
+			if err := mr.Set(ban.GraceKey, "1"); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			if id, err := s.PutBan(ctx, ban, ids, now); err != nil || id != entity {
+				t.Fatalf("concurrent extension: id=%q err=%v", id, err)
+			}
+		}
+	}}, opt)
+	key := s.HistoryKey(ban.Scope(), sub)
+	switch action {
+	case "extend":
+		_, err = other.PutBan(ctx, ban, ids, now)
+	case "inherit":
+		err = other.InheritBan(ctx, ban.Host, "", dev, opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "twin"}, now)
+	case "lift":
+		err = other.LiftEntity(ctx, ban.Scope(), entity, now)
+	case "refresh-after-lift":
+		_, err = other.PutBan(ctx, ban, []opentivec.Identifier{dev}, now)
+	case "grace":
+		ban.GraceKey = "grace"
+		if id, err := other.PutBan(ctx, ban, ids, now); err != nil || id != "" || mr.Exists(key) {
+			t.Fatalf("late grace must suppress the addition: id=%q err=%v", id, err)
+		}
+		return
+	}
+	if !errors.Is(err, goredis.TxFailedErr) {
+		t.Fatalf("expected a stale membership conflict, got %v", err)
+	}
+	if action == "refresh-after-lift" {
+		if mr.Exists(s.EntityKey(entity)) {
+			t.Fatal("stale refresh recreated the lifted entity")
+		}
+		return
+	}
+	if id, err := s.PutBan(ctx, ban, ids, now); err != nil || id != entity {
+		t.Fatalf("replay: id=%q err=%v", id, err)
+	}
+	if count, err := mr.Get(key); err != nil || count != "1" {
+		t.Fatalf("concurrent additions counted %q times, err=%v", count, err)
+	}
+	if err := s.LiftEntity(ctx, ban.Scope(), entity, now); err != nil || mr.Exists(key) {
+		t.Fatalf("lift should remove subject history, err=%v", err)
+	}
 }
 
 func TestEscalationCapsAndGraceKey(t *testing.T) {
@@ -1055,6 +1198,15 @@ func TestClusterNoCrossSlotCommands(t *testing.T) {
 	if err != nil || siteEnt == "" {
 		t.Fatalf("PutBan site: ent=%q err=%v", siteEnt, err)
 	}
+	appended := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "appended", TTLMs: 60_000}
+	extend := opentivec.Ban{Host: "example.com", Tenant: "7", GraceKey: "dd:grace:{example.com}:1"}
+	if id, err := s.PutBan(ctx, extend, []opentivec.Identifier{dev1, appended}, now); err != nil || id != siteEnt {
+		t.Fatalf("PutBan extension: id=%q err=%v", id, err)
+	}
+	appendedKey := s.HistoryKey(opentivec.TenantScope("7"), appended)
+	if count, err := mr.Get(appendedKey); err != nil || count != "1" {
+		t.Fatalf("missing subject history: count=%q err=%v", count, err)
+	}
 
 	// PutBan: tenant scope with inactive GraceKey
 	tenantEnt, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com", Tenant: "7", Source: "manual", TenantScope: true, GraceKey: "dd:grace:{example.com}:1"}, []opentivec.Identifier{subj}, now)
@@ -1105,6 +1257,9 @@ func TestClusterNoCrossSlotCommands(t *testing.T) {
 	// LiftEntity
 	if err := s.LiftEntity(ctx, opentivec.SiteScope("example.com"), siteEnt, now.Add(3*time.Minute)); err != nil {
 		t.Fatalf("LiftEntity: %v", err)
+	}
+	if mr.Exists(appendedKey) {
+		t.Fatal("lift left the appended subject's history behind")
 	}
 
 	// StoreFingerprint (touches fpKey + netKey in different slots) + churn + RecoverFingerprint
