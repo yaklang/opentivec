@@ -519,3 +519,27 @@ func TestOfflineObservationExtractionParity(t *testing.T) {
 		t.Fatal("offline prefix identity violated: Extract128(offlineIn).To64() != Extract64(offlineIn)")
 	}
 }
+
+func TestRequestAndObservationMismatchParity(t *testing.T) {
+	cases := []struct{ ua, platform, chua, ja4 string }{
+		{"Mozilla/5.0 (X11; FreeBSD amd64; rv:120.0) Gecko/20100101 Firefox/120.0", `"Windows"`, "", ""},
+		{"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/120.0.0.0 Safari/537.36", "", "", "t13d151600_8daaf6152771_e5627efa2ab1"},
+		{"Mozilla/5.0 (Unknown; Linux x86_64) AppleWebKit/538.1 (KHTML, like Gecko) PhantomJS/2.1.1 Safari/538.1", "", `"Chromium";v="131"`, ""},
+		{"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15", "", `"Chromium";v="131"`, ""},
+	}
+	for _, c := range cases {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("User-Agent", c.ua)
+		if c.platform != "" {
+			r.Header.Set("Sec-Ch-Ua-Platform", c.platform)
+		}
+		if c.chua != "" {
+			r.Header.Set("Sec-Ch-Ua", c.chua)
+		}
+		online := Extract64(Input{Request: r, JA4: c.ja4})
+		offline := Extract64(Input{Observation: collect.ObserveRequest(r, collect.WithJA4(c.ja4))})
+		if online != offline {
+			t.Errorf("UA %q: request and observation vectors differ:\nonline:  %v\noffline: %v", c.ua, online, offline)
+		}
+	}
+}

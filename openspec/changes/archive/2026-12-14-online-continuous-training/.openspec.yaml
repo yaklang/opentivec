@@ -1,3 +1,0 @@
-schema: spec-driven
-created: 2026-12-14
-goal: Add single-owner lock-free model hot-swap with rollback, non-blocking loss-aware telemetry streaming, and rolling-window online continuous learning in adaptive sharing train algorithms with offline replay parity

@@ -1,3 +1,0 @@
-schema: spec-driven
-created: 2026-12-13
-goal: Complete read-only inference and conservative offline training pipelines for RiskScorer and TypeClassifier with per-model feature-space version constraints

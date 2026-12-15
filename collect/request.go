@@ -132,6 +132,18 @@ func extractHTTPMeta(r *http.Request, headerOrder []string) HTTPMeta {
 	}
 	slices.Sort(names)
 
+	m := HeaderMeta(r)
+	m.HeaderNames = names
+	m.HeaderOrder = slices.Clone(headerOrder)
+	return m
+}
+
+// HeaderMeta extracts the HTTPMeta fields of r except HeaderNames and HeaderOrder.
+// It performs no heap allocations; a nil request yields the zero HTTPMeta.
+func HeaderMeta(r *http.Request) HTTPMeta {
+	if r == nil {
+		return HTTPMeta{}
+	}
 	return HTTPMeta{
 		Method:                  r.Method,
 		Proto:                   r.Proto,
@@ -154,7 +166,5 @@ func extractHTTPMeta(r *http.Request, headerOrder []string) HTTPMeta {
 		HasCookie:               r.Header.Get("Cookie") != "",
 		HasReferer:              r.Header.Get("Referer") != "",
 		HasOrigin:               r.Header.Get("Origin") != "",
-		HeaderNames:             names,
-		HeaderOrder:             slices.Clone(headerOrder),
 	}
 }

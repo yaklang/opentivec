@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"unsafe"
 
 	"github.com/yaklang/opentivec/collect"
 	"github.com/yaklang/opentivec/fingerprint"
@@ -52,27 +51,32 @@ func Extract64(in Input) EVec64 {
 	var v EVec64
 
 	hasObsHTTP := hasHTTPMeta(in.Observation.HTTP)
+	meta := in.Observation.HTTP
+	if !hasObsHTTP {
+		meta = collect.HeaderMeta(in.Request)
+	}
+	hasHTTP := hasObsHTTP || in.Request != nil
+
 	var ua string
 	switch {
 	case in.Observation.UA.Raw != "":
 		ua = strings.TrimSpace(in.Observation.UA.Raw)
 	case in.Observation.HTTP.UserAgent != "":
 		ua = strings.TrimSpace(in.Observation.HTTP.UserAgent)
-	case in.Request != nil:
-		ua = strings.TrimSpace(in.Request.Header.Get("User-Agent"))
+	default:
+		ua = meta.UserAgent
 	}
+	traits := collect.ParseUAFlags(ua)
 
 	// --- Group 1A [0..15]: UA & client family ---
 	if ua != "" {
 		v[DimHasUA] = 1
-		fillUAFeatures(&v, ua)
+		fillUAFeatures(&v, traits)
 	}
 
 	// --- Group 1B [16..27]: HTTP/JA4H/Locale ---
-	if hasObsHTTP {
-		fillHTTPMetaFeatures(&v, in.Observation.HTTP)
-	} else if in.Request != nil {
-		fillHTTPFeatures(&v, in.Request)
+	if hasHTTP {
+		fillHTTPFeatures(&v, meta)
 	}
 
 	// --- Group 1C [28..39]: Passive TCP/JA4T & TLS/JA4 & cross-layer ---
@@ -100,20 +104,14 @@ func Extract64(in Input) EVec64 {
 		fillJA4Features(&v, ja4)
 	}
 
-	hdrMismatch := in.Observation.HeaderMismatch || hasSignal(in.Signals, "header_mismatch")
-	if !hdrMismatch {
-		if hasObsHTTP {
-			hdrMismatch = checkHTTPMetaMismatch(in.Observation.HTTP, ua)
-		} else {
-			hdrMismatch = checkHTTPHeaderMismatch(in.Request, ua)
-		}
-	}
-	if hdrMismatch {
+	hdrMismatch, _ := collect.CheckHTTPMetaConsistency(meta, traits)
+	if hdrMismatch || in.Observation.HeaderMismatch || hasSignal(in.Signals, "header_mismatch") {
 		v[DimCrossLayerHeaderMismatch] = 1
 	}
-	if in.Observation.TLSMismatch ||
+	tlsMismatch, _ := collect.CheckTLSMetaConsistency(traits, ja4)
+	if tlsMismatch ||
+		in.Observation.TLSMismatch ||
 		hasSignal(in.Signals, "tls_mismatch") ||
-		checkTLSMismatch(ua, ja4) ||
 		checkTCPOSMismatch(&v, tcpGuess) {
 		v[DimCrossLayerTLSTCPMismatch] = 1
 	}
@@ -126,7 +124,7 @@ func Extract64(in Input) EVec64 {
 	fillHTTPOrderWH(&v, in.Request, in.Observation.HTTP.HeaderNames, order)
 
 	// --- Group 1E [48..63]: L4/TLS/L7 SplitMix64 signed feature hash sketch ---
-	fillTransportL7Sketch(&v, in, hasObsHTTP, tcp, ua, ja4)
+	fillTransportL7Sketch(&v, in, meta, hasObsHTTP, tcp, ua, ja4)
 
 	return v
 }
@@ -271,91 +269,30 @@ func hasTier2Context(in Input) bool {
 		in.BrowserLang != ""
 }
 
-func fillUAFeatures(v *EVec64, ua string) {
-	// Stack-allocated single-pass ASCII lowercase copy for SIMD strings.Contains with 0 heap allocs.
-	var buf [384]byte
-	n := len(ua)
-	if n > len(buf) {
-		n = len(buf)
-	}
-	for i := 0; i < n; i++ {
-		c := ua[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		buf[i] = c
-	}
-	lu := unsafe.String(&buf[0], n)
+func fillUAFeatures(v *EVec64, t collect.UATraits) {
+	v[DimUAIsScanner] = flag(t.IsScanner)
+	v[DimUAIsGoodBot] = flag(t.IsGoodBot)
+	v[DimUAIsHeadless] = flag(t.IsHeadless)
+	// Bare "name/version" UAs score 0.65: programmatic clients rather than human browsers.
+	v[DimUAIsScriptLib] = t.ScriptLibScore
+	v[DimUABrowserChrome] = flag(t.BrowserChrome)
+	v[DimUABrowserFirefox] = flag(t.BrowserFirefox)
+	v[DimUABrowserSafari] = flag(t.BrowserSafari)
+	v[DimUABrowserEdge] = flag(t.BrowserEdge)
+	v[DimUABrowserWebView] = flag(t.BrowserWebView)
+	v[DimUAOSWindows] = flag(t.OSWindows)
+	v[DimUAOSMacOS] = flag(t.OSMacOS)
+	v[DimUAOSLinux] = flag(t.OSLinux)
+	v[DimUAOSAndroid] = flag(t.OSAndroid)
+	v[DimUAOSiOS] = flag(t.OSiOS)
+	v[DimUAIsMobile] = flag(t.IsMobile)
+}
 
-	isScanner := isScannerUALower(lu)
-	isHeadless := isHeadlessUALower(lu)
-	isGoodBot := !isScanner && !isHeadless && isGoodBotUALower(lu)
-	isScript := !isScanner && !isGoodBot && !isHeadless && isScriptLibUALower(lu)
-
-	if isScanner {
-		v[DimUAIsScanner] = 1
+func flag(b bool) float32 {
+	if b {
+		return 1
 	}
-	if isGoodBot {
-		v[DimUAIsGoodBot] = 1
-	}
-	if isHeadless {
-		v[DimUAIsHeadless] = 1
-	}
-	if isScript {
-		v[DimUAIsScriptLib] = 1
-	} else if !isScanner && !isGoodBot && !isHeadless && isBareNonBrowserUALower(lu) {
-		// Bare "name/version" UAs without Mozilla/Opera, browser engine, or OS tokens
-		// are programmatic HTTP clients rather than human browsers.
-		v[DimUAIsScriptLib] = 0.65
-	}
-
-	isEdge := isEdgeUALower(lu)
-	isFirefox := isFirefoxUALower(lu)
-	isChrome := !isEdge && !isHeadless && isChromeUALower(lu)
-	isSafari := !isEdge && !isFirefox && !isChrome && !isHeadless && isSafariUALower(lu)
-	isWebView := isWebViewUALower(lu)
-
-	if isChrome {
-		v[DimUABrowserChrome] = 1
-	}
-	if isFirefox {
-		v[DimUABrowserFirefox] = 1
-	}
-	if isSafari {
-		v[DimUABrowserSafari] = 1
-	}
-	if isEdge {
-		v[DimUABrowserEdge] = 1
-	}
-	if isWebView {
-		v[DimUABrowserWebView] = 1
-	}
-
-	isAndroid := strings.Contains(lu, "android")
-	isIOS := strings.Contains(lu, "iphone") || strings.Contains(lu, "ipad") || strings.Contains(lu, "ipod")
-	isWindows := strings.Contains(lu, "windows")
-	isMacOS := !isIOS && (strings.Contains(lu, "macintosh") || strings.Contains(lu, "mac os x"))
-	isLinux := !isAndroid && (strings.Contains(lu, "linux") || strings.Contains(lu, "x11;") ||
-		strings.Contains(lu, "freebsd") || strings.Contains(lu, "openbsd") || strings.Contains(lu, "sunos"))
-
-	if isWindows {
-		v[DimUAOSWindows] = 1
-	}
-	if isMacOS {
-		v[DimUAOSMacOS] = 1
-	}
-	if isLinux {
-		v[DimUAOSLinux] = 1
-	}
-	if isAndroid {
-		v[DimUAOSAndroid] = 1
-	}
-	if isIOS {
-		v[DimUAOSiOS] = 1
-	}
-	if isAndroid || isIOS || isWebView || strings.Contains(lu, "mobile") {
-		v[DimUAIsMobile] = 1
-	}
+	return 0
 }
 
 func hasHTTPMeta(m collect.HTTPMeta) bool {
@@ -378,7 +315,7 @@ func hasHTTPMeta(m collect.HTTPMeta) bool {
 		m.HasOrigin
 }
 
-func fillHTTPMetaFeatures(v *EVec64, m collect.HTTPMeta) {
+func fillHTTPFeatures(v *EVec64, m collect.HTTPMeta) {
 	switch {
 	case m.ProtoMajor >= 3:
 		v[DimHTTPProtoVersion] = 1.0
@@ -455,85 +392,6 @@ func fillHTTPMetaFeatures(v *EVec64, m collect.HTTPMeta) {
 		comp += 0.20
 	}
 	if hasSecCHUA || v[DimHasAcceptEncodingBr] > 0 || m.UpgradeInsecureRequests {
-		comp += 0.15
-	}
-	v[DimHeaderBrowserCompleteness] = clamp01(comp)
-}
-
-func fillHTTPFeatures(v *EVec64, r *http.Request) {
-	switch {
-	case r.ProtoMajor >= 3:
-		v[DimHTTPProtoVersion] = 1.0
-	case r.ProtoMajor == 2:
-		v[DimHTTPProtoVersion] = 0.85
-	case r.ProtoMajor == 1 && r.ProtoMinor == 0:
-		v[DimHTTPProtoVersion] = 0.25
-	default:
-		v[DimHTTPProtoVersion] = 0.5
-	}
-
-	v[DimHeaderCountNorm] = clamp01(float32(len(r.Header)) / 20.0)
-
-	al := r.Header.Get("Accept-Language")
-	if al != "" {
-		v[DimHasAcceptLang] = 1
-		count := 1
-		for i := 0; i < len(al); i++ {
-			if al[i] == ',' {
-				count++
-			}
-		}
-		v[DimAcceptLangCount] = clamp01(float32(count) / 5.0)
-		if containsFoldASCII(al, ";q=") || containsFoldASCII(al, "; q=") {
-			v[DimAcceptLangQQuality] = 1
-		}
-	}
-
-	ae := r.Header.Get("Accept-Encoding")
-	if hasEncodingToken(ae, "br") {
-		v[DimHasAcceptEncodingBr] = 1
-	}
-
-	hasSecFetch := r.Header.Get("Sec-Fetch-Site") != "" ||
-		r.Header.Get("Sec-Fetch-Mode") != "" ||
-		r.Header.Get("Sec-Fetch-Dest") != "" ||
-		r.Header.Get("Sec-Fetch-User") != ""
-	if hasSecFetch {
-		v[DimHasSecFetch] = 1
-	}
-
-	hasSecCHUA := r.Header.Get("Sec-Ch-Ua") != ""
-	if hasSecCHUA {
-		v[DimHasSecCHUA] = 1
-	}
-	if r.Header.Get("Cookie") != "" {
-		v[DimHasCookie] = 1
-	}
-	if r.Header.Get("Referer") != "" {
-		v[DimHasReferer] = 1
-	}
-	if r.Header.Get("Origin") != "" {
-		v[DimHasOrigin] = 1
-	}
-
-	// Browser header completeness score in [0, 1].
-	var comp float32
-	if v[DimHasUA] > 0 {
-		comp += 0.15
-	}
-	if r.Header.Get("Accept") != "" {
-		comp += 0.15
-	}
-	if al != "" {
-		comp += 0.20
-	}
-	if ae != "" {
-		comp += 0.15
-	}
-	if hasSecFetch {
-		comp += 0.20
-	}
-	if hasSecCHUA || v[DimHasAcceptEncodingBr] > 0 || r.Header.Get("Upgrade-Insecure-Requests") != "" {
 		comp += 0.15
 	}
 	v[DimHeaderBrowserCompleteness] = clamp01(comp)
@@ -616,7 +474,7 @@ func fillHTTPOrderWH(v *EVec64, r *http.Request, headerNames, order []string) {
 	copy(v[DimHTTPOrderWH0:DimHTTPOrderWH7+1], wh[:])
 }
 
-func fillTransportL7Sketch(v *EVec64, in Input, hasObsHTTP bool, tcp *TCPMeta, ua, ja4 string) {
+func fillTransportL7Sketch(v *EVec64, in Input, m collect.HTTPMeta, hasObsHTTP bool, tcp *TCPMeta, ua, ja4 string) {
 	var tmp [16]float32
 	dst := tmp[:]
 	if ua != "" {
@@ -643,20 +501,23 @@ func fillTransportL7Sketch(v *EVec64, in Input, hasObsHTTP bool, tcp *TCPMeta, u
 			}
 		}
 	}
-	if hasObsHTTP {
-		m := in.Observation.HTTP
+	if hasObsHTTP || in.Request != nil {
 		if m.Method != "" {
 			HashSignedFeatureLower(dst, seedTransportL7, "m", m.Method, 0.5)
 		}
 		if m.Proto != "" {
 			HashSignedFeatureLower(dst, seedTransportL7, "p", m.Proto, 0.5)
 		}
+		// Accumulate header hashes in int32 fixed-point (scaled by 1000) for bit-exact
+		// order-independent determinism across Go map iterations with zero allocs.
 		var hAcc [16]int32
-		for _, k := range m.HeaderNames {
-			var one [16]float32
-			HashSignedFeatureLower(one[:], seedTransportL7, "h", k, 400)
-			for i := 0; i < 16; i++ {
-				hAcc[i] += int32(one[i])
+		if hasObsHTTP {
+			for _, k := range m.HeaderNames {
+				accumulateHeaderHash(&hAcc, k)
+			}
+		} else {
+			for k := range in.Request.Header {
+				accumulateHeaderHash(&hAcc, k)
 			}
 		}
 		for i := 0; i < 16; i++ {
@@ -666,31 +527,6 @@ func fillTransportL7Sketch(v *EVec64, in Input, hasObsHTTP bool, tcp *TCPMeta, u
 		}
 		if m.AcceptLanguage != "" {
 			HashSignedFeatureLower(dst, seedTransportL7, "al", m.AcceptLanguage, 0.6)
-		}
-	} else if in.Request != nil {
-		if in.Request.Method != "" {
-			HashSignedFeatureLower(dst, seedTransportL7, "m", in.Request.Method, 0.5)
-		}
-		if in.Request.Proto != "" {
-			HashSignedFeatureLower(dst, seedTransportL7, "p", in.Request.Proto, 0.5)
-		}
-		// Accumulate map-iterated header hashes in int32 fixed-point (scaled by 1000) for
-		// bit-exact order-independent determinism across Go map iterations with zero allocs.
-		var hAcc [16]int32
-		for k := range in.Request.Header {
-			var one [16]float32
-			HashSignedFeatureLower(one[:], seedTransportL7, "h", k, 400)
-			for i := 0; i < 16; i++ {
-				hAcc[i] += int32(one[i])
-			}
-		}
-		for i := 0; i < 16; i++ {
-			if hAcc[i] != 0 {
-				dst[i] += float32(hAcc[i]) * 0.001
-			}
-		}
-		if al := in.Request.Header.Get("Accept-Language"); al != "" {
-			HashSignedFeatureLower(dst, seedTransportL7, "al", al, 0.6)
 		}
 	}
 	if ja4 != "" {
@@ -706,6 +542,14 @@ func fillTransportL7Sketch(v *EVec64, in Input, hasObsHTTP bool, tcp *TCPMeta, u
 	}
 	NormalizeSliceL2(dst)
 	copy(v[DimTransportL7Sketch0:DimTransportL7Sketch15+1], dst)
+}
+
+func accumulateHeaderHash(acc *[16]int32, name string) {
+	var one [16]float32
+	HashSignedFeatureLower(one[:], seedTransportL7, "h", name, 400)
+	for i := 0; i < 16; i++ {
+		acc[i] += int32(one[i])
+	}
 }
 
 func fillBrowserCoverage(out *EVec128, feats fingerprint.Features) {
@@ -804,206 +648,6 @@ func fillBrowserFPSketch(out *EVec128, feats fingerprint.Features) {
 	NormalizeSliceL2(dst)
 }
 
-func checkHTTPMetaMismatch(m collect.HTTPMeta, ua string) bool {
-	if strings.TrimSpace(m.SecCHUA) != "" && ua != "" {
-		var buf [384]byte
-		n := min(len(ua), len(buf))
-		for i := 0; i < n; i++ {
-			c := ua[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			buf[i] = c
-		}
-		lu := unsafe.String(&buf[0], n)
-		if isFirefoxUALower(lu) || isSafariUALower(lu) {
-			return true
-		}
-	}
-	if platformRaw := strings.TrimSpace(m.SecCHUAPlatform); platformRaw != "" && ua != "" {
-		platform := strings.Trim(platformRaw, `"'`)
-		if platformContradictsUA(platform, ua) {
-			return true
-		}
-	}
-	if equalFoldASCII(strings.TrimSpace(m.SecFetchMode), "navigate") &&
-		equalFoldASCII(strings.TrimSpace(m.XRequestedWith), "XMLHttpRequest") {
-		return true
-	}
-	if fetchSite := strings.TrimSpace(m.SecFetchSite); fetchSite != "" {
-		if !equalFoldASCII(fetchSite, "same-origin") &&
-			!equalFoldASCII(fetchSite, "same-site") &&
-			!equalFoldASCII(fetchSite, "cross-site") &&
-			!equalFoldASCII(fetchSite, "none") {
-			return true
-		}
-	}
-	hasSecFetch := m.SecFetchSite != "" || m.SecFetchMode != "" || m.SecFetchDest != ""
-	if hasSecFetch && ua != "" {
-		var buf [384]byte
-		n := min(len(ua), len(buf))
-		for i := 0; i < n; i++ {
-			c := ua[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			buf[i] = c
-		}
-		if isLegacyPreSecFetchUALower(unsafe.String(&buf[0], n)) {
-			return true
-		}
-	}
-	return false
-}
-
-func checkHTTPHeaderMismatch(r *http.Request, ua string) bool {
-	if r == nil {
-		return false
-	}
-	if r.Header.Get("Sec-Ch-Ua") != "" && ua != "" {
-		var buf [384]byte
-		n := min(len(ua), len(buf))
-		for i := 0; i < n; i++ {
-			c := ua[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			buf[i] = c
-		}
-		lu := unsafe.String(&buf[0], n)
-		if isFirefoxUALower(lu) || isSafariUALower(lu) {
-			return true
-		}
-	}
-	if platformRaw := strings.TrimSpace(r.Header.Get("Sec-Ch-Ua-Platform")); platformRaw != "" && ua != "" {
-		platform := strings.Trim(platformRaw, `"'`)
-		if platformContradictsUA(platform, ua) {
-			return true
-		}
-	}
-	if equalFoldASCII(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")), "navigate") &&
-		equalFoldASCII(strings.TrimSpace(r.Header.Get("X-Requested-With")), "XMLHttpRequest") {
-		return true
-	}
-	if fetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); fetchSite != "" {
-		if !equalFoldASCII(fetchSite, "same-origin") &&
-			!equalFoldASCII(fetchSite, "same-site") &&
-			!equalFoldASCII(fetchSite, "cross-site") &&
-			!equalFoldASCII(fetchSite, "none") {
-			return true
-		}
-	}
-	hasSecFetch := r.Header.Get("Sec-Fetch-Site") != "" ||
-		r.Header.Get("Sec-Fetch-Mode") != "" ||
-		r.Header.Get("Sec-Fetch-Dest") != ""
-	if hasSecFetch && ua != "" {
-		var buf [384]byte
-		n := min(len(ua), len(buf))
-		for i := 0; i < n; i++ {
-			c := ua[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			buf[i] = c
-		}
-		if isLegacyPreSecFetchUALower(unsafe.String(&buf[0], n)) {
-			return true
-		}
-	}
-	return false
-}
-
-func isLegacyPreSecFetchUALower(lu string) bool {
-	if strings.Contains(lu, "windows 98") ||
-		strings.Contains(lu, "windows 95") ||
-		strings.Contains(lu, "windows ce") ||
-		strings.Contains(lu, "windows nt 5.") ||
-		strings.Contains(lu, "ppc mac os x") ||
-		strings.Contains(lu, "mac os x 10_5") ||
-		strings.Contains(lu, "mac os x 10_6") ||
-		strings.Contains(lu, "mac os x 10_7") ||
-		strings.Contains(lu, "mac os x 10_8") ||
-		strings.Contains(lu, "presto/") ||
-		strings.Contains(lu, "msie ") {
-		return true
-	}
-	if v, ok := extractMajorVerLower(lu, "chrome/"); ok && v > 0 && v < 76 {
-		return true
-	}
-	if v, ok := extractMajorVerLower(lu, "firefox/"); ok && v > 0 && v < 90 {
-		return true
-	}
-	if v, ok := extractMajorVerLower(lu, "iphone os "); ok && v > 0 && v < 15 {
-		return true
-	}
-	if !strings.Contains(lu, "chrome/") && strings.Contains(lu, "safari/") {
-		if v, ok := extractMajorVerLower(lu, "version/"); ok && v > 0 && v < 15 {
-			return true
-		}
-	}
-	return false
-}
-
-func extractMajorVerLower(s, marker string) (int, bool) {
-	idx := strings.Index(s, marker)
-	if idx < 0 {
-		return 0, false
-	}
-	rest := s[idx+len(marker):]
-	val, digits := 0, 0
-	for i := 0; i < len(rest); i++ {
-		c := rest[i]
-		if c < '0' || c > '9' {
-			break
-		}
-		val = val*10 + int(c-'0')
-		digits++
-		if digits > 4 {
-			break
-		}
-	}
-	return val, digits > 0
-}
-
-func checkTLSMismatch(ua, ja4 string) bool {
-	if ua == "" || ja4 == "" {
-		return false
-	}
-	var buf [384]byte
-	n := min(len(ua), len(buf))
-	for i := 0; i < n; i++ {
-		c := ua[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		buf[i] = c
-	}
-	lu := unsafe.String(&buf[0], n)
-	isChrome := isChromeUALower(lu)
-	isEdge := isEdgeUALower(lu)
-	isFirefox := isFirefoxUALower(lu)
-	isSafari := isSafariUALower(lu)
-	if !isChrome && !isEdge && !isFirefox && !isSafari {
-		return false
-	}
-	if len(ja4) >= 3 {
-		p := ja4[:3]
-		if equalFoldASCII(p, "t10") || equalFoldASCII(p, "t11") || equalFoldASCII(p, "s30") {
-			return true
-		}
-	}
-	if isChrome || isFirefox || isEdge {
-		ja4a := ja4
-		if idx := strings.IndexByte(ja4a, '_'); idx >= 0 {
-			ja4a = ja4a[:idx]
-		}
-		if len(ja4a) >= 10 && ja4a[8:10] == "00" {
-			return true
-		}
-	}
-	return false
-}
-
 func checkTCPOSMismatch(v *EVec64, tcpGuess string) bool {
 	if tcpGuess == "" {
 		return false
@@ -1018,30 +662,6 @@ func checkTCPOSMismatch(v *EVec64, tcpGuess string) bool {
 		return !uaLinux && (uaWin || uaMac)
 	case "macos":
 		return !uaMac && (uaWin || uaLinux)
-	default:
-		return false
-	}
-}
-
-func platformContradictsUA(platform, ua string) bool {
-	uaWindows := containsFoldASCII(ua, "windows")
-	uaAndroid := containsFoldASCII(ua, "android")
-	uaIOS := containsFoldASCII(ua, "iphone") || containsFoldASCII(ua, "ipad") || containsFoldASCII(ua, "ipod")
-	uaMacOS := !uaIOS && (containsFoldASCII(ua, "macintosh") || containsFoldASCII(ua, "mac os x"))
-	uaLinux := containsFoldASCII(ua, "linux") && !uaAndroid
-
-	switch {
-	case equalFoldASCII(platform, "windows"):
-		return !uaWindows && (uaLinux || uaMacOS || uaAndroid)
-	case equalFoldASCII(platform, "macos"):
-		return !uaMacOS && (uaWindows || uaLinux || uaAndroid)
-	case equalFoldASCII(platform, "linux"):
-		if uaAndroid {
-			return false
-		}
-		return !uaLinux && (uaWindows || uaMacOS)
-	case equalFoldASCII(platform, "android"):
-		return !uaAndroid && (uaWindows || uaMacOS)
 	default:
 		return false
 	}
@@ -1092,244 +712,6 @@ func hasASCIILetter(s string) bool {
 		}
 	}
 	return false
-}
-
-func isScannerUALower(lu string) bool {
-	return strings.Contains(lu, "sqlmap") ||
-		strings.Contains(lu, "nikto") ||
-		strings.Contains(lu, "nuclei") ||
-		strings.Contains(lu, "nmap") ||
-		strings.Contains(lu, "masscan") ||
-		strings.Contains(lu, "zgrab") ||
-		strings.Contains(lu, "zmap") ||
-		strings.Contains(lu, "acunetix") ||
-		strings.Contains(lu, "awvs") ||
-		strings.Contains(lu, "wvs") ||
-		strings.Contains(lu, "nessus") ||
-		strings.Contains(lu, "openvas") ||
-		strings.Contains(lu, "arachni") ||
-		strings.Contains(lu, "w3af") ||
-		strings.Contains(lu, "qualys") ||
-		strings.Contains(lu, "appscan") ||
-		strings.Contains(lu, "netsparker") ||
-		strings.Contains(lu, "invicti") ||
-		strings.Contains(lu, "zaproxy") ||
-		strings.Contains(lu, "gobuster") ||
-		strings.Contains(lu, "dirbuster") ||
-		strings.Contains(lu, "dirb/") ||
-		strings.Contains(lu, "feroxbuster") ||
-		strings.Contains(lu, "ffuf") ||
-		strings.Contains(lu, "wpscan") ||
-		strings.Contains(lu, "wfuzz") ||
-		strings.Contains(lu, "burp") ||
-		strings.Contains(lu, "xray") ||
-		strings.Contains(lu, "hydra") ||
-		strings.Contains(lu, "metasploit") ||
-		strings.Contains(lu, "censys") ||
-		strings.Contains(lu, "shodan") ||
-		strings.Contains(lu, "subfinder") ||
-		strings.Contains(lu, "skipfish") ||
-		strings.Contains(lu, "havij") ||
-		strings.Contains(lu, "vega/") ||
-		strings.Contains(lu, "paros") ||
-		strings.Contains(lu, "webinspect") ||
-		strings.Contains(lu, "pangolin") ||
-		strings.Contains(lu, "l9explore") ||
-		strings.Contains(lu, "leakix") ||
-		strings.Contains(lu, "onyphe") ||
-		strings.Contains(lu, "binaryedge") ||
-		strings.Contains(lu, "banner detection") ||
-		strings.Contains(lu, "link resolver") ||
-		strings.Contains(lu, "scanner") ||
-		strings.Contains(lu, "pentest") ||
-		strings.Contains(lu, "exploit") ||
-		strings.Contains(lu, "fuzzer") ||
-		strings.Contains(lu, "security")
-}
-
-func isGoodBotUALower(lu string) bool {
-	if strings.Contains(lu, "googlebot") ||
-		strings.Contains(lu, "googleother") ||
-		strings.Contains(lu, "bingbot") ||
-		strings.Contains(lu, "baiduspider") ||
-		strings.Contains(lu, "yandexbot") ||
-		strings.Contains(lu, "duckduckbot") ||
-		strings.Contains(lu, "applebot") ||
-		strings.Contains(lu, "slurp") ||
-		strings.Contains(lu, "facebookexternalhit") ||
-		strings.Contains(lu, "twitterbot") ||
-		strings.Contains(lu, "linkedinbot") ||
-		strings.Contains(lu, "slackbot") ||
-		strings.Contains(lu, "discordbot") ||
-		strings.Contains(lu, "telegrambot") ||
-		strings.Contains(lu, "uptimerobot") ||
-		strings.Contains(lu, "pingdom") ||
-		strings.Contains(lu, "datadog") ||
-		strings.Contains(lu, "spider") ||
-		strings.Contains(lu, "crawler") ||
-		strings.Contains(lu, "archiver") ||
-		strings.Contains(lu, "bot/") ||
-		strings.Contains(lu, "bot;") ||
-		strings.Contains(lu, "bot)") ||
-		strings.Contains(lu, "bot ") ||
-		strings.HasSuffix(lu, "bot") ||
-		strings.Contains(lu, "+http://") ||
-		strings.Contains(lu, "+https://") ||
-		strings.Contains(lu, "http://") ||
-		strings.Contains(lu, "https://") ||
-		strings.Contains(lu, "monitor") ||
-		strings.Contains(lu, "checker") ||
-		strings.Contains(lu, "validator") ||
-		strings.Contains(lu, "fetcher") ||
-		strings.Contains(lu, "lighthouse") ||
-		strings.Contains(lu, "feed") ||
-		strings.Contains(lu, "rss") ||
-		strings.Contains(lu, "preview") ||
-		strings.Contains(lu, "scraper") ||
-		strings.Contains(lu, "indexer") ||
-		strings.Contains(lu, "transcoder") ||
-		strings.Contains(lu, "site audit") ||
-		strings.Contains(lu, "probe") ||
-		strings.Contains(lu, "exporter") {
-		return true
-	}
-	// "Mozilla/5.0 (compatible; ...)" without MSIE/Trident is overwhelmingly a bot/crawler.
-	if strings.Contains(lu, "compatible;") && !strings.Contains(lu, "msie ") && !strings.Contains(lu, "trident/") {
-		return true
-	}
-	return false
-}
-
-func isHeadlessUALower(lu string) bool {
-	return strings.Contains(lu, "headlesschrome") ||
-		strings.Contains(lu, "phantomjs") ||
-		strings.Contains(lu, "puppeteer") ||
-		strings.Contains(lu, "playwright") ||
-		strings.Contains(lu, "selenium") ||
-		strings.Contains(lu, "webdriver") ||
-		strings.Contains(lu, "cypress") ||
-		strings.Contains(lu, "chromedriver") ||
-		strings.Contains(lu, "geckodriver")
-}
-
-func isScriptLibUALower(lu string) bool {
-	return strings.Contains(lu, "curl/") ||
-		strings.Contains(lu, "libcurl") ||
-		strings.Contains(lu, "wget/") ||
-		strings.Contains(lu, "go-http-client") ||
-		strings.Contains(lu, "python-requests") ||
-		strings.Contains(lu, "python-urllib") ||
-		strings.Contains(lu, "python/") ||
-		strings.Contains(lu, "aiohttp") ||
-		strings.Contains(lu, "httpx/") ||
-		strings.Contains(lu, "axios/") ||
-		strings.Contains(lu, "node-fetch") ||
-		strings.Contains(lu, "undici") ||
-		strings.Contains(lu, "okhttp") ||
-		strings.Contains(lu, "java/") ||
-		strings.Contains(lu, "java1.") ||
-		strings.Contains(lu, "httpclient") ||
-		strings.Contains(lu, "http-client") ||
-		strings.Contains(lu, "http_client") ||
-		strings.Contains(lu, "libwww-perl") ||
-		strings.Contains(lu, "lwp-") ||
-		strings.Contains(lu, "scrapy") ||
-		strings.Contains(lu, "guzzle") ||
-		strings.Contains(lu, "faraday") ||
-		strings.Contains(lu, "reqwest") ||
-		strings.Contains(lu, "resty") ||
-		strings.Contains(lu, "got/") ||
-		strings.Contains(lu, "php/") ||
-		strings.Contains(lu, "ruby") ||
-		strings.Contains(lu, "dart/") ||
-		strings.Contains(lu, "winhttp") ||
-		strings.Contains(lu, "cfnetwork") ||
-		strings.Contains(lu, "nsurlsession") ||
-		strings.Contains(lu, "postmanruntime") ||
-		strings.Contains(lu, "httpie") ||
-		strings.Contains(lu, "buildkit/") ||
-		strings.Contains(lu, "docker/") ||
-		strings.Contains(lu, "git/") ||
-		strings.Contains(lu, "urllib")
-}
-
-func isBareNonBrowserUALower(lu string) bool {
-	if lu == "" {
-		return false
-	}
-	if strings.Contains(lu, "mozilla/") ||
-		strings.Contains(lu, "opera/") ||
-		strings.Contains(lu, "applewebkit") ||
-		strings.Contains(lu, "gecko/") ||
-		strings.Contains(lu, "presto/") ||
-		strings.Contains(lu, "trident/") ||
-		strings.Contains(lu, "msie ") ||
-		strings.Contains(lu, "chrome/") ||
-		strings.Contains(lu, "firefox/") ||
-		strings.Contains(lu, "safari/") ||
-		strings.Contains(lu, "android") ||
-		strings.Contains(lu, "iphone") ||
-		strings.Contains(lu, "ipad") ||
-		strings.Contains(lu, "dalvik/") ||
-		strings.Contains(lu, "windows") ||
-		strings.Contains(lu, "macintosh") ||
-		strings.Contains(lu, "mac os x") ||
-		strings.Contains(lu, "x11;") ||
-		strings.Contains(lu, "amigaos") ||
-		strings.Contains(lu, "beos") ||
-		strings.Contains(lu, "os/2") ||
-		strings.Contains(lu, "sunos") ||
-		strings.Contains(lu, "freebsd") ||
-		strings.Contains(lu, "lynx/") ||
-		strings.Contains(lu, "links") ||
-		strings.Contains(lu, "w3m/") ||
-		strings.Contains(lu, "konqueror") {
-		return false
-	}
-	return true
-}
-
-func isFirefoxUALower(lu string) bool {
-	return strings.Contains(lu, "firefox/") || strings.Contains(lu, "fxios/")
-}
-
-func isEdgeUALower(lu string) bool {
-	return strings.Contains(lu, "edg/") || strings.Contains(lu, "edge/") ||
-		strings.Contains(lu, "edga/") || strings.Contains(lu, "edgios/")
-}
-
-func isChromeUALower(lu string) bool {
-	if isEdgeUALower(lu) {
-		return false
-	}
-	return strings.Contains(lu, "chrome/") || strings.Contains(lu, "chromium/") ||
-		strings.Contains(lu, "crios/")
-}
-
-func isSafariUALower(lu string) bool {
-	if !strings.Contains(lu, "safari/") {
-		return false
-	}
-	if strings.Contains(lu, "chrome/") || strings.Contains(lu, "chromium/") ||
-		strings.Contains(lu, "crios/") || strings.Contains(lu, "headlesschrome/") ||
-		strings.Contains(lu, "edg/") || strings.Contains(lu, "edge/") ||
-		strings.Contains(lu, "edga/") || strings.Contains(lu, "edgios/") ||
-		strings.Contains(lu, "firefox/") || strings.Contains(lu, "fxios/") ||
-		strings.Contains(lu, "opr/") || strings.Contains(lu, "opera/") ||
-		strings.Contains(lu, "samsungbrowser/") || strings.Contains(lu, "ucbrowser/") {
-		return false
-	}
-	return true
-}
-
-func isWebViewUALower(lu string) bool {
-	return strings.Contains(lu, "; wv)") ||
-		strings.Contains(lu, "webview") ||
-		strings.Contains(lu, "micromessenger") ||
-		strings.Contains(lu, "fban/") ||
-		strings.Contains(lu, "fbav/") ||
-		strings.Contains(lu, "instagram") ||
-		strings.Contains(lu, "bytedancewebview")
 }
 
 func hasEncodingToken(ae, token string) bool {

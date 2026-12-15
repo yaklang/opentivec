@@ -36,6 +36,19 @@ type UATraits struct {
 
 // ParseUA extracts normalized client family, OS, and bot/browser flags from ua.
 func ParseUA(ua string) UATraits {
+	t := ParseUAFlags(ua)
+	if t.Raw == "" {
+		return t
+	}
+	fullLower := strings.ToLower(t.Raw)
+	t.BrowserFamily, t.BrowserMajor = parseBrowserFamilyVersion(fullLower)
+	t.OSFamily, t.OSMajor, t.Mobile = parseOSFamily(fullLower)
+	return t
+}
+
+// ParseUAFlags extracts the bot, browser, and OS flags of ua without family/version parsing.
+// It performs no heap allocations, so hot paths such as vector extraction can call it per request.
+func ParseUAFlags(ua string) UATraits {
 	ua = strings.TrimSpace(ua)
 	if ua == "" {
 		return UATraits{}
@@ -81,10 +94,6 @@ func ParseUA(ua string) UATraits {
 	t.OSLinux = !t.OSAndroid && (strings.Contains(lu, "linux") || strings.Contains(lu, "x11;") ||
 		strings.Contains(lu, "freebsd") || strings.Contains(lu, "openbsd") || strings.Contains(lu, "sunos"))
 	t.IsMobile = t.OSAndroid || t.OSiOS || t.BrowserWebView || strings.Contains(lu, "mobile")
-
-	fullLower := strings.ToLower(ua)
-	t.BrowserFamily, t.BrowserMajor = parseBrowserFamilyVersion(fullLower)
-	t.OSFamily, t.OSMajor, t.Mobile = parseOSFamily(fullLower)
 	return t
 }
 
