@@ -48,44 +48,7 @@ func cloneFingerprintProfile(p *fingerprint.Profile) *fingerprint.Profile {
 }
 
 func normalizeEngineProfile(p *fingerprint.Profile) *fingerprint.Profile {
-	if p == nil {
-		return fingerprint.DefaultBrowserProfile()
-	}
-	def := fingerprint.DefaultBrowserProfile()
-	out := *p
-	if len(out.Weights) == 0 {
-		out.Weights = make(map[string]int, len(def.Weights))
-		for k, v := range def.Weights {
-			out.Weights[k] = v
-		}
-	} else {
-		clean := make(map[string]int, len(out.Weights))
-		for k, v := range out.Weights {
-			if v > 0 {
-				clean[k] = v
-			}
-		}
-		out.Weights = clean
-	}
-	if out.SameThreshold <= 0 {
-		out.SameThreshold = def.SameThreshold
-	}
-	if out.StableWeight <= 0 {
-		out.StableWeight = def.StableWeight
-	}
-	if out.MinStableEqual <= 0 {
-		out.MinStableEqual = def.MinStableEqual
-	}
-	if out.MinCommon <= 0 {
-		out.MinCommon = def.MinCommon
-	}
-	if out.ChurnThreshold <= 0 {
-		out.ChurnThreshold = def.ChurnThreshold
-	}
-	if out.FeatureHexChars <= 0 {
-		out.FeatureHexChars = def.FeatureHexChars
-	}
-	return &out
+	return infer.NormalizeProfile(p)
 }
 
 // ModelSnapshot is an immutable, point-in-time bundle of read-only inference models owned by Engine.

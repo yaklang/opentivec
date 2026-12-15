@@ -19,8 +19,8 @@ Instead of relying solely on IP addresses (which break under NAT/CGNAT and are t
 
 ```bash
 # Zero-dependency core module (engine, collect, collect/web, vec, infer, train, adaptive,
-# telemetry, fingerprint, middleware, store/memory). The browser SDK formerly in web/ now
-# lives in collect/web.
+# telemetry, fingerprint, middleware, store/memory). The browser SDK now lives in
+# collect/web (with web/ kept as a deprecated compatibility shim).
 go get github.com/yaklang/opentivec
 
 # Optional Redis backend (separate nested module so core users do not pull go-redis)
