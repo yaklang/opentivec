@@ -417,16 +417,13 @@ func (b *decisionBucket) add(ev telEvent, key, entityKey string, h uint64) (adde
 	return true, worst, true
 }
 
-func (b *decisionBucket) restoreItems(entries []ReservoirEntrySnapshot, onInsert func(key string)) {
+func (b *decisionBucket) restoreItems(entries []ReservoirEntrySnapshot, onInsert func(string, telEvent)) {
 	b.items = make([]reservoirItem, 0, len(entries))
 	b.heap = make([]int, 0, len(entries))
 	b.posInHeap = make([]int, 0, len(entries))
 	b.entityCounts = make(map[string]int)
 	for _, e := range entries {
-		k := e.Key
-		if k == "" {
-			k = telEventKey(e.Event)
-		}
+		k := e.eventKey()
 		slot := len(b.items)
 		b.items = append(b.items, reservoirItem{
 			ev:        cloneEventImmutable(e.Event),
@@ -442,7 +439,7 @@ func (b *decisionBucket) restoreItems(entries []ReservoirEntrySnapshot, onInsert
 		}
 		b.siftUp(slot)
 		if onInsert != nil {
-			onInsert(k)
+			onInsert(k, e.Event)
 		}
 	}
 }
@@ -522,7 +519,7 @@ func (r *decisionReservoir) bucketID(ts time.Time) int64 {
 
 // A bucket ID only has meaning at the width that produced it. Preserve the
 // original slot order and ordinals whenever they fit the current layout.
-func (r *decisionReservoir) restoreBuckets(saved []DecisionBucketSnapshot, retain func(string)) (rebinned bool) {
+func (r *decisionReservoir) restoreBuckets(saved []DecisionBucketSnapshot, retain func(string, telEvent)) (rebinned bool) {
 	rebinned = len(saved) > r.maxActiveBuckets || slices.ContainsFunc(saved, func(b DecisionBucketSnapshot) bool {
 		return len(b.Items) > r.bucketCap || slices.ContainsFunc(b.Items, func(it ReservoirEntrySnapshot) bool {
 			return r.bucketID(it.Event.Time) != b.ID
@@ -541,12 +538,12 @@ func (r *decisionReservoir) restoreBuckets(saved []DecisionBucketSnapshot, retai
 	// Only final survivors hold a reference after the resize.
 	for _, bs := range saved {
 		for _, item := range bs.Items {
-			r.add(cloneEventImmutable(item.Event), item.Key, nil)
+			r.add(cloneEventImmutable(item.Event), item.eventKey(), nil)
 		}
 	}
 	for _, b := range r.buckets {
 		for _, it := range b.items {
-			retain(it.key)
+			retain(it.key, it.ev)
 		}
 	}
 	return true

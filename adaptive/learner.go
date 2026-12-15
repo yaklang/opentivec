@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -95,7 +96,9 @@ type Config struct {
 
 	// TrainInterval optionally runs periodic background Step ticks when > 0.
 	TrainInterval time.Duration
-	// OnPublishMatcher and OnPublishRisk receive newly admitted models in standalone worker mode.
+	// OnPublishMatcher and OnPublishRisk run before committing admitted models.
+	// Returning an error vetoes publication. An attached engine still checks
+	// the incumbent atomically after the callback.
 	OnPublishMatcher func(*infer.Matcher) error
 	OnPublishRisk    func(*infer.RiskScorer) error
 	// Now supplies the current clock (defaults to time.Now).
@@ -106,44 +109,6 @@ type normalizedConfig struct {
 	Config
 }
 
-func cloneBaseProfile(p *fingerprint.Profile) *fingerprint.Profile {
-	if p == nil {
-		return fingerprint.DefaultBrowserProfile()
-	}
-	def := fingerprint.DefaultBrowserProfile()
-	out := *p
-	if len(out.Weights) == 0 {
-		out.Weights = maps.Clone(def.Weights)
-	} else {
-		clean := make(map[string]int, len(out.Weights))
-		for k, v := range out.Weights {
-			if v > 0 {
-				clean[k] = v
-			}
-		}
-		out.Weights = clean
-	}
-	if out.SameThreshold <= 0 {
-		out.SameThreshold = def.SameThreshold
-	}
-	if out.StableWeight <= 0 {
-		out.StableWeight = def.StableWeight
-	}
-	if out.MinStableEqual <= 0 {
-		out.MinStableEqual = def.MinStableEqual
-	}
-	if out.MinCommon <= 0 {
-		out.MinCommon = def.MinCommon
-	}
-	if out.ChurnThreshold <= 0 {
-		out.ChurnThreshold = def.ChurnThreshold
-	}
-	if out.FeatureHexChars <= 0 {
-		out.FeatureHexChars = def.FeatureHexChars
-	}
-	return &out
-}
-
 func normalizeConfig(overrideProfile *fingerprint.Profile, cfg Config) normalizedConfig {
 	prof := overrideProfile
 	if prof == nil {
@@ -152,7 +117,7 @@ func normalizeConfig(overrideProfile *fingerprint.Profile, cfg Config) normalize
 	if prof == nil && cfg.BaseMatcher != nil {
 		prof = cfg.BaseMatcher.Profile()
 	}
-	cfg.BaseProfile = cloneBaseProfile(prof)
+	cfg.BaseProfile = infer.NormalizeProfile(prof)
 
 	if cfg.TrainWindow <= 0 {
 		cfg.TrainWindow = defaultTrainWindow
@@ -187,13 +152,13 @@ func normalizeConfig(overrideProfile *fingerprint.Profile, cfg Config) normalize
 	if cfg.MaxObservationsPerDevice <= 0 {
 		cfg.MaxObservationsPerDevice = train.DefaultMaxObservationsPerDevice
 	}
-	if cfg.MaxEntityPositiveWeight <= 0 {
+	if !(cfg.MaxEntityPositiveWeight > 0 && cfg.MaxEntityPositiveWeight <= math.MaxFloat64) {
 		cfg.MaxEntityPositiveWeight = train.DefaultMaxEntityWeight
 	}
-	if cfg.MaxEntityCleanWeight <= 0 {
+	if !(cfg.MaxEntityCleanWeight > 0 && cfg.MaxEntityCleanWeight <= math.MaxFloat64) {
 		cfg.MaxEntityCleanWeight = train.DefaultMaxEntityWeight
 	}
-	if cfg.ValidationRatio <= 0 || cfg.ValidationRatio >= 0.8 {
+	if !(cfg.ValidationRatio > 0 && cfg.ValidationRatio < 0.8) {
 		cfg.ValidationRatio = train.DefaultValidationRatio
 	}
 	if cfg.SplitSeed == 0 {
@@ -211,7 +176,7 @@ func normalizeConfig(overrideProfile *fingerprint.Profile, cfg Config) normalize
 	if cfg.MinValHardNegatives <= 0 {
 		cfg.MinValHardNegatives = defaultMinValHardNeg
 	}
-	if cfg.MinPositiveRecall <= 0 || cfg.MinPositiveRecall > 1 {
+	if !(cfg.MinPositiveRecall > 0 && cfg.MinPositiveRecall <= 1) {
 		cfg.MinPositiveRecall = defaultMinPosRecall
 	}
 	if cfg.MinTrainRiskPositives <= 0 {
@@ -489,7 +454,7 @@ func (l *Learner) AttachEngine(engine *opentivec.Engine) error {
 
 	cs := telemetry.NewChannelSink(telemetry.ChannelConfig{
 		Target:             l,
-		OnDrop:             l.window.recordChannelDrop,
+		OnDrop:             l.window.channelDropHandler(),
 		BufferSize:         l.cfg.ChannelBufferSize,
 		FeedbackBufferSize: l.cfg.FeedbackBufferSize,
 	})
@@ -636,7 +601,7 @@ func (l *Learner) riskDatasetOptionsLocked(now time.Time) train.RiskDatasetOptio
 		BanLosses:               l.window.banLosses.export(),
 		LiftLosses:              l.window.liftLosses.export(),
 		ScopedTriggerLosses:     l.window.scopedTriggerLosses.export(),
-		ScopedCandidateLosses:   l.window.scopedCandidateLosses.export(),
+		ScopedCandidateLosses:   l.window.appendRotationLosses(l.window.scopedCandidateLosses.export()),
 		MaxEntityCleanWeight:    l.cfg.MaxEntityCleanWeight,
 	}
 }
@@ -778,12 +743,12 @@ func (l *Learner) Step(now time.Time) StepReport {
 	l.stats.LastRiskReason = rOut.summary.Gate.Reason
 	if mOut.summary.Published {
 		l.stats.MatcherPublished++
-	} else {
+	} else if !mOut.summary.Gate.Admitted || mOut.summary.Error != "" {
 		l.stats.MatcherRejected++
 	}
 	if rOut.summary.Published {
 		l.stats.RiskPublished++
-	} else {
+	} else if !rOut.summary.Gate.Admitted || rOut.summary.Error != "" {
 		l.stats.RiskRejected++
 	}
 	if mOut.summary.Error != "" || rOut.summary.Error != "" {
@@ -800,6 +765,11 @@ func (l *Learner) Step(now time.Time) StepReport {
 
 func (l *Learner) publishMatcher(eng *opentivec.Engine, expectedDigest string, next *infer.Matcher) error {
 	if eng != nil {
+		if l.cfg.OnPublishMatcher != nil {
+			if err := l.cfg.OnPublishMatcher(next); err != nil {
+				return err
+			}
+		}
 		if _, err := eng.CompareAndSwapMatcher(expectedDigest, next); err != nil {
 			if errors.Is(err, opentivec.ErrModelBlocked) {
 				l.BlockModelDigest(next.Digest())
@@ -810,9 +780,6 @@ func (l *Learner) publishMatcher(eng *opentivec.Engine, expectedDigest string, n
 		l.activeMatcher.Store(next)
 		l.hasExplicitMatcher = true
 		l.mu.Unlock()
-		if l.cfg.OnPublishMatcher != nil {
-			return l.cfg.OnPublishMatcher(next)
-		}
 		return nil
 	}
 
@@ -850,6 +817,11 @@ func (l *Learner) publishMatcher(eng *opentivec.Engine, expectedDigest string, n
 
 func (l *Learner) publishRisk(eng *opentivec.Engine, expectedDigest string, next *infer.RiskScorer) error {
 	if eng != nil {
+		if l.cfg.OnPublishRisk != nil {
+			if err := l.cfg.OnPublishRisk(next); err != nil {
+				return err
+			}
+		}
 		if _, err := eng.CompareAndSwapRiskScorer(expectedDigest, next); err != nil {
 			if errors.Is(err, opentivec.ErrModelBlocked) {
 				l.BlockModelDigest(next.Digest())
@@ -860,9 +832,6 @@ func (l *Learner) publishRisk(eng *opentivec.Engine, expectedDigest string, next
 		l.activeRisk.Store(next)
 		l.hasExplicitRisk = true
 		l.mu.Unlock()
-		if l.cfg.OnPublishRisk != nil {
-			return l.cfg.OnPublishRisk(next)
-		}
 		return nil
 	}
 

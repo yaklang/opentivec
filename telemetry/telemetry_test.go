@@ -284,3 +284,43 @@ func TestChannelSinkPriorityNonBlockingDropAndLossIntervals(t *testing.T) {
 		t.Fatal("expected distinct recovery tokens to produce different EventKeys")
 	}
 }
+
+func TestChannelConcurrentDropCountersAndRanges(t *testing.T) {
+	cs := NewChannelSink(ChannelConfig{MaxLossRanges: 2})
+	if err := cs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(1800000000, 0)
+	var wg sync.WaitGroup
+	for _, kind := range channelKinds {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 100 {
+				cs.Emit(t.Context(), Event{Kind: kind, Time: at.Add(time.Duration(i) * time.Second)})
+				if i%10 == 0 {
+					cs.Stats()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	got := cs.Stats()
+	for _, kind := range channelKinds {
+		if got.EmittedByKind[kind] != 100 || got.DroppedByKind[kind] != 100 {
+			t.Fatalf("bad counts for %s: %+v", kind, got)
+		}
+	}
+	for _, spans := range [][]TimeRange{got.FeedbackLosses, got.ObservationLosses} {
+		if len(spans) != 1 || !spans[0].Start.Equal(at) || !spans[0].End.Equal(at.Add(99*time.Second)) {
+			t.Fatalf("lost concurrent timestamps: %v", spans)
+		}
+	}
+	for _, d := range []time.Duration{time.Hour, -time.Hour, 2 * time.Hour} {
+		cs.Emit(t.Context(), Event{Kind: KindDecision, Time: at.Add(d)})
+	}
+	spans := cs.Stats().ObservationLosses
+	if len(spans) != 2 || !spans[1].Start.Equal(at.Add(-time.Hour)) || !spans[1].End.Equal(at.Add(2*time.Hour)) {
+		t.Fatalf("bounded tail forgot a loss: %v", spans)
+	}
+}

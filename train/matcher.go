@@ -63,25 +63,19 @@ func TrainMatcher(ds *Dataset, cfg MatcherTrainConfig) (*MatcherTrainReport, err
 	if ds == nil {
 		return nil, errors.New("train: nil dataset")
 	}
-	prof := normalizeBaseProfile(cfg.Profile)
+	prof := infer.NormalizeProfile(cfg.Profile)
 	epochs := cfg.Epochs
 	if epochs <= 0 {
 		epochs = defaultEpochs
 	}
-	lr := cfg.LearningRate
-	if lr <= 0 {
-		lr = defaultLearningRate
-	}
-	l2 := cfg.L2
-	if l2 <= 0 {
-		l2 = defaultL2
-	}
+	lr := positiveOr(cfg.LearningRate, defaultLearningRate)
+	l2 := positiveOr(cfg.L2, defaultL2)
 	threshold := cfg.Threshold
-	if threshold <= 0 || threshold >= 1 {
+	if !(threshold > 0 && threshold < 1) {
 		threshold = defaultThreshold
 	}
 	churnThreshold := cfg.ChurnThreshold
-	if churnThreshold <= 0 || churnThreshold >= 1 {
+	if !(churnThreshold > 0 && churnThreshold < 1) {
 		churnThreshold = defaultChurnThreshold
 	}
 	minPos := cfg.MinPositives
@@ -93,7 +87,7 @@ func TrainMatcher(ds *Dataset, cfg MatcherTrainConfig) (*MatcherTrainReport, err
 		minHardNeg = defaultMinHardNegatives
 	}
 	minRecall := cfg.MinPositiveRecall
-	if minRecall <= 0 || minRecall > 1 {
+	if !(minRecall > 0 && minRecall <= 1) {
 		minRecall = defaultMinPositiveRecall
 	}
 
@@ -139,10 +133,10 @@ func TrainMatcher(ds *Dataset, cfg MatcherTrainConfig) (*MatcherTrainReport, err
 		if common == 0 {
 			continue
 		}
-		w := s.Weight
-		if w <= 0 {
-			w = 1.0
+		if !finite(s.Label) {
+			return nil, errors.New("train: non-finite matcher label")
 		}
+		w := positiveOr(s.Weight, 1.0)
 		encoded = append(encoded, encodedSample{
 			x:      x,
 			label:  s.Label,
@@ -164,6 +158,9 @@ func TrainMatcher(ds *Dataset, cfg MatcherTrainConfig) (*MatcherTrainReport, err
 	var anchorB float64
 	hasAnchor := cfg.Anchor != nil && cfg.Anchor.Learned
 	if hasAnchor {
+		if !finiteParameters(cfg.Anchor.Bias, cfg.Anchor.Weights[:]) {
+			return nil, errors.New("train: non-finite matcher anchor")
+		}
 		anchorW = cfg.Anchor.Weights
 		anchorB = cfg.Anchor.Bias
 	}

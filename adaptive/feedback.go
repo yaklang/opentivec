@@ -16,10 +16,6 @@ type (
 	riskEntLink  = train.RiskEntityLink
 )
 
-func telEventKey(ev telEvent) string {
-	return telemetry.EventKey(ev)
-}
-
 // MatcherStepSummary reports one rolling Matcher training and holdout gate evaluation cycle.
 type MatcherStepSummary struct {
 	TrainPositives     int               `json:"train_positives"`

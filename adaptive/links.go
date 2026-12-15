@@ -100,6 +100,7 @@ func (t *identityLinkTable) removeElemFromTuple(tuple string, target *list.Eleme
 			kept = append(kept, e)
 		}
 	}
+	clear(elems[len(kept):])
 	if len(kept) == 0 {
 		delete(t.byTuple, tuple)
 	} else {

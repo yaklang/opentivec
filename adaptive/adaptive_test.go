@@ -561,6 +561,45 @@ func TestOnlineAndOfflineReplayProduceIdenticalSamplesAndPredictions(t *testing.
 			stepRep.Matcher, stepRep.Risk)
 	}
 
+	t.Run("attached callback veto and convergence", func(t *testing.T) {
+		eng, err := opentivec.NewEngine(opentivec.Config{Secret: "test", Store: memory.New()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		veto := errors.New("publish failed")
+		var calls int
+		attached := cfg
+		attached.OnPublishMatcher = func(*infer.Matcher) error { calls++; return veto }
+		attached.OnPublishRisk = func(*infer.RiskScorer) error { calls++; return veto }
+		l, err := adaptive.Attach(eng, attached)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		for _, ev := range stream {
+			l.Ingest(ev, "")
+		}
+		before := eng.Models()
+		failed := l.Step(evalNow)
+		if failed.Matcher.Error == "" || failed.Risk.Error == "" || failed.Matcher.Published || failed.Risk.Published ||
+			eng.Models().Generation != before.Generation || l.Matcher().Learned() || l.RiskScorer().Learned() {
+			t.Fatalf("callback failure changed serving models: %+v", failed)
+		}
+		veto = nil
+		if retry := l.Step(evalNow); !retry.Matcher.Published || !retry.Risk.Published {
+			t.Fatalf("retry failed: %+v", retry)
+		}
+		stats := l.Stats()
+		repeat := l.Step(evalNow)
+		after := l.Stats()
+		if calls != 4 || repeat.Matcher.Published || repeat.Risk.Published ||
+			!repeat.Matcher.Gate.Admitted || !repeat.Risk.Gate.Admitted ||
+			after.MatcherRejected != stats.MatcherRejected || after.RiskRejected != stats.RiskRejected ||
+			after.MatcherPublished != 1 || after.RiskPublished != 1 || after.PublishErrors != 1 {
+			t.Fatalf("converged step changed publication counts: %+v, %+v", repeat, after)
+		}
+	})
+
 	// Path B: Offline train pipeline over the identical window-scoped event slice.
 	fullMDS := train.BuildDataset(stream, adaptive.DatasetOptionsForConfig(baseProfile, cfg))
 	offMTrain, offMVal := train.SplitDatasetByEntity(fullMDS, cfg.ValidationRatio, cfg.SplitSeed)

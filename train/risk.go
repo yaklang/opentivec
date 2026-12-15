@@ -6,8 +6,8 @@ import (
 	"errors"
 	"hash/fnv"
 	"io"
-	"math"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -595,10 +595,7 @@ func BuildRiskDataset(events []telemetry.Event, opts RiskDatasetOptions) *RiskDa
 	if quarantineWin <= 0 {
 		quarantineWin = defaultRiskQuarantineWindow
 	}
-	liftWeight := opts.FalsePositiveLiftWeight
-	if liftWeight <= 0 {
-		liftWeight = defaultRiskLiftWeight
-	}
+	liftWeight := positiveOr(opts.FalsePositiveLiftWeight, defaultRiskLiftWeight)
 	var positiveCutoff, decisionCutoff, linkCutoff time.Time
 	if !opts.ReferenceTime.IsZero() {
 		if opts.PositiveWindow > 0 {
@@ -1003,18 +1000,23 @@ func EvaluateRiskScorer(ds *RiskDataset, scorer *infer.RiskScorer) RiskEvalMetri
 	}
 	m.ScoreGap = m.MeanPositive - m.MeanNegative
 	if len(posScores) > 0 && len(negScores) > 0 {
+		// Count strictly lower and tied negative ranks with two monotone
+		// cursors, preserving the pairwise scorer's 1e-12 tie tolerance.
+		slices.Sort(posScores)
+		slices.Sort(negScores)
+		var lower, upper int
 		var wins float64
-		totalPairs := float64(len(posScores) * len(negScores))
 		for _, ps := range posScores {
-			for _, ns := range negScores {
-				if ps > ns+1e-12 {
-					wins += 1.0
-				} else if math.Abs(ps-ns) <= 1e-12 {
-					wins += 0.5
-				}
+			for lower < len(negScores) && ps-negScores[lower] > 1e-12 {
+				lower++
 			}
+			upper = max(upper, lower)
+			for upper < len(negScores) && negScores[upper]-ps <= 1e-12 {
+				upper++
+			}
+			wins += float64(lower) + 0.5*float64(upper-lower)
 		}
-		m.AUC = wins / totalPairs
+		m.AUC = wins / (float64(len(posScores)) * float64(len(negScores)))
 	}
 	return m
 }
@@ -1030,14 +1032,8 @@ func TrainRisk(ds *RiskDataset, cfg RiskTrainConfig) (*RiskTrainReport, error) {
 	if epochs <= 0 {
 		epochs = defaultRiskEpochs
 	}
-	lr := cfg.LearningRate
-	if lr <= 0 {
-		lr = defaultRiskLR
-	}
-	l2 := cfg.L2
-	if l2 <= 0 {
-		l2 = defaultRiskL2
-	}
+	lr := positiveOr(cfg.LearningRate, defaultRiskLR)
+	l2 := positiveOr(cfg.L2, defaultRiskL2)
 	minPos := cfg.MinPositives
 	if minPos <= 0 {
 		minPos = defaultRiskMinPositives
@@ -1087,10 +1083,10 @@ func TrainRisk(ds *RiskDataset, cfg RiskTrainConfig) (*RiskTrainReport, error) {
 	encoded := make([]riskEnc, 0, len(ds.Samples))
 	var posW, negW float64
 	for _, s := range ds.Samples {
-		w := s.Weight
-		if w <= 0 {
-			w = 1.0
+		if !finite(s.Label) {
+			return nil, errors.New("train: non-finite risk label")
 		}
+		w := positiveOr(s.Weight, 1.0)
 		encoded = append(encoded, riskEnc{
 			x:      infer.EncodeRiskVector(s.Input),
 			label:  s.Label,
@@ -1105,6 +1101,9 @@ func TrainRisk(ds *RiskDataset, cfg RiskTrainConfig) (*RiskTrainReport, error) {
 
 	priorW, priorB := infer.DefaultRiskPriors()
 	if cfg.Anchor != nil && cfg.Anchor.Learned {
+		if !finiteParameters(cfg.Anchor.Bias, cfg.Anchor.Weights[:]) {
+			return nil, errors.New("train: non-finite risk anchor")
+		}
 		for d := range infer.RiskDim {
 			priorW[d] = clampFloat(cfg.Anchor.Weights[d], 0, defaultRiskWeightClip)
 		}

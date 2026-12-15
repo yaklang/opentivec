@@ -5,7 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"maps"
+	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -83,17 +84,30 @@ type ChannelStats struct {
 	ObservationLosses   []TimeRange          `json:"observation_losses,omitempty"`
 }
 
+var channelKinds = [...]EventKind{KindFinger, KindRecover, KindTwinSplit, KindDecision, KindBan, KindLift}
+
+type kindCounters [len(channelKinds)]atomic.Uint64
+
+func (c *kindCounters) snapshot() map[EventKind]uint64 {
+	out := make(map[EventKind]uint64, len(c))
+	for i, kind := range channelKinds {
+		if n := c[i].Load(); n != 0 {
+			out[kind] = n
+		}
+	}
+	return out
+}
+
 // ChannelSink is a non-blocking, bounded asynchronous Sink that prioritizes supervision feedback
 // ahead of background observations and records explicit drop time intervals under backpressure.
 type ChannelSink struct {
-	target        Sink
-	onDrop        func(Event)
-	feedbackCh    chan Event
-	obsCh         chan Event
-	flushCh       chan chan struct{}
-	stopCh        chan struct{}
-	doneCh        chan struct{}
-	maxLossRanges int
+	target     Sink
+	onDrop     func(Event)
+	feedbackCh chan Event
+	obsCh      chan Event
+	flushCh    chan chan struct{}
+	stopCh     chan struct{}
+	doneCh     chan struct{}
 
 	emitted             atomic.Uint64
 	delivered           atomic.Uint64
@@ -101,12 +115,12 @@ type ChannelSink struct {
 	droppedFeedback     atomic.Uint64
 	droppedObservations atomic.Uint64
 
-	mu                sync.Mutex
+	mu                sync.RWMutex
 	closed            bool
-	emittedByKind     map[EventKind]uint64
-	droppedByKind     map[EventKind]uint64
-	feedbackLosses    []TimeRange
-	observationLosses []TimeRange
+	emittedByKind     kindCounters
+	droppedByKind     kindCounters
+	feedbackLosses    *lossLog
+	observationLosses *lossLog
 }
 
 // NewChannelSink creates and starts a background-draining ChannelSink.
@@ -125,16 +139,15 @@ func NewChannelSink(cfg ChannelConfig) *ChannelSink {
 	}
 
 	cs := &ChannelSink{
-		target:        cfg.Target,
-		onDrop:        cfg.OnDrop,
-		feedbackCh:    make(chan Event, fbCap),
-		obsCh:         make(chan Event, obsCap),
-		flushCh:       make(chan chan struct{}),
-		stopCh:        make(chan struct{}),
-		doneCh:        make(chan struct{}),
-		maxLossRanges: maxRanges,
-		emittedByKind: make(map[EventKind]uint64, 6),
-		droppedByKind: make(map[EventKind]uint64, 6),
+		target:            cfg.Target,
+		onDrop:            cfg.OnDrop,
+		feedbackCh:        make(chan Event, fbCap),
+		obsCh:             make(chan Event, obsCap),
+		flushCh:           make(chan chan struct{}),
+		stopCh:            make(chan struct{}),
+		doneCh:            make(chan struct{}),
+		feedbackLosses:    newLossLog(maxRanges),
+		observationLosses: newLossLog(maxRanges),
 	}
 	go cs.loop()
 	return cs
@@ -142,6 +155,7 @@ func NewChannelSink(cfg ChannelConfig) *ChannelSink {
 
 // Emit enqueues ev without blocking. If the lane buffer is full (or the sink is closed),
 // ev is discarded immediately and its timestamp is recorded in the lane's loss interval list.
+// Event payloads must remain immutable after Emit, including on backpressure.
 func (cs *ChannelSink) Emit(_ context.Context, ev Event) {
 	if cs == nil {
 		return
@@ -154,72 +168,94 @@ func (cs *ChannelSink) Emit(_ context.Context, ev Event) {
 	if isFeedback {
 		lane = cs.feedbackCh
 	}
-	// Serialize the nonblocking send with the start of Close's final drain.
 	cs.emitted.Add(1)
-	cs.mu.Lock()
-	cs.emittedByKind[ev.Kind]++
+	idx := slices.Index(channelKinds[:], ev.Kind)
+	if idx >= 0 {
+		cs.emittedByKind[idx].Add(1)
+	}
+	// Exclude Close's final drain without serializing producers.
+	cs.mu.RLock()
 	if !cs.closed {
 		select {
 		case lane <- ev:
-			cs.mu.Unlock()
+			cs.mu.RUnlock()
 			return
 		default:
 		}
 	}
-	cs.mu.Unlock()
-	cs.recordDrop(ev, isFeedback)
-}
-
-func (cs *ChannelSink) recordDrop(ev Event, isFeedback bool) {
+	cs.mu.RUnlock()
+	if idx >= 0 {
+		cs.droppedByKind[idx].Add(1)
+	}
 	if cs.onDrop != nil {
 		cs.onDrop(ev)
-	}
-	cs.dropped.Add(1)
-	if isFeedback {
-		cs.droppedFeedback.Add(1)
-	} else {
-		cs.droppedObservations.Add(1)
 	}
 	ts := ev.Time
 	if ts.IsZero() {
 		ts = time.Now().UTC()
 	}
-
-	cs.mu.Lock()
-	cs.droppedByKind[ev.Kind]++
+	cs.dropped.Add(1)
 	if isFeedback {
-		cs.feedbackLosses = mergeLossRange(cs.feedbackLosses, ts, cs.maxLossRanges)
+		cs.droppedFeedback.Add(1)
+		cs.feedbackLosses.record(ts)
 	} else {
-		cs.observationLosses = mergeLossRange(cs.observationLosses, ts, cs.maxLossRanges)
+		cs.droppedObservations.Add(1)
+		cs.observationLosses.record(ts)
 	}
-	cs.mu.Unlock()
 }
 
-func mergeLossRange(ranges []TimeRange, ts time.Time, maxRanges int) []TimeRange {
-	if len(ranges) == 0 {
-		return []TimeRange{{Start: ts, End: ts}}
+// Slots are append-only. A writer that races with opening a new interval
+// can safely finish widening the previous one. The final slot absorbs overflow.
+type lossLog struct {
+	last  atomic.Int64
+	slots []lossRange
+}
+
+type lossRange struct {
+	start, end atomic.Int64
+}
+
+func newLossLog(limit int) *lossLog {
+	l := &lossLog{slots: make([]lossRange, limit)}
+	for i := range l.slots {
+		l.slots[i].start.Store(math.MaxInt64)
+		l.slots[i].end.Store(math.MinInt64)
 	}
-	last := &ranges[len(ranges)-1]
-	if !ts.Before(last.Start.Add(-lossMergeSlack)) && !ts.After(last.End.Add(lossMergeSlack)) {
-		if ts.Before(last.Start) {
-			last.Start = ts
+	return l
+}
+
+func (l *lossLog) record(ts time.Time) {
+	ns := ts.UnixNano()
+	for {
+		i := l.last.Load()
+		r := &l.slots[i]
+		start, end := r.start.Load(), r.end.Load()
+		if start <= end && i+1 < int64(len(l.slots)) &&
+			(ts.Before(time.Unix(0, start).Add(-lossMergeSlack)) || ts.After(time.Unix(0, end).Add(lossMergeSlack))) {
+			l.last.CompareAndSwap(i, i+1)
+			continue
 		}
-		if ts.After(last.End) {
-			last.End = ts
+		for ns < start && !r.start.CompareAndSwap(start, ns) {
+			start = r.start.Load()
 		}
-		return ranges
+		for ns > end && !r.end.CompareAndSwap(end, ns) {
+			end = r.end.Load()
+		}
+		return
 	}
-	if len(ranges) >= maxRanges {
-		// Merge into the tail span when capacity is reached so no loss timestamp is ever forgotten.
-		if ts.Before(last.Start) {
-			last.Start = ts
+}
+
+func (l *lossLog) snapshot() []TimeRange {
+	n := l.last.Load() + 1
+	out := make([]TimeRange, 0, n)
+	for i := range n {
+		r := &l.slots[i]
+		start, end := r.start.Load(), r.end.Load()
+		if start <= end {
+			out = append(out, TimeRange{Start: time.Unix(0, start).UTC(), End: time.Unix(0, end).UTC()})
 		}
-		if ts.After(last.End) {
-			last.End = ts
-		}
-		return ranges
 	}
-	return append(ranges, TimeRange{Start: ts, End: ts})
+	return out
 }
 
 func (cs *ChannelSink) deliver(ctx context.Context, ev Event) {
@@ -320,24 +356,15 @@ func (cs *ChannelSink) Stats() ChannelStats {
 	if cs == nil {
 		return ChannelStats{}
 	}
-	cs.mu.Lock()
-	ebk := maps.Clone(cs.emittedByKind)
-	dbk := maps.Clone(cs.droppedByKind)
-	fbLosses := make([]TimeRange, len(cs.feedbackLosses))
-	copy(fbLosses, cs.feedbackLosses)
-	obsLosses := make([]TimeRange, len(cs.observationLosses))
-	copy(obsLosses, cs.observationLosses)
-	cs.mu.Unlock()
-
 	return ChannelStats{
 		Emitted:             cs.emitted.Load(),
 		Delivered:           cs.delivered.Load(),
 		Dropped:             cs.dropped.Load(),
 		DroppedFeedback:     cs.droppedFeedback.Load(),
 		DroppedObservations: cs.droppedObservations.Load(),
-		EmittedByKind:       ebk,
-		DroppedByKind:       dbk,
-		FeedbackLosses:      fbLosses,
-		ObservationLosses:   obsLosses,
+		EmittedByKind:       cs.emittedByKind.snapshot(),
+		DroppedByKind:       cs.droppedByKind.snapshot(),
+		FeedbackLosses:      cs.feedbackLosses.snapshot(),
+		ObservationLosses:   cs.observationLosses.snapshot(),
 	}
 }

@@ -1,11 +1,11 @@
 package train
 
 import (
-	"maps"
 	"math"
 	"slices"
 
 	"github.com/yaklang/opentivec/fingerprint"
+	"github.com/yaklang/opentivec/infer"
 )
 
 const (
@@ -33,15 +33,12 @@ type FeatureReport struct {
 // CalibrateFeatureWeights estimates per-feature same-device stability and fleet-wide
 // normalized Shannon entropy from ds, smoothly blending with BaseProfile prior weights.
 func CalibrateFeatureWeights(ds *Dataset, cfg WeightConfig) (map[string]float64, map[string]FeatureReport) {
-	base := normalizeBaseProfile(cfg.BaseProfile)
+	base := infer.NormalizeProfile(cfg.BaseProfile)
 	minSamples := cfg.MinSamples
 	if minSamples <= 0 {
 		minSamples = defaultMinWeightSamples
 	}
-	minWeight := cfg.MinWeight
-	if minWeight <= 0 {
-		minWeight = defaultMinFeatureWeight
-	}
+	minWeight := positiveOr(cfg.MinWeight, defaultMinFeatureWeight)
 
 	maxBase := 1.0
 	for _, w := range base.Weights {
@@ -154,50 +151,24 @@ func exactNormalizedEntropy(counts map[string]int, total int) float64 {
 	return clampFloat(h/hMax, 0, 1)
 }
 
-func normalizeBaseProfile(p *fingerprint.Profile) *fingerprint.Profile {
-	def := fingerprint.DefaultBrowserProfile()
-	if p == nil {
-		return def
+func finite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func finiteParameters(bias float64, weights []float64) bool {
+	return finite(bias) && !slices.ContainsFunc(weights, func(w float64) bool { return !finite(w) })
+}
+
+func positiveOr(v, fallback float64) float64 {
+	if v > 0 && finite(v) {
+		return v
 	}
-	out := *p
-	if len(out.Weights) == 0 {
-		out.Weights = maps.Clone(def.Weights)
-	} else {
-		clean := make(map[string]int, len(out.Weights))
-		for k, v := range out.Weights {
-			if v > 0 {
-				clean[k] = v
-			}
-		}
-		out.Weights = clean
-	}
-	if out.SameThreshold <= 0 {
-		out.SameThreshold = def.SameThreshold
-	}
-	if out.StableWeight <= 0 {
-		out.StableWeight = def.StableWeight
-	}
-	if out.MinStableEqual <= 0 {
-		out.MinStableEqual = def.MinStableEqual
-	}
-	if out.MinCommon <= 0 {
-		out.MinCommon = def.MinCommon
-	}
-	if out.ChurnThreshold <= 0 {
-		out.ChurnThreshold = def.ChurnThreshold
-	}
-	if out.FeatureHexChars <= 0 {
-		out.FeatureHexChars = def.FeatureHexChars
-	}
-	return &out
+	return fallback
 }
 
 func clampFloat(v, lo, hi float64) float64 {
-	if v < lo {
-		return lo
+	if math.IsNaN(v) {
+		v = 0
 	}
-	if v > hi {
-		return hi
-	}
-	return v
+	return min(hi, max(lo, v))
 }

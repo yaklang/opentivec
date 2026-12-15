@@ -139,6 +139,10 @@ func TestCLIRiskAndClassifierEndToEnd(t *testing.T) {
 	if code := run([]string{"classifier", "--data", clfDataFile, "--out", clfOutFile}, &cOut, &cErr); code != 0 {
 		t.Fatalf("otv-train classifier failed (%d): %s", code, cErr.String())
 	}
+	var counts map[string]any
+	if err := json.Unmarshal(cOut.Bytes(), &counts); err != nil || counts["training_samples"] != 12.0 || counts["validation_samples"] != 4.0 {
+		t.Fatalf("missing stratified classifier counts: %s (%v)", cOut.String(), err)
+	}
 	loadedClf, err := infer.LoadClassifier(clfOutFile)
 	if err != nil || !loadedClf.Learned() {
 		t.Fatalf("LoadClassifier: learned=%v err=%v", loadedClf != nil && loadedClf.Learned(), err)

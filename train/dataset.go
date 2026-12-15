@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/yaklang/opentivec/fingerprint"
+	"github.com/yaklang/opentivec/infer"
 	"github.com/yaklang/opentivec/telemetry"
 )
 
@@ -203,15 +204,12 @@ func cloneFeaturesOpt(f fingerprint.Features, readOnly bool) fingerprint.Feature
 // hard negatives, excludes active probation observations from positive/stability sequences,
 // and enforces optional per-device distinctiveness and sample-weight caps.
 func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
-	prof := normalizeBaseProfile(opts.Profile)
+	prof := infer.NormalizeProfile(opts.Profile)
 	probTTL := opts.ProbationTTL
 	if probTTL <= 0 {
 		probTTL = defaultProbationTTL
 	}
-	weakWeight := opts.WeakNegativeWeight
-	if weakWeight <= 0 {
-		weakWeight = 0.25
-	}
+	weakWeight := positiveOr(opts.WeakNegativeWeight, 0.25)
 
 	ordered, dups := CanonicalizeEvents(events)
 	ds := &Dataset{
@@ -539,6 +537,12 @@ func SplitDatasetByEntity(ds *Dataset, valRatio float64, seed uint64) (trainDS, 
 
 	trainObsCount := make(map[string]int)
 	valObsCount := make(map[string]int)
+	splitDevices := make(map[string]bool)
+	for _, tr := range ds.Trajectories {
+		if tr.Split {
+			splitDevices[tr.Owner+"\x00"+tr.DeviceDigest] = true
+		}
+	}
 
 	for _, tr := range ds.Trajectories {
 		valSide := isValDevice(tr.Owner, tr.DeviceDigest)
@@ -549,10 +553,10 @@ func SplitDatasetByEntity(ds *Dataset, valRatio float64, seed uint64) (trainDS, 
 			obsCount = valObsCount
 		}
 		dst.Trajectories = append(dst.Trajectories, tr)
-		if tr.Split {
+		devKey := tr.Owner + "\x00" + tr.DeviceDigest
+		if tr.Split || (tr.TokenDigest == "" && splitDevices[devKey]) {
 			continue
 		}
-		devKey := tr.Owner + "\x00" + tr.DeviceDigest
 		for j, obs := range tr.Observations {
 			inProb := obs.Probation || obs.Source == "recover"
 			if !inProb && tr.Recovered {

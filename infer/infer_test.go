@@ -2,6 +2,7 @@ package infer
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"testing"
 
@@ -254,5 +255,37 @@ func TestSameBaseProfileAndDeterministicModelDigests(t *testing.T) {
 	r2 := NewDefaultRiskScorer()
 	if r1.Digest() == "" || r1.Digest() != r2.Digest() {
 		t.Fatalf("expected deterministic RiskScorer.Digest, got %s vs %s", r1.Digest(), r2.Digest())
+	}
+}
+
+func TestNonFiniteRiskAndMatcherInputs(t *testing.T) {
+	for _, bad := range []float64{math.NaN(), math.Inf(-1), math.Inf(1)} {
+		in := RiskInput{FeatureMissingRate: bad}
+		if x := EncodeRiskVector(in)[3]; !(x >= 0 && x <= 1) {
+			t.Fatalf("encoded non-finite risk feature %v", x)
+		}
+		if score, _ := NewDefaultRiskScorer().Score(in); !(score >= 0 && score <= 1) {
+			t.Fatalf("non-finite risk score %v", score)
+		}
+		p := fingerprint.Profile{Weights: map[string]int{"a": 3, "disabled": -1}, SameThreshold: bad, ChurnThreshold: bad}
+		profile := NormalizeProfile(&p)
+		profile.Weights["a"]++
+		def := NormalizeProfile(nil)
+		if p.Weights["a"] != 3 || len(profile.Weights) != 1 || profile.SameThreshold != def.SameThreshold || profile.ChurnThreshold != def.ChurnThreshold {
+			t.Fatalf("invalid normalized profile: %+v", profile)
+		}
+		fw := map[string]float64{"a": bad}
+		m, err := NewMatcher(MatcherModel{Profile: p, FeatureWeights: fw, Threshold: bad, ChurnThreshold: bad})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := m.Model()
+		if got.Threshold != defaultThreshold || got.ChurnThreshold != defaultChurnThreshold || len(got.FeatureWeights) != 0 {
+			t.Fatalf("non-finite matcher parameters survived: %+v", got)
+		}
+		a := fingerprint.Features{"a": "digest"}
+		if x, _, _, _ := ExtractPairFeatures(profile, fw, 1, a, a); x[0] != 1 {
+			t.Fatalf("invalid pair weight: %v", x)
+		}
 	}
 }

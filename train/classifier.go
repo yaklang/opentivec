@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"os"
 	"time"
 
@@ -120,10 +121,7 @@ func ReadClassifierSamples(r io.Reader) ([]ClassifierSample, error) {
 				BrowserLang:        rec.BrowserLang,
 			})
 		}
-		w := rec.Weight
-		if w <= 0 {
-			w = 1.0
-		}
+		w := positiveOr(rec.Weight, 1.0)
 		out = append(out, ClassifierSample{
 			Vector: v,
 			Label:  rec.Label,
@@ -154,10 +152,12 @@ type ClassifierTrainConfig struct {
 
 // ClassifierTrainReport bundles the exported infer.ClassifierModel and evaluation summary.
 type ClassifierTrainReport struct {
-	Model       infer.ClassifierModel  `json:"model"`
-	Gate        ClassifierGateVerdict  `json:"gate"`
-	Samples     int                    `json:"samples"`
-	ClassCounts map[vec.EntityType]int `json:"class_counts"`
+	Model             infer.ClassifierModel  `json:"model"`
+	Gate              ClassifierGateVerdict  `json:"gate"`
+	Samples           int                    `json:"samples"`
+	TrainingSamples   int                    `json:"training_samples"`
+	ValidationSamples int                    `json:"validation_samples"`
+	ClassCounts       map[vec.EntityType]int `json:"class_counts"`
 }
 
 // EvaluateClassifier computes weighted classification accuracy over samples.
@@ -167,38 +167,52 @@ func EvaluateClassifier(samples []ClassifierSample, clf *infer.Classifier) float
 	}
 	var correctW, totalW float64
 	for _, s := range samples {
-		w := s.Weight
-		if w <= 0 {
-			w = 1.0
-		}
+		w := positiveOr(s.Weight, 1.0)
 		totalW += w
 		pred, _ := clf.PredictLabel(s.Vector)
 		if pred == s.Label {
 			correctW += w
 		}
 	}
-	if totalW == 0 {
+	if totalW == 0 || !finite(totalW) {
 		return 0
 	}
 	return correctW / totalW
 }
 
+// Classifier records have no entity key. Shuffle indices within each label
+// using a fixed seed, keeping at least one training example per class.
+func classifierSplit(samples []ClassifierSample, labelIdx map[vec.EntityType]int) (fit []int, holdout []ClassifierSample) {
+	var groups [infer.ClassifierNumClasses][]int
+	for i := range samples {
+		k := labelIdx[samples[i].Label]
+		groups[k] = append(groups[k], i)
+	}
+	rng := rand.New(rand.NewPCG(DefaultSplitSeed, 0))
+	for _, indices := range groups {
+		rng.Shuffle(len(indices), func(i, j int) { indices[i], indices[j] = indices[j], indices[i] })
+		n := 0
+		if len(indices) > 1 {
+			n = max(1, int(float64(len(indices))*DefaultValidationRatio))
+		}
+		for _, i := range indices[:n] {
+			holdout = append(holdout, samples[i])
+		}
+		fit = append(fit, indices[n:]...)
+	}
+	return fit, holdout
+}
+
 // TrainClassifier trains a 7-class Softmax ClassifierModel from independent labeled samples,
 // anchoring L2 regularization toward built-in domain priors so unobserved dimensions preserve
-// zero-shot classification safety.
+// zero-shot classification safety. Only held-out samples determine admission.
 func TrainClassifier(samples []ClassifierSample, cfg ClassifierTrainConfig) (*ClassifierTrainReport, error) {
 	epochs := cfg.Epochs
 	if epochs <= 0 {
 		epochs = defaultClassifierEpochs
 	}
-	lr := cfg.LearningRate
-	if lr <= 0 {
-		lr = defaultClassifierLR
-	}
-	l2 := cfg.L2
-	if l2 <= 0 {
-		l2 = defaultClassifierL2
-	}
+	lr := positiveOr(cfg.LearningRate, defaultClassifierLR)
+	l2 := positiveOr(cfg.L2, defaultClassifierL2)
 	minSamples := cfg.MinSamples
 	if minSamples <= 0 {
 		minSamples = defaultClassifierMinSamples
@@ -211,28 +225,34 @@ func TrainClassifier(samples []ClassifierSample, cfg ClassifierTrainConfig) (*Cl
 	}
 
 	classCounts := make(map[vec.EntityType]int, len(canonical))
-	var totalWeight float64
 	for _, s := range samples {
 		if _, ok := labelIdx[s.Label]; !ok {
 			return nil, fmt.Errorf("train: unknown entity label %q", s.Label)
 		}
-		classCounts[s.Label]++
-		w := s.Weight
-		if w <= 0 {
-			w = 1.0
+		for _, v := range s.Vector {
+			if !finite(float64(v)) {
+				return nil, fmt.Errorf("train: non-finite classifier input")
+			}
 		}
-		totalWeight += w
+		classCounts[s.Label]++
 	}
 
+	fit, holdout := classifierSplit(samples, labelIdx)
+	var totalWeight float64
+	for _, i := range fit {
+		totalWeight += positiveOr(samples[i].Weight, 1)
+	}
 	baseline := infer.NewDefaultClassifier()
-	baseAcc := EvaluateClassifier(samples, baseline)
+	baseAcc := EvaluateClassifier(holdout, baseline)
 	report := &ClassifierTrainReport{
-		Model:       baseline.Model(),
-		Samples:     len(samples),
-		ClassCounts: classCounts,
+		Model:             baseline.Model(),
+		Samples:           len(samples),
+		TrainingSamples:   len(fit),
+		ValidationSamples: len(holdout),
+		ClassCounts:       classCounts,
 	}
 
-	if len(samples) < minSamples || totalWeight == 0 {
+	if len(fit) < minSamples || len(holdout) == 0 || !finite(totalWeight) {
 		report.Gate = ClassifierGateVerdict{
 			Admitted:          false,
 			Reason:            "insufficient_samples",
@@ -249,12 +269,10 @@ func TrainClassifier(samples []ClassifierSample, cfg ClassifierTrainConfig) (*Cl
 		var gradW [infer.ClassifierNumClasses][vec.Dim128]float64
 		var gradB [infer.ClassifierNumClasses]float64
 
-		for _, s := range samples {
+		for _, i := range fit {
+			s := &samples[i]
 			target := labelIdx[s.Label]
-			w := s.Weight
-			if w <= 0 {
-				w = 1.0
-			}
+			w := positiveOr(s.Weight, 1.0)
 			normW := w / totalWeight
 
 			var logits [infer.ClassifierNumClasses]float64
@@ -315,7 +333,7 @@ func TrainClassifier(samples []ClassifierSample, cfg ClassifierTrainConfig) (*Cl
 	if err != nil {
 		return nil, err
 	}
-	candAcc := EvaluateClassifier(samples, candClf)
+	candAcc := EvaluateClassifier(holdout, candClf)
 
 	if candAcc+1e-6 < baseAcc {
 		report.Gate = ClassifierGateVerdict{

@@ -223,7 +223,7 @@ func EncodeRiskVector(in RiskInput) [RiskDim]float64 {
 }
 
 func clamp01Float(v float64) float64 {
-	if v < 0 {
+	if math.IsNaN(v) || v < 0 {
 		return 0
 	}
 	if v > 1 {

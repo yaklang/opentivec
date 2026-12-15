@@ -151,7 +151,7 @@ func EvaluateMatcherIncumbentGate(
 	if minValHardNegatives <= 0 {
 		minValHardNegatives = 2
 	}
-	if minPositiveRecall <= 0 || minPositiveRecall > 1 {
+	if !(minPositiveRecall > 0 && minPositiveRecall <= 1) {
 		minPositiveRecall = defaultMinPositiveRecall
 	}
 	return EvaluateMatcherGate(valDS, candidate, incumbent, minValPositives, minValHardNegatives, minPositiveRecall)

@@ -1,6 +1,7 @@
 package adaptive
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"testing"
@@ -252,16 +253,17 @@ func TestDroppedDecisionBacklogIsBoundedAndScoped(t *testing.T) {
 	w.trackRiskNamespace("resident", at)
 	d := telemetry.Event{Kind: telemetry.KindDecision, Time: at, Owner: "first",
 		Decision: &telemetry.DecisionEvent{DeviceDigest: "d", Identifiers: []telemetry.DigestRef{{Kind: "subject", Digest: "s"}}}}
-	w.recordChannelDrop(telemetry.Event{Kind: telemetry.KindFinger, Owner: "ignored", Time: at})
-	w.recordChannelDrop(d)
+	drop := w.channelDropHandler()
+	drop(telemetry.Event{Kind: telemetry.KindFinger, Owner: "ignored", Time: at})
+	drop(d)
 	for i := range maxRiskNamespaces {
 		d.Owner = fmt.Sprint(i)
-		w.recordChannelDrop(d)
+		drop(d)
 	}
 	d.Owner = "untracked"
-	w.recordChannelDrop(d)
+	drop(d)
 	d.Owner = "resident"
-	w.recordChannelDrop(d)
+	drop(d)
 	if len(w.drops.events) != 1 || len(w.drops.gaps) != maxRiskNamespaces+1 || w.drops.rejected != 1 {
 		t.Fatal("an untracked owner displaced evidence for an active namespace")
 	}
@@ -277,5 +279,55 @@ func TestDroppedDecisionBacklogIsBoundedAndScoped(t *testing.T) {
 	}
 	if len(l.ExportRiskDatasetOptions(at.Add(w.quarantineRetention+time.Second)).IncompleteNamespaces) != 0 {
 		t.Fatal("expired queue gaps held back new samples")
+	}
+}
+
+func TestCompactionClearsPointerTails(t *testing.T) {
+	w := newRollingWindow(normalizeConfig(nil, Config{}))
+	first, second := &RiskFeedbackEntry{id: 1, indexedIDs: []string{"id"}}, &RiskFeedbackEntry{id: 2}
+	bans := []*RiskFeedbackEntry{first, second}
+	w.activeBanIndex["id"] = bans
+	w.detachRiskEntry(first, false)
+	if bans[0] != second || bans[1] != nil {
+		t.Fatal("ban index retained a stale pointer")
+	}
+
+	links := w.entityLinks
+	refs := []telemetry.DigestRef{{Kind: "subject", Digest: "s"}}
+	at := time.Unix(1800000000, 0)
+	links.observe("site", "d", refs, at)
+	links.observe("site", "d", refs, at.Add(2*links.retention))
+	key, _, _ := extractCanonicalStrongLink("site", "d", refs, at)
+	elems := links.byTuple[key]
+	links.removeElemFromTuple(key, elems[0])
+	if elems[0] == nil || elems[1] != nil {
+		t.Fatal("identity link index retained a stale pointer")
+	}
+}
+
+func TestChannelDecisionDropAllocations(t *testing.T) {
+	w := newRollingWindow(normalizeConfig(nil, Config{MaxDecisionEvents: 128}))
+	entered, resume := make(chan struct{}, 1), make(chan struct{})
+	sink := telemetry.NewChannelSink(telemetry.ChannelConfig{
+		BufferSize: 1, OnDrop: w.channelDropHandler(),
+		Target: telemetry.SinkFunc(func(context.Context, telemetry.Event) {
+			entered <- struct{}{}
+			<-resume
+		}),
+	})
+	defer sink.Close()
+	defer close(resume)
+	ev := telemetry.Event{Owner: "a", Kind: telemetry.KindDecision, Time: time.Unix(1800000000, 0),
+		Decision: &telemetry.DecisionEvent{DeviceDigest: "d", Identifiers: []telemetry.DigestRef{{Kind: "subject", Digest: "s"}}}}
+	ctx := t.Context()
+	sink.Emit(ctx, ev)
+	<-entered
+	sink.Emit(ctx, ev) // fill the queue while the worker is blocked
+	if n := testing.AllocsPerRun(100, func() { sink.Emit(ctx, ev) }); n != 0 {
+		t.Fatalf("steady-state backpressure allocated %v times per decision", n)
+	}
+	w.drainDecisionDrops()
+	if len(w.scopedCandidateLosses["a"]) != 2 || w.entityLinks.order.Len() != 1 {
+		t.Fatal("missing dropped decision identities")
 	}
 }

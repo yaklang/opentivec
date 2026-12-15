@@ -67,7 +67,7 @@ func NewMatcher(model MatcherModel) (*Matcher, error) {
 	if model.FeatureSpace != "" && model.FeatureSpace != MatcherFeatureSpaceV1 {
 		return nil, fmt.Errorf("infer: unsupported matcher feature space %q (want %q)", model.FeatureSpace, MatcherFeatureSpaceV1)
 	}
-	prof := normalizeProfile(model.Profile)
+	prof := *NormalizeProfile(&model.Profile)
 	if len(prof.Weights) == 0 {
 		return nil, errors.New("infer: matcher profile has no active features")
 	}
@@ -92,11 +92,11 @@ func NewMatcher(model MatcherModel) (*Matcher, error) {
 	}
 
 	threshold := model.Threshold
-	if threshold <= 0 || threshold >= 1 {
+	if !(threshold > 0 && threshold < 1) {
 		threshold = defaultThreshold
 	}
 	churnThreshold := model.ChurnThreshold
-	if churnThreshold <= 0 || churnThreshold >= 1 {
+	if !(churnThreshold > 0 && churnThreshold < 1) {
 		churnThreshold = defaultChurnThreshold
 	}
 
@@ -315,7 +315,7 @@ func ExtractPairFeaturesOrdered(
 		}
 		w := float64(baseW)
 		if featureWeights != nil {
-			if fw, exists := featureWeights[code]; exists && fw > 0 {
+			if fw, exists := featureWeights[code]; exists && fw > 0 && !math.IsInf(fw, 1) {
 				w = fw
 			}
 		}
@@ -378,8 +378,8 @@ func CompatibleProfiles(a, b *fingerprint.Profile) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	na := normalizeProfile(*a)
-	nb := normalizeProfile(*b)
+	na := NormalizeProfile(a)
+	nb := NormalizeProfile(b)
 	if na.FeatureHexChars != nb.FeatureHexChars || len(na.Weights) != len(nb.Weights) {
 		return false
 	}
@@ -399,8 +399,8 @@ func SameBaseProfile(a, b *fingerprint.Profile) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	na := normalizeProfile(*a)
-	nb := normalizeProfile(*b)
+	na := NormalizeProfile(a)
+	nb := NormalizeProfile(b)
 	maxMisA := max(0, na.MaxStableMismatch)
 	maxMisB := max(0, nb.MaxStableMismatch)
 	if na.FeatureHexChars != nb.FeatureHexChars ||
@@ -421,11 +421,16 @@ func SameBaseProfile(a, b *fingerprint.Profile) bool {
 	return true
 }
 
-func normalizeProfile(p fingerprint.Profile) fingerprint.Profile {
+// NormalizeProfile returns an independent profile with inactive weights removed
+// and missing settings filled from the default browser profile. Nil selects defaults.
+func NormalizeProfile(p *fingerprint.Profile) *fingerprint.Profile {
 	def := fingerprint.DefaultBrowserProfile()
-	out := p
+	if p == nil {
+		return def
+	}
+	out := *p
 	if len(out.Weights) == 0 {
-		out.Weights = maps.Clone(def.Weights)
+		out.Weights = def.Weights
 	} else {
 		clean := make(map[string]int, len(out.Weights))
 		for k, v := range out.Weights {
@@ -435,7 +440,7 @@ func normalizeProfile(p fingerprint.Profile) fingerprint.Profile {
 		}
 		out.Weights = clean
 	}
-	if out.SameThreshold <= 0 {
+	if !(out.SameThreshold > 0) || math.IsInf(out.SameThreshold, 1) {
 		out.SameThreshold = def.SameThreshold
 	}
 	if out.StableWeight <= 0 {
@@ -447,13 +452,13 @@ func normalizeProfile(p fingerprint.Profile) fingerprint.Profile {
 	if out.MinCommon <= 0 {
 		out.MinCommon = def.MinCommon
 	}
-	if out.ChurnThreshold <= 0 {
+	if !(out.ChurnThreshold > 0) || math.IsInf(out.ChurnThreshold, 1) {
 		out.ChurnThreshold = def.ChurnThreshold
 	}
 	if out.FeatureHexChars <= 0 {
 		out.FeatureHexChars = def.FeatureHexChars
 	}
-	return out
+	return &out
 }
 
 func sigmoid(z float64) float64 {

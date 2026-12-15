@@ -905,3 +905,55 @@ func TestSparseLinkLossesResizeAndBlockedAnchorDemotion(t *testing.T) {
 		}
 	})
 }
+
+func TestNormalTrafficRotationStillTrainsRisk(t *testing.T) {
+	l := riskLearner(t, adaptive.Config{}, nil)
+	// More than 4096 ring slots + 512 sampled slots + 16384 / 4 identities.
+	// Use the same timestamp so a spurious wildcard would cover every pair.
+	for i := range 10000 {
+		id := fmt.Sprint("visitor-", i)
+		d := riskDecision(id, id, "", 0)
+		d.Decision.Identifiers = []telemetry.DigestRef{
+			{Kind: "device", Digest: id}, {Kind: "subject", Digest: id},
+			{Kind: "session", Digest: id}, {Kind: "ip", Digest: id},
+		}
+		l.Ingest(d, "")
+	}
+	for i := range 64 {
+		id := fmt.Sprint("bad-", i)
+		d := riskDecision(id, id, "", 0)
+		d.Decision.Risk = telemetry.RiskFeatures{ProtoTamper: true, CanvasNoise: true, ChurnCount: 4}
+		l.Ingest(d, "")
+		l.Ingest(riskBan("ban-"+id, "device", id, time.Second), "")
+	}
+	now := riskEpoch.Add(25 * time.Hour)
+	if losses := l.ExportRiskDatasetOptions(now).ScopedCandidateLosses; len(losses) != 0 {
+		t.Fatalf("ordinary rotation reported %d unrelated losses", len(losses))
+	}
+	got := l.Step(now).Risk
+	if got.LossTaintedBans != 0 || got.TrainPositives+got.ValPositives != 64 || !got.Published {
+		t.Fatalf("normal traffic starved risk training: %+v", got)
+	}
+}
+
+func TestRebinRestoresMissingDecisionKeys(t *testing.T) {
+	l := riskLearner(t, adaptive.Config{MaxDecisionEvents: 32}, nil)
+	l.Ingest(riskDecision("kept", "d", "", 0), "")
+	cp := l.Checkpoint()
+	cp.Window.TriggerDecisions = nil
+	cp.Window.DecisionBuckets[0].Items[0].Key = ""
+	cp.Window.DecisionBuckets[0].ID++ // force rebin without evicting the item
+	resumed, err := adaptive.FromCheckpoint(cp, adaptive.Config{MaxDecisionEvents: 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.Close()
+	window := resumed.Checkpoint().Window
+	if key := window.DecisionBuckets[0].Items[0].Key; key != "id:kept" || len(window.ScopedCandidateLosses) != 0 {
+		t.Fatalf("restored key %q with losses %v", key, window.ScopedCandidateLosses)
+	}
+	resumed.Ingest(riskBan("late", "device", "d", time.Minute), "")
+	if ds := rollingRiskDataset(resumed, time.Hour); ds.Positives != 1 || ds.LossTaintedBans != 0 {
+		t.Fatalf("lost trigger after rebin: %+v", ds)
+	}
+}

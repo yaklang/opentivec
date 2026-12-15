@@ -272,7 +272,7 @@ func runClassifier(args []string, stdout, stderr io.Writer) error {
 	epochs := fs.Int("epochs", 120, "Training epochs")
 	lr := fs.Float64("lr", 0.35, "Initial learning rate")
 	l2 := fs.Float64("l2", 1e-2, "Prior-anchored L2 regularization")
-	minSamples := fs.Int("min-samples", 10, "Minimum labeled samples required for learned admission")
+	minSamples := fs.Int("min-samples", 10, "Minimum training samples after stratified holdout")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -311,12 +311,14 @@ func runClassifier(args []string, stdout, stderr io.Writer) error {
 	}
 
 	summary := map[string]any{
-		"out":           *outPath,
-		"learned":       report.Model.Learned,
-		"gate_admitted": report.Gate.Admitted,
-		"gate_reason":   report.Gate.Reason,
-		"samples":       report.Samples,
-		"accuracy":      report.Gate.CandidateAccuracy,
+		"out":                *outPath,
+		"learned":            report.Model.Learned,
+		"gate_admitted":      report.Gate.Admitted,
+		"gate_reason":        report.Gate.Reason,
+		"samples":            report.Samples,
+		"training_samples":   report.TrainingSamples,
+		"validation_samples": report.ValidationSamples,
+		"accuracy":           report.Gate.CandidateAccuracy,
 	}
 	_ = json.NewEncoder(stdout).Encode(summary)
 	return nil
