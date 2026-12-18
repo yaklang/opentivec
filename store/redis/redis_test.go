@@ -1408,3 +1408,41 @@ func TestStoreFingerprintRewritesBaselineAtomically(t *testing.T) {
 		t.Fatalf("DEL batches = %d (%v), want baseline and probation rewrites", dels, rec.batches)
 	}
 }
+
+func TestDeviceRisk(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1700000000, 0).UTC()
+	s, mr := newTestStore(t, redis.WithClusterHashTags(true))
+	const owner, dev = "example.com|", "dev-1"
+
+	// miniredis expires keys on its own clock, so FastForward keeps it in step with now.
+	for _, seed := range []string{"a", "b"} {
+		if _, err := s.StoreFingerprint(ctx, owner, dev, "id-1", "tok-1", makeFeatures(seed), "", nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.RecordDeviceSignal(ctx, owner, dev, opentivec.SignalCanvasNoise, now); err != nil {
+		t.Fatal(err)
+	}
+	mr.FastForward(time.Hour)
+	if err := s.RecordDeviceSignal(ctx, owner, dev, opentivec.SignalProtoTamper, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	risk, err := s.DeviceRisk(ctx, owner, dev, now.Add(time.Hour))
+	want := opentivec.DeviceRisk{Signals: []string{opentivec.SignalCanvasNoise, opentivec.SignalProtoTamper}, Churn: 1, Features: 24}
+	if err != nil || !reflect.DeepEqual(risk, want) {
+		t.Fatalf("DeviceRisk = %+v, %v; want %+v", risk, err, want)
+	}
+	if risk, err := s.DeviceRisk(ctx, owner, "dev-2", now); err != nil || !reflect.DeepEqual(risk, opentivec.DeviceRisk{}) {
+		t.Fatalf("unknown device must have no risk, got %+v, %v", risk, err)
+	}
+
+	// Each signal keeps its own 24h window; churn expires with its counter.
+	mr.FastForward(23*time.Hour + 30*time.Minute)
+	risk, _ = s.DeviceRisk(ctx, owner, dev, now.Add(24*time.Hour+30*time.Minute))
+	want = opentivec.DeviceRisk{Signals: []string{opentivec.SignalProtoTamper}, Features: 24}
+	if !reflect.DeepEqual(risk, want) {
+		t.Fatalf("DeviceRisk after 24h = %+v, want %+v", risk, want)
+	}
+}

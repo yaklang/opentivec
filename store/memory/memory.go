@@ -33,7 +33,10 @@ const (
 	maxEgressTracked       = 64
 )
 
-var _ opentivec.Store = (*Store)(nil)
+var (
+	_ opentivec.Store           = (*Store)(nil)
+	_ opentivec.DeviceRiskStore = (*Store)(nil)
+)
 
 type pointerEntry struct {
 	entityID  string
@@ -101,6 +104,7 @@ type Store struct {
 	fingerprints map[string]fpEntry
 	networks     map[string]*netSet
 	churns       map[string]counterEntry
+	signals      map[string]map[string]time.Time
 	recoveries   map[string]*probationTable
 	egressDevs   map[string]*egressSet
 	egressBusy   map[string]time.Time
@@ -120,6 +124,7 @@ func New() *Store {
 		fingerprints: make(map[string]fpEntry),
 		networks:     make(map[string]*netSet),
 		churns:       make(map[string]counterEntry),
+		signals:      make(map[string]map[string]time.Time),
 		recoveries:   make(map[string]*probationTable),
 		egressDevs:   make(map[string]*egressSet),
 		egressBusy:   make(map[string]time.Time),
@@ -656,7 +661,7 @@ func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fin
 	return match, nil
 }
 
-// sweepLocked drops expired churn counters and recovery tables at most once per
+// sweepLocked drops expired churn counters, device signals and recovery tables at most once per
 // sweepInterval so devices that never return do not leak memory.
 func (s *Store) sweepLocked(now time.Time) {
 	if now.Before(s.nextSweep) {
@@ -666,12 +671,60 @@ func (s *Store) sweepLocked(now time.Time) {
 	maps.DeleteFunc(s.churns, func(_ string, c counterEntry) bool {
 		return !now.Before(c.expiresAt)
 	})
+	maps.DeleteFunc(s.signals, func(_ string, sigs map[string]time.Time) bool {
+		maps.DeleteFunc(sigs, func(_ string, exp time.Time) bool { return !now.Before(exp) })
+		return len(sigs) == 0
+	})
 	// Probation churn counters left behind expire with the churn sweep above.
 	sec := now.Unix()
 	maps.DeleteFunc(s.recoveries, func(_ string, tbl *probationTable) bool {
 		maps.DeleteFunc(tbl.entries, func(_ string, pe *probationEntry) bool { return !pe.active(sec) })
 		return len(tbl.entries) == 0
 	})
+}
+
+// RecordDeviceSignal remembers that deviceDigest reported signal under owner for 24 hours.
+func (s *Store) RecordDeviceSignal(_ context.Context, owner, deviceDigest, signal string, now time.Time) error {
+	if deviceDigest == "" || signal == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sweepLocked(now)
+
+	k := fpKey(owner, deviceDigest)
+	sigs := s.signals[k]
+	if sigs == nil {
+		sigs = make(map[string]time.Time)
+		s.signals[k] = sigs
+	}
+	sigs[signal] = now.Add(churnWindow)
+	return nil
+}
+
+// DeviceRisk returns the signals, churn count, and stored fingerprint size of deviceDigest.
+func (s *Store) DeviceRisk(_ context.Context, owner, deviceDigest string, now time.Time) (opentivec.DeviceRisk, error) {
+	var risk opentivec.DeviceRisk
+	if deviceDigest == "" {
+		return risk, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	k := fpKey(owner, deviceDigest)
+	for sig, exp := range s.signals[k] {
+		if now.Before(exp) {
+			risk.Signals = append(risk.Signals, sig)
+		}
+	}
+	slices.Sort(risk.Signals)
+	if c := s.churns[churnKey(owner, deviceDigest)]; now.Before(c.expiresAt) {
+		risk.Churn = c.count
+	}
+	if fp, ok := s.fingerprints[k]; ok && now.Before(fp.expiresAt) {
+		risk.Features = len(fp.features)
+	}
+	return risk, nil
 }
 
 func (s *Store) pruneProbations(tbl *probationTable, owner, deviceDigest string, now int64) {

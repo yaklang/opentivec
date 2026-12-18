@@ -442,6 +442,12 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	}
 
 	e.evaluateSignals(ctx, r, owner, tenant, deviceID, subject, ip, ids, now, &dec)
+	risk := e.deviceRisk(ctx, owner, deviceID, now)
+	for _, sig := range e.rememberedSignals(risk) {
+		if !slices.Contains(dec.Signals, sig) {
+			dec.Signals = append(dec.Signals, sig)
+		}
+	}
 	e.resolveRequestEntity(ctx, r, owner, tenant, deviceID, subject, ip, ids, sharedReason != "", now, &dec)
 
 	hits, releasedMs, err := e.store.LookupBans(ctx, r.Host, tenant, ids, now)
@@ -473,12 +479,12 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	}
 	if len(hits) > 0 || dec.TwinSplit {
 		dec.Trust = AssessTrust(TrustInput{ActiveBan: len(hits) > 0, TwinSplit: dec.TwinSplit, Signals: dec.Signals}, e.trustCfg)
-		e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, now, &dec)
+		e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, risk, now, &dec)
 		return dec, nil
 	}
 
 	dec.Trust = e.assessRequestTrust(ctx, r.Host, tenant, subject, deviceID, issued, dec.Signals, now)
-	e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, now, &dec)
+	e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, risk, now, &dec)
 
 	if len(ids) > 0 {
 		e.recordObservations(ctx, owner, ids, issued, sharedReason, now)
@@ -542,7 +548,13 @@ func (e *Engine) BanVisitor(ctx context.Context, r *http.Request, source, reason
 		TenantScope: e.tenantScopeBan,
 	}
 	busyEgress := sharedReason == SharedReasonBusyEgress
-	_, trigger := buildDecisionRisk(&Decision{DeviceID: deviceID, Identifiers: ids, BusyEgress: busyEgress})
+	risk := e.deviceRisk(ctx, owner, deviceID, now)
+	_, trigger := buildDecisionRisk(&Decision{
+		DeviceID:    deviceID,
+		Identifiers: ids,
+		BusyEgress:  busyEgress,
+		Signals:     e.rememberedSignals(risk),
+	}, risk.Churn, e.featureMissingRate(risk))
 	return e.BanIdentifiersWithTrigger(ctx, ban, ids, sharedReason != "", busyEgress, ttl, &trigger)
 }
 
@@ -794,14 +806,21 @@ func (e *Engine) fpProfileMatcher(snap *ModelSnapshot) fingerprint.Matcher {
 	return e.fpProfile
 }
 
-// ReportSignal validates a client-reported anomaly against allowed signals and dispatches it to SignalHandler.
+// ReportSignal validates a client-reported anomaly against allowed signals, dispatches it to
+// SignalHandler, and, when the Store implements DeviceRiskStore, remembers it for 24 hours so
+// later decisions on the same device carry it in Decision.Signals and risk scoring.
 func (e *Engine) ReportSignal(ctx context.Context, r *http.Request, action string, detail map[string]string) bool {
 	if !e.allowedSignals[action] {
 		return false
 	}
+	now := e.now()
+	_, deviceID, _ := e.requestDeviceIdentity(r, now)
+	// Remember the signal so later decisions on this device can score it. Reporting is
+	// best effort: a store failure must not reject the client's report.
+	if rs, ok := e.store.(DeviceRiskStore); ok && deviceID != "" {
+		_ = rs.RecordDeviceSignal(ctx, Owner(r.Host, e.tenant(r)), IdentityDigest(e.secret, KindDevice, deviceID), action, now)
+	}
 	if e.signalHandler != nil {
-		now := e.now()
-		_, deviceID, _ := e.requestDeviceIdentity(r, now)
 		e.signalHandler(ctx, r, Signal{
 			Name:       action,
 			Host:       r.Host,
@@ -1080,7 +1099,7 @@ func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldClaims Dev
 	return tok, newClaims
 }
 
-func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner string, claims DeviceTokenClaims, snap *ModelSnapshot, now time.Time, dec *Decision) {
+func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner string, claims DeviceTokenClaims, snap *ModelSnapshot, risk DeviceRisk, now time.Time, dec *Decision) {
 	var riskScorer *infer.RiskScorer
 	if snap != nil {
 		riskScorer = snap.RiskScorer
@@ -1089,7 +1108,7 @@ func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner str
 	if riskScorer == nil && (sinks == nil || len(*sinks) == 0) {
 		return
 	}
-	riskIn, riskFeats := buildDecisionRisk(dec)
+	riskIn, riskFeats := buildDecisionRisk(dec, risk.Churn, e.featureMissingRate(risk))
 	if riskScorer != nil {
 		dec.RiskScore, dec.RiskLearned = riskScorer.Score(riskIn)
 	}
@@ -1117,9 +1136,42 @@ func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner str
 	}
 }
 
-func buildDecisionRisk(dec *Decision) (infer.RiskInput, telemetry.RiskFeatures) {
-	var in infer.RiskInput
-	var tf telemetry.RiskFeatures
+// deviceRisk loads what the store remembers about deviceID. It returns the zero value when
+// the store does not implement DeviceRiskStore or the lookup fails.
+func (e *Engine) deviceRisk(ctx context.Context, owner, deviceID string, now time.Time) DeviceRisk {
+	rs, ok := e.store.(DeviceRiskStore)
+	if !ok || deviceID == "" {
+		return DeviceRisk{}
+	}
+	risk, err := rs.DeviceRisk(ctx, owner, IdentityDigest(e.secret, KindDevice, deviceID), now)
+	if err != nil {
+		return DeviceRisk{}
+	}
+	return risk
+}
+
+// rememberedSignals lists the device's recent browser signals, plus fingerprint_churn
+// once churn has reached ChurnLimit.
+func (e *Engine) rememberedSignals(risk DeviceRisk) []string {
+	if risk.Churn < e.churnLimit {
+		return risk.Signals
+	}
+	return append(slices.Clone(risk.Signals), SignalFingerprintChurn)
+}
+
+// featureMissingRate is the share of the fingerprint profile absent from the device's stored
+// fingerprint; 0 when the device has none, since nothing was observed to be missing.
+func (e *Engine) featureMissingRate(risk DeviceRisk) float64 {
+	total := len(e.fpProfile.Weights)
+	if risk.Features <= 0 || total == 0 {
+		return 0
+	}
+	return 1 - float64(min(risk.Features, total))/float64(total)
+}
+
+func buildDecisionRisk(dec *Decision, churn int, missingRate float64) (infer.RiskInput, telemetry.RiskFeatures) {
+	in := infer.RiskInput{ChurnCount: churn, FeatureMissingRate: missingRate}
+	tf := telemetry.RiskFeatures{ChurnCount: churn, FeatureMissingRate: missingRate}
 	for _, id := range dec.Identifiers {
 		switch id.Kind {
 		case KindSubject:

@@ -49,7 +49,10 @@ const (
 	maxEgressTracked       = 64
 )
 
-var _ opentivec.Store = (*Store)(nil)
+var (
+	_ opentivec.Store           = (*Store)(nil)
+	_ opentivec.DeviceRiskStore = (*Store)(nil)
+)
 
 // Option configures a Redis Store.
 type Option func(*Store)
@@ -213,6 +216,10 @@ func (s *Store) netKey(owner, network string) string {
 
 func (s *Store) churnKey(owner, deviceDigest string) string {
 	return s.prefix + "dev:churn:" + s.tag(owner+":"+deviceDigest)
+}
+
+func (s *Store) sigKey(owner, deviceDigest string) string {
+	return s.prefix + "dev:sig:" + s.tag(owner+":"+deviceDigest)
 }
 
 func (s *Store) probChurnKey(owner, deviceDigest, tokenDigest string) string {
@@ -1140,6 +1147,65 @@ func (s *Store) CheckTwin(ctx context.Context, owner, deviceDigest, tokenDigest 
 	defer cancel()
 	return probationScript.Run(ctx, s.client, []string{s.recKey(owner, deviceDigest)},
 		"check", tokenDigest, now.Unix(), int64(twinWatch/time.Second), issued.Unix()).Bool()
+}
+
+// RecordDeviceSignal remembers that deviceDigest reported signal under owner for 24 hours.
+// Each signal keeps its own last-seen time, so a later report of one signal does not
+// extend the window of another.
+func (s *Store) RecordDeviceSignal(ctx context.Context, owner, deviceDigest, signal string, now time.Time) error {
+	if s.client == nil {
+		return opentivec.ErrStoreUnavailable
+	}
+	if deviceDigest == "" || signal == "" {
+		return nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	k := s.sigKey(owner, deviceDigest)
+	pipe := s.client.TxPipeline()
+	pipe.HSet(ctx, k, signal, now.Unix())
+	pipe.Expire(ctx, k, churnWindow)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// DeviceRisk returns the signals, churn count, and stored fingerprint size of deviceDigest.
+func (s *Store) DeviceRisk(ctx context.Context, owner, deviceDigest string, now time.Time) (opentivec.DeviceRisk, error) {
+	var risk opentivec.DeviceRisk
+	if s.client == nil {
+		return risk, opentivec.ErrStoreUnavailable
+	}
+	if deviceDigest == "" {
+		return risk, nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	// All three keys share the owner:device hash tag, so one pipeline stays in one slot.
+	pipe := s.client.Pipeline()
+	sigs := pipe.HGetAll(ctx, s.sigKey(owner, deviceDigest))
+	churn := pipe.Get(ctx, s.churnKey(owner, deviceDigest))
+	fpLen := pipe.HLen(ctx, s.fpKey(owner, deviceDigest))
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return risk, err
+	}
+
+	since := now.Add(-churnWindow).Unix()
+	for sig, seen := range sigs.Val() {
+		if ts, err := strconv.ParseInt(seen, 10, 64); err == nil && ts > since {
+			risk.Signals = append(risk.Signals, sig)
+		}
+	}
+	slices.Sort(risk.Signals)
+	if n, err := churn.Int(); err == nil {
+		risk.Churn = n
+	}
+	// The fingerprint hash carries the device ID in its "_id" field.
+	if n := int(fpLen.Val()); n > 1 {
+		risk.Features = n - 1
+	}
+	return risk, nil
 }
 
 // RecordEgressDevice records an established device using ipDigest under owner within window.

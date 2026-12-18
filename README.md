@@ -119,7 +119,7 @@ The Redis module requires Go 1.26. Credential registration and twin detection us
 - **Same-machine match**: weighted similarity `>= 0.82`, at least `3` matching weight-3 features, and at least `10` common features.
 - **Network recovery scope**: `/24` IPv4 (or `/48` IPv6) fingerprint recovery only serves **banned** devices and requires a unique candidate within the 7-day window.
 - **Host-page isolation**: `collect/web/collector.js` wraps every probe and callback in `try/catch`, never mutates host globals or prototypes, and never inserts visible DOM nodes.
-- **Multi-layer advisory signals**: Combines client-side deep probes (`canvas_noise`, `env_mismatch`, `worker_mismatch`, `proto_tamper`, `webdriver`, `chrome_inconsistent`, `gpu_os_mismatch`) with server-side cross-layer checks (`header_mismatch`, `tls_mismatch`, `bot_cadence`, `fingerprint_churn`). Signals surface on `Decision.Signals` and `SignalHandler` without triggering automatic bans.
+- **Multi-layer advisory signals**: Combines client-side deep probes (`canvas_noise`, `env_mismatch`, `worker_mismatch`, `proto_tamper`, `webdriver`, `chrome_inconsistent`, `gpu_os_mismatch`) with server-side cross-layer checks (`header_mismatch`, `tls_mismatch`, `bot_cadence`, `fingerprint_churn`). Signals surface on `Decision.Signals` and `SignalHandler` without triggering automatic bans. Client-side probes arrive on their own `/otv/report` request, so the engine remembers them per device for 24 hours (with fingerprint churn and the stored fingerprint's missing-feature rate) when the Store implements `DeviceRiskStore`, as `store/memory` and `store/redis` do; later decisions on that device then carry them into `Decision.Signals`, trust vetoes, and risk scoring.
 
 ### Credential recovery
 
