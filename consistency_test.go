@@ -139,6 +139,32 @@ func TestCheckHTTPHeaderConsistency(t *testing.T) {
 			wantReason: "legacy_ua_with_sec_fetch",
 		},
 		{
+			name: "bare app UA android with desktop platform hint is clean",
+			headers: map[string]string{
+				"User-Agent":         "android",
+				"Sec-CH-UA":          `"Chromium";v="120"`,
+				"Sec-CH-UA-Platform": `"Windows"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "dual-core shell freezing Chrome 49 with Sec-Fetch is clean",
+			headers: map[string]string{
+				"User-Agent":     "Mozilla/5.0 (Linux; U; Android 10; zh-cn; PCT-AL10 Build/HUAWEIPCT-AL10) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/49.0.2623.87 Mobile Safari/537.36 MQQBrowser/5.8",
+				"Sec-Fetch-Site": "none",
+				"Sec-Fetch-Mode": "navigate",
+			},
+			wantMatch: false,
+		},
+		{
+			name: "dual-core shell freezing Chrome 58 with Sec-Fetch is clean",
+			headers: map[string]string{
+				"User-Agent":     "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.81 Safari/537.36 SE 2.X MetaSr 1.0",
+				"Sec-Fetch-Site": "none",
+			},
+			wantMatch: false,
+		},
+		{
 			name: "modern Chrome 131 with Sec-Fetch is clean",
 			headers: map[string]string{
 				"User-Agent":     chromeWinUA,

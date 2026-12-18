@@ -43,7 +43,7 @@
 | `8` | `ua_os_linux` | `whitebox` | 1 if User-Agent indicates desktop Linux |
 | `9` | `ua_os_android` | `whitebox` | 1 if User-Agent indicates Android |
 | `10` | `ua_os_ios` | `whitebox` | 1 if User-Agent indicates iOS/iPadOS |
-| `11` | `ua_is_mobile` | `whitebox` | 1 if User-Agent indicates a mobile/tablet device |
+| `11` | `ua_is_mobile` | `whitebox` | 1 if User-Agent indicates a mobile/tablet device or a native mobile app HTTP stack |
 | `12` | `ua_is_good_bot` | `whitebox` | 1 if User-Agent matches a known legitimate crawler or monitor |
 | `13` | `ua_is_headless` | `whitebox` | 1 if User-Agent indicates a headless browser or automation driver |
 | `14` | `ua_is_script_lib` | `whitebox` | 1 if User-Agent indicates a scripting/HTTP library (curl, Go, Python, etc.) |

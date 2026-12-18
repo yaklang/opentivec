@@ -23,7 +23,10 @@ func CheckHTTPMetaConsistency(h HTTPMeta, ua UATraits) (mismatch bool, reason st
 		}
 	}
 
-	if platformRaw := strings.TrimSpace(h.SecCHUAPlatform); platformRaw != "" && ua.Raw != "" {
+	// Only Chromium sends Client Hints, so a platform contradiction means something only when the
+	// User-Agent claims Chromium. Apps that send a bare token such as "android" from an embedded
+	// Chromium on a desktop are not browsers pretending to be another OS.
+	if platformRaw := strings.TrimSpace(h.SecCHUAPlatform); platformRaw != "" && (ua.BrowserChrome || ua.BrowserEdge) {
 		platform := strings.Trim(platformRaw, `"'`)
 		if platformContradictsUATraits(platform, ua) {
 			return true, "sec_ch_ua_platform_mismatch"
@@ -58,7 +61,8 @@ func CheckHTTPMetaConsistency(h HTTPMeta, ua UATraits) (mismatch bool, reason st
 			}
 			buf[i] = c
 		}
-		if isLegacyPreSecFetchUALower(unsafe.String(&buf[0], n)) {
+		lu := unsafe.String(&buf[0], n)
+		if isLegacyPreSecFetchUALower(lu) && !isDualCoreShellUALower(lu) {
 			return true, "legacy_ua_with_sec_fetch"
 		}
 	}

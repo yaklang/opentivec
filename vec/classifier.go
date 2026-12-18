@@ -105,8 +105,10 @@ func (c *TypeClassifier) initPriors() {
 	w[DimHasAcceptEncodingBr] = 0.5
 	w[DimHasSecFetch] = 0.6
 	w[DimTLSALPNH2H3] = 0.5
-	w[DimCrossLayerHeaderMismatch] = -2.5
-	w[DimCrossLayerTLSTCPMismatch] = -2.5
+	// One cross-layer mismatch is weak evidence on its own: TLS-terminating proxies drop ALPN and
+	// enterprise browsers send odd header mixes, so it must not outweigh plain browser headers.
+	w[DimCrossLayerHeaderMismatch] = -1.0
+	w[DimCrossLayerTLSTCPMismatch] = -1.0
 	w[DimFPCoverageRatio] = 1.0
 	w[DimHasDeviceCookie] = 0.5
 	w[DimDeviceAgeNorm] = 0.4
@@ -138,8 +140,8 @@ func (c *TypeClassifier) initPriors() {
 	w[DimUAIsHeadless] = -5.0
 	w[DimUAIsScriptLib] = -4.5
 	w[DimUAIsScanner] = -5.5
-	w[DimCrossLayerHeaderMismatch] = -2.0
-	w[DimCrossLayerTLSTCPMismatch] = -2.0
+	w[DimCrossLayerHeaderMismatch] = -1.0
+	w[DimCrossLayerTLSTCPMismatch] = -1.0
 	w[DimAntiFPCompositeSeverity] = -2.5
 	w[DimAntiFPWebDriver] = -2.5
 
@@ -194,8 +196,10 @@ func (c *TypeClassifier) initPriors() {
 	// --- 6: TypeAntiDetect ---
 	c.bias[idxAntiDet] = -1.3
 	w = &c.weights[idxAntiDet]
-	w[DimCrossLayerHeaderMismatch] = 3.5
-	w[DimCrossLayerTLSTCPMismatch] = 3.5
+	// Cross-layer mismatches only corroborate: anti_detect needs browser-side anti-fingerprint
+	// evidence, or both mismatches on a sparse header set.
+	w[DimCrossLayerHeaderMismatch] = 2.0
+	w[DimCrossLayerTLSTCPMismatch] = 2.0
 	w[DimFPLocaleTZMismatch] = 2.2
 	w[DimIsTwinSplit] = 2.2
 	w[DimAntiFPCanvasNoise] = 2.8
