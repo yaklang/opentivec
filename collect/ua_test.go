@@ -1,0 +1,46 @@
+package collect
+
+import "testing"
+
+func TestParseUAFlagsClientClasses(t *testing.T) {
+	const chromeWin = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+	cases := []struct {
+		name                             string
+		ua                               string
+		mobile, webview, native, bot, sc bool
+		lib                              float32
+	}{
+		{name: "wecom desktop", ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36 wxwork/4.1.20 MicroMessenger/7.0.1 Language/zh ColorScheme/Light"},
+		{name: "wechat desktop", ua: "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/81.0.4044.138 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) WindowsWechat(0x63090a13)"},
+		{name: "feishu desktop", ua: chromeWin + " Lark/7.20.5 LarkLocale/zh_CN ChannelName/Feishu"},
+		{name: "wechat android", ua: "Mozilla/5.0 (Linux; Android 13; V2227A Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36 MicroMessenger/8.0.47.2560", mobile: true, webview: true},
+		{name: "dingtalk ios", ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 AliApp(DingTalk/7.5.0) com.laiwang.DingTalk/31000000", mobile: true, webview: true},
+		{name: "douyin ios", ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 aweme_28.0.0 JsSdk/2.0", mobile: true, webview: true},
+		{name: "harmony tablet", ua: "Mozilla/5.0 (Tablet; OpenHarmony 5.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 ArkWeb/4.1.6.1", mobile: true},
+		{name: "harmony wechat", ua: "Mozilla/5.0 (Phone; OpenHarmony 5.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 ArkWeb/4.1.6.1 Mobile MicroMessenger/8.0.1.47", mobile: true, webview: true},
+		{name: "okhttp", ua: "okhttp/4.12.0", mobile: true, native: true},
+		{name: "cfnetwork", ua: "MyApp/3.2.1 CFNetwork/1474 Darwin/23.0.0", mobile: true, native: true},
+		{name: "flutter", ua: "Dart/3.2 (dart:io)", mobile: true, native: true},
+		{name: "curl", ua: "curl/8.7.1", lib: 1},
+		{name: "java", ua: "Apache-HttpClient/4.5.13 (Java/1.8.0_292)", lib: 1},
+		{name: "googlebot", ua: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", bot: true},
+		{name: "adsbot", ua: "AdsBot-Google (+http://www.google.com/adsbot.html)", bot: true},
+		{name: "link preview word is not a bot", ua: chromeWin + " LinkPreview"},
+		{name: "monitor word is not a bot", ua: chromeWin + " PerfMonitor/1.0"},
+		{name: "url in UA is not a bot", ua: chromeWin + " MyApp (+https://example.com)"},
+		{name: "security agent is not a scanner", ua: chromeWin + " SecurityAgent/2.1"},
+		{name: "sqlmap", ua: "sqlmap/1.8.4#stable (https://sqlmap.org)", sc: true},
+		{name: "acunetix", ua: chromeWin + " Acunetix-Aspect-Queries", sc: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseUAFlags(tc.ua)
+			if got.IsMobile != tc.mobile || got.BrowserWebView != tc.webview || got.NativeApp != tc.native ||
+				got.IsGoodBot != tc.bot || got.IsScanner != tc.sc || got.ScriptLibScore != tc.lib {
+				t.Fatalf("got mobile=%v webview=%v native=%v bot=%v scanner=%v lib=%.2f, want %v %v %v %v %v %.2f",
+					got.IsMobile, got.BrowserWebView, got.NativeApp, got.IsGoodBot, got.IsScanner, got.ScriptLibScore,
+					tc.mobile, tc.webview, tc.native, tc.bot, tc.sc, tc.lib)
+			}
+		})
+	}
+}

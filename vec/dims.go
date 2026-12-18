@@ -142,7 +142,7 @@ var allDimSpecs = [Dim128]DimSpec{
 	{Index: 8, Name: "ua_os_linux", Tier: 1, Group: "1A", Interp: Whitebox, Summary: "1 if User-Agent indicates desktop Linux"},
 	{Index: 9, Name: "ua_os_android", Tier: 1, Group: "1A", Interp: Whitebox, Summary: "1 if User-Agent indicates Android"},
 	{Index: 10, Name: "ua_os_ios", Tier: 1, Group: "1A", Interp: Whitebox, Summary: "1 if User-Agent indicates iOS/iPadOS"},
-	{Index: 11, Name: "ua_is_mobile", Tier: 1, Group: "1A", Interp: Whitebox, Summary: "1 if User-Agent indicates a mobile/tablet device"},
+	{Index: 11, Name: "ua_is_mobile", Tier: 1, Group: "1A", Interp: Whitebox, Summary: "1 if User-Agent indicates a mobile/tablet device or a native mobile app HTTP stack"},
 	{Index: 12, Name: "ua_is_good_bot", Tier: 1, Group: "1A", Interp: Whitebox, Summary: "1 if User-Agent matches a known legitimate crawler or monitor"},
 	{Index: 13, Name: "ua_is_headless", Tier: 1, Group: "1A", Interp: Whitebox, Summary: "1 if User-Agent indicates a headless browser or automation driver"},
 	{Index: 14, Name: "ua_is_script_lib", Tier: 1, Group: "1A", Interp: Whitebox, Summary: "1 if User-Agent indicates a scripting/HTTP library (curl, Go, Python, etc.)"},

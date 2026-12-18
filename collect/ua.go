@@ -19,6 +19,9 @@ type UATraits struct {
 	IsGoodBot      bool    `json:"is_good_bot,omitempty"`
 	IsHeadless     bool    `json:"is_headless,omitempty"`
 	ScriptLibScore float32 `json:"script_lib_score,omitempty"`
+	// NativeApp marks a native mobile app HTTP stack (OkHttp, CFNetwork, Alamofire, Dart).
+	// Such clients count as mobile rather than as scripting libraries.
+	NativeApp bool `json:"native_app,omitempty"`
 
 	BrowserChrome  bool `json:"browser_chrome,omitempty"`
 	BrowserFirefox bool `json:"browser_firefox,omitempty"`
@@ -74,10 +77,13 @@ func ParseUAFlags(ua string) UATraits {
 	t.IsScanner = isScannerUALower(lu)
 	t.IsHeadless = isHeadlessUALower(lu)
 	t.IsGoodBot = !t.IsScanner && !t.IsHeadless && isGoodBotUALower(lu)
-	isScript := !t.IsScanner && !t.IsGoodBot && !t.IsHeadless && isScriptLibUALower(lu)
-	if isScript {
+	programmatic := !t.IsScanner && !t.IsGoodBot && !t.IsHeadless
+	t.NativeApp = programmatic && isNativeAppUALower(lu)
+	switch {
+	case !programmatic || t.NativeApp:
+	case isScriptLibUALower(lu):
 		t.ScriptLibScore = 1.0
-	} else if !t.IsScanner && !t.IsGoodBot && !t.IsHeadless && isBareNonBrowserUALower(lu) {
+	case isBareNonBrowserUALower(lu):
 		t.ScriptLibScore = 0.65
 	}
 
@@ -85,7 +91,6 @@ func ParseUAFlags(ua string) UATraits {
 	t.BrowserFirefox = isFirefoxUALower(lu)
 	t.BrowserChrome = !t.BrowserEdge && !t.IsHeadless && isChromeUALower(lu)
 	t.BrowserSafari = !t.BrowserEdge && !t.BrowserFirefox && !t.BrowserChrome && !t.IsHeadless && isSafariUALower(lu)
-	t.BrowserWebView = isWebViewUALower(lu)
 
 	t.OSAndroid = strings.Contains(lu, "android")
 	t.OSiOS = strings.Contains(lu, "iphone") || strings.Contains(lu, "ipad") || strings.Contains(lu, "ipod")
@@ -93,7 +98,12 @@ func ParseUAFlags(ua string) UATraits {
 	t.OSMacOS = !t.OSiOS && (strings.Contains(lu, "macintosh") || strings.Contains(lu, "mac os x"))
 	t.OSLinux = !t.OSAndroid && (strings.Contains(lu, "linux") || strings.Contains(lu, "x11;") ||
 		strings.Contains(lu, "freebsd") || strings.Contains(lu, "openbsd") || strings.Contains(lu, "sunos"))
-	t.IsMobile = t.OSAndroid || t.OSiOS || t.BrowserWebView || strings.Contains(lu, "mobile")
+
+	// Desktop builds of WeChat, WeCom, DingTalk and Feishu embed Chromium with the same app
+	// markers as their phone builds; only handheld in-app browsers count as WebViews.
+	handheld := t.OSAndroid || t.OSiOS || isHarmonyHandheldUALower(lu)
+	t.BrowserWebView = handheld && isWebViewUALower(lu)
+	t.IsMobile = handheld || t.NativeApp || strings.Contains(lu, "mobile")
 	return t
 }
 
@@ -243,7 +253,6 @@ func isScannerUALower(lu string) bool {
 		strings.Contains(lu, "zmap") ||
 		strings.Contains(lu, "acunetix") ||
 		strings.Contains(lu, "awvs") ||
-		strings.Contains(lu, "wvs") ||
 		strings.Contains(lu, "nessus") ||
 		strings.Contains(lu, "openvas") ||
 		strings.Contains(lu, "arachni") ||
@@ -279,15 +288,13 @@ func isScannerUALower(lu string) bool {
 		strings.Contains(lu, "binaryedge") ||
 		strings.Contains(lu, "banner detection") ||
 		strings.Contains(lu, "link resolver") ||
-		strings.Contains(lu, "scanner") ||
 		strings.Contains(lu, "pentest") ||
 		strings.Contains(lu, "exploit") ||
-		strings.Contains(lu, "fuzzer") ||
-		strings.Contains(lu, "security")
+		strings.Contains(lu, "fuzzer")
 }
 
 func isGoodBotUALower(lu string) bool {
-	if strings.Contains(lu, "googlebot") ||
+	return strings.Contains(lu, "googlebot") ||
 		strings.Contains(lu, "googleother") ||
 		strings.Contains(lu, "bingbot") ||
 		strings.Contains(lu, "baiduspider") ||
@@ -312,30 +319,15 @@ func isGoodBotUALower(lu string) bool {
 		strings.Contains(lu, "bot)") ||
 		strings.Contains(lu, "bot ") ||
 		strings.HasSuffix(lu, "bot") ||
-		strings.Contains(lu, "+http://") ||
-		strings.Contains(lu, "+https://") ||
-		strings.Contains(lu, "http://") ||
-		strings.Contains(lu, "https://") ||
-		strings.Contains(lu, "monitor") ||
-		strings.Contains(lu, "checker") ||
 		strings.Contains(lu, "validator") ||
 		strings.Contains(lu, "fetcher") ||
 		strings.Contains(lu, "lighthouse") ||
-		strings.Contains(lu, "feed") ||
 		strings.Contains(lu, "rss") ||
-		strings.Contains(lu, "preview") ||
-		strings.Contains(lu, "scraper") ||
 		strings.Contains(lu, "indexer") ||
 		strings.Contains(lu, "transcoder") ||
 		strings.Contains(lu, "site audit") ||
 		strings.Contains(lu, "probe") ||
-		strings.Contains(lu, "exporter") {
-		return true
-	}
-	if strings.Contains(lu, "compatible;") && !strings.Contains(lu, "msie ") && !strings.Contains(lu, "trident/") {
-		return true
-	}
-	return false
+		strings.Contains(lu, "-google")
 }
 
 func isHeadlessUALower(lu string) bool {
@@ -363,7 +355,6 @@ func isScriptLibUALower(lu string) bool {
 		strings.Contains(lu, "axios/") ||
 		strings.Contains(lu, "node-fetch") ||
 		strings.Contains(lu, "undici") ||
-		strings.Contains(lu, "okhttp") ||
 		strings.Contains(lu, "java/") ||
 		strings.Contains(lu, "java1.") ||
 		strings.Contains(lu, "httpclient") ||
@@ -379,10 +370,7 @@ func isScriptLibUALower(lu string) bool {
 		strings.Contains(lu, "got/") ||
 		strings.Contains(lu, "php/") ||
 		strings.Contains(lu, "ruby") ||
-		strings.Contains(lu, "dart/") ||
 		strings.Contains(lu, "winhttp") ||
-		strings.Contains(lu, "cfnetwork") ||
-		strings.Contains(lu, "nsurlsession") ||
 		strings.Contains(lu, "postmanruntime") ||
 		strings.Contains(lu, "httpie") ||
 		strings.Contains(lu, "buildkit/") ||
@@ -464,10 +452,50 @@ func isWebViewUALower(lu string) bool {
 	return strings.Contains(lu, "; wv)") ||
 		strings.Contains(lu, "webview") ||
 		strings.Contains(lu, "micromessenger") ||
+		strings.Contains(lu, "wxwork") ||
+		strings.Contains(lu, "dingtalk") ||
+		strings.Contains(lu, "lark/") ||
+		strings.Contains(lu, "feishu") ||
+		strings.Contains(lu, "alipayclient") ||
+		strings.Contains(lu, " qq/") ||
+		strings.Contains(lu, "aweme") ||
 		strings.Contains(lu, "fban/") ||
 		strings.Contains(lu, "fbav/") ||
 		strings.Contains(lu, "instagram") ||
 		strings.Contains(lu, "bytedancewebview")
+}
+
+// isHarmonyHandheldUALower matches HarmonyOS NEXT phones and tablets, whose ArkWeb User-Agent
+// names neither Android nor iOS ("Mozilla/5.0 (Phone; OpenHarmony 5.0) ... ArkWeb/4.1.6.1 Mobile").
+func isHarmonyHandheldUALower(lu string) bool {
+	return strings.Contains(lu, "openharmony") &&
+		(strings.Contains(lu, "(phone;") || strings.Contains(lu, "(tablet;"))
+}
+
+// isNativeAppUALower matches HTTP stacks that ship inside native mobile apps.
+func isNativeAppUALower(lu string) bool {
+	return strings.Contains(lu, "okhttp") ||
+		strings.Contains(lu, "cfnetwork") ||
+		strings.Contains(lu, "nsurlsession") ||
+		strings.Contains(lu, "alamofire") ||
+		strings.Contains(lu, "dart/") ||
+		strings.Contains(lu, "dart:io")
+}
+
+// isDualCoreShellUALower matches Chinese dual-core browser shells. They freeze an old Chrome
+// version in the User-Agent (e.g. "Chrome/49 ... MQQBrowser/5.8") while running a modern Chromium
+// that sends Sec-Fetch-*, so their UA version says nothing about the engine.
+func isDualCoreShellUALower(lu string) bool {
+	return strings.Contains(lu, "qqbrowser") ||
+		strings.Contains(lu, "metasr") ||
+		strings.Contains(lu, "360se") ||
+		strings.Contains(lu, "360ee") ||
+		strings.Contains(lu, "lbbrowser") ||
+		strings.Contains(lu, "2345explorer") ||
+		strings.Contains(lu, "ucbrowser") ||
+		strings.Contains(lu, "bidubrowser") ||
+		strings.Contains(lu, "maxthon") ||
+		strings.Contains(lu, "theworld")
 }
 
 func isLegacyPreSecFetchUALower(lu string) bool {
