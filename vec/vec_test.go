@@ -543,3 +543,28 @@ func TestRequestAndObservationMismatchParity(t *testing.T) {
 		}
 	}
 }
+
+func TestTypeClassifierSingleCrossLayerMismatchStaysHuman(t *testing.T) {
+	// An old Chrome behind a TLS-terminating proxy: sparse headers and no ALPN, so the
+	// TLS check fires. One mismatch without browser anti-fingerprint evidence is not anti_detect.
+	r := httptest.NewRequest(http.MethodGet, "https://example.com/api", nil)
+	r.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36")
+	r.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
+	r.Header.Set("Accept-Language", "zh-CN,zh;q=0.8")
+	r.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	r.Header.Set("X-Requested-With", "XMLHttpRequest")
+	in := Input{Request: r, JA4: "t12d190900_d34a8e72043a_b39be8c56a14"}
+
+	v := Extract128(in)
+	if v[DimCrossLayerTLSTCPMismatch] != 1 {
+		t.Fatalf("expected the TLS mismatch dimension to fire")
+	}
+	if label, conf := NewTypeClassifier().PredictLabel(v); label != TypeHumanBrowser {
+		t.Fatalf("PredictLabel() = %s (%.3f), want %s", label, conf, TypeHumanBrowser)
+	}
+
+	in.Signals = []string{"canvas_noise", "proto_tamper"}
+	if label, conf := NewTypeClassifier().PredictLabel(Extract128(in)); label != TypeAntiDetect {
+		t.Fatalf("with anti-fingerprint signals PredictLabel() = %s (%.3f), want %s", label, conf, TypeAntiDetect)
+	}
+}
