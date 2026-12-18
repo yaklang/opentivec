@@ -47,9 +47,13 @@ const (
 	twinWatch              = 7 * 24 * time.Hour
 	maxProbationsPerDevice = 16
 	maxEgressTracked       = 64
+	maxChurnEvents         = 64
 )
 
-var _ opentivec.Store = (*Store)(nil)
+var (
+	_ opentivec.Store           = (*Store)(nil)
+	_ opentivec.DeviceRiskStore = (*Store)(nil)
+)
 
 // Option configures a Redis Store.
 type Option func(*Store)
@@ -211,12 +215,18 @@ func (s *Store) netKey(owner, network string) string {
 	return s.prefix + "dev:net:" + s.tag(owner+":"+network)
 }
 
+// Churn keys are sorted sets of churn times. They use new names because the former
+// "dev:churn:" and "dev:pchurn:" keys were plain counters.
 func (s *Store) churnKey(owner, deviceDigest string) string {
-	return s.prefix + "dev:churn:" + s.tag(owner+":"+deviceDigest)
+	return s.prefix + "dev:churnlog:" + s.tag(owner+":"+deviceDigest)
+}
+
+func (s *Store) sigKey(owner, deviceDigest, tokenDigest string) string {
+	return s.prefix + "dev:sig:" + s.tag(owner+":"+deviceDigest) + ":" + tokenDigest
 }
 
 func (s *Store) probChurnKey(owner, deviceDigest, tokenDigest string) string {
-	return s.prefix + "dev:pchurn:" + s.tag(owner+":"+deviceDigest) + ":" + tokenDigest
+	return s.prefix + "dev:pchurnlog:" + s.tag(owner+":"+deviceDigest) + ":" + tokenDigest
 }
 
 func (s *Store) recKey(owner, deviceDigest string) string {
@@ -880,15 +890,11 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 			}
 			churn := 0
 			if len(prevFields) > 0 && matcher.Churned(fingerprint.Features(prevFields), features) {
-				pck := s.probChurnKey(owner, deviceDigest, tokenDigest)
-				c, err := s.client.Incr(ctx, pck).Result()
+				c, err := s.addChurn(ctx, s.probChurnKey(owner, deviceDigest, tokenDigest), now)
 				if err != nil {
 					return 0, false, err
 				}
-				if err := s.client.Expire(ctx, pck, churnWindow).Err(); err != nil {
-					return 0, false, err
-				}
-				churn = int(c)
+				churn = c
 			}
 			pValues := make(map[string]any, len(features))
 			for code, digest := range features {
@@ -913,15 +919,11 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 	if len(prevFields) > 0 {
 		delete(prevFields, "_id")
 		if matcher.Churned(fingerprint.Features(prevFields), features) {
-			ck := s.churnKey(owner, deviceDigest)
-			c, err := s.client.Incr(ctx, ck).Result()
+			c, err := s.addChurn(ctx, s.churnKey(owner, deviceDigest), now)
 			if err != nil {
 				return 0, false, err
 			}
-			if err := s.client.Expire(ctx, ck, churnWindow).Err(); err != nil {
-				return 0, false, err
-			}
-			churn = int(c)
+			churn = c
 		}
 	}
 
@@ -1140,6 +1142,97 @@ func (s *Store) CheckTwin(ctx context.Context, owner, deviceDigest, tokenDigest 
 	defer cancel()
 	return probationScript.Run(ctx, s.client, []string{s.recKey(owner, deviceDigest)},
 		"check", tokenDigest, now.Unix(), int64(twinWatch/time.Second), issued.Unix()).Bool()
+}
+
+// addChurn records a churn at now in the sorted set at key and returns the churns within the
+// last churnWindow. Counting event times keeps the window from sliding forward on every churn.
+func (s *Store) addChurn(ctx context.Context, key string, now time.Time) (int, error) {
+	ms := now.UnixMilli()
+	pipe := s.client.TxPipeline()
+	pipe.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(ms-churnWindow.Milliseconds(), 10))
+	pipe.ZAdd(ctx, key, goredis.Z{Score: float64(ms), Member: rand.Text()})
+	pipe.ZRemRangeByRank(ctx, key, 0, -(maxChurnEvents + 1))
+	pipe.PExpire(ctx, key, churnWindow)
+	count := pipe.ZCard(ctx, key)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return 0, err
+	}
+	return int(count.Val()), nil
+}
+
+// RecordDeviceSignal remembers that the credential reported signal at now, for 24 hours.
+// ZADD GT keeps the newest report time, so a late write with an older time is a no-op.
+func (s *Store) RecordDeviceSignal(ctx context.Context, owner, deviceDigest, tokenDigest, signal string, now time.Time) error {
+	if s.client == nil {
+		return opentivec.ErrStoreUnavailable
+	}
+	if deviceDigest == "" || signal == "" {
+		return nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	k := s.sigKey(owner, deviceDigest, tokenDigest)
+	ms := now.UnixMilli()
+	pipe := s.client.TxPipeline()
+	pipe.ZAddGT(ctx, k, goredis.Z{Score: float64(ms), Member: signal})
+	pipe.ZRemRangeByScore(ctx, k, "-inf", strconv.FormatInt(ms-churnWindow.Milliseconds(), 10))
+	pipe.PExpire(ctx, k, churnWindow)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// DeviceRisk returns the credential's recent signals, churn count, and stored feature codes.
+// A credential under active recovery probation reads its isolated churn and fingerprint,
+// matching StoreFingerprint.
+func (s *Store) DeviceRisk(ctx context.Context, owner, deviceDigest, tokenDigest string, now time.Time) (opentivec.DeviceRisk, error) {
+	var risk opentivec.DeviceRisk
+	if s.client == nil {
+		return risk, opentivec.ErrStoreUnavailable
+	}
+	if deviceDigest == "" {
+		return risk, nil
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	isolated := false
+	if tokenDigest != "" {
+		var err error
+		isolated, err = probationScript.Run(ctx, s.client, []string{s.recKey(owner, deviceDigest)},
+			"status", tokenDigest, now.Unix(), int64(twinWatch/time.Second)).Bool()
+		if err != nil {
+			return risk, err
+		}
+	}
+
+	// Every key shares the owner:device hash tag, so one pipeline stays in one slot.
+	since := "(" + strconv.FormatInt(now.UnixMilli()-churnWindow.Milliseconds(), 10)
+	churnK := s.churnKey(owner, deviceDigest)
+	if isolated {
+		churnK = s.probChurnKey(owner, deviceDigest, tokenDigest)
+	}
+	pipe := s.client.Pipeline()
+	sigs := pipe.ZRangeByScore(ctx, s.sigKey(owner, deviceDigest, tokenDigest), &goredis.ZRangeBy{Min: since, Max: "+inf"})
+	churn := pipe.ZCount(ctx, churnK, since, "+inf")
+	feats := pipe.HKeys(ctx, s.fpKey(owner, deviceDigest))
+	var probFeats *goredis.StringSliceCmd
+	if isolated {
+		probFeats = pipe.HKeys(ctx, s.probFPKey(owner, deviceDigest, tokenDigest))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return risk, err
+	}
+
+	risk.Signals = slices.Sorted(slices.Values(sigs.Val()))
+	risk.Churn = int(churn.Val())
+	codes := feats.Val()
+	if probFeats != nil && len(probFeats.Val()) > 0 {
+		codes = probFeats.Val()
+	}
+	// The baseline hash carries the device ID in its "_id" field.
+	risk.Features = slices.Sorted(slices.Values(slices.DeleteFunc(codes, func(c string) bool { return c == "_id" })))
+	return risk, nil
 }
 
 // RecordEgressDevice records an established device using ipDigest under owner within window.

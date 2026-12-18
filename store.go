@@ -96,3 +96,26 @@ type ProbationFingerprintStore interface {
 		now time.Time,
 	) (churn int, probation bool, err error)
 }
+
+// DeviceRisk is the recent risk state a Store remembers for one credential instance.
+type DeviceRisk struct {
+	Signals  []string // browser signals the credential reported within the last 24 hours, sorted
+	Churn    int      // fingerprint churns observed within the last 24 hours
+	Features []string // feature codes of the stored fingerprint, sorted; empty when none
+}
+
+// DeviceRiskStore is an optional extension implemented by Stores that remember the anomaly
+// signals a browser reports, so later decisions on the same credential can score them.
+// Both store/memory and store/redis implement this interface.
+//
+// Signals belong to the credential instance (deviceDigest, tokenDigest) that reported them.
+// Churn and Features follow StoreFingerprint's isolation: a credential under active recovery
+// probation sees its own isolated observations, any other credential sees the device baseline.
+type DeviceRiskStore interface {
+	// RecordDeviceSignal remembers that the credential reported signal at now, for 24 hours.
+	// A late write carrying an older time never shortens a newer report's window.
+	RecordDeviceSignal(ctx context.Context, owner, deviceDigest, tokenDigest, signal string, now time.Time) error
+
+	// DeviceRisk returns the credential's recent signals, churn count, and stored feature codes.
+	DeviceRisk(ctx context.Context, owner, deviceDigest, tokenDigest string, now time.Time) (DeviceRisk, error)
+}
