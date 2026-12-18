@@ -442,7 +442,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	}
 
 	e.evaluateSignals(ctx, r, owner, tenant, deviceID, subject, ip, ids, now, &dec)
-	risk := e.deviceRisk(ctx, owner, deviceID, now)
+	risk := e.deviceRisk(ctx, owner, claims, now)
 	for _, sig := range e.rememberedSignals(risk) {
 		if !slices.Contains(dec.Signals, sig) {
 			dec.Signals = append(dec.Signals, sig)
@@ -534,7 +534,8 @@ func (e *Engine) BanVisitor(ctx context.Context, r *http.Request, source, reason
 	tenant := e.tenant(r)
 	subject := e.subject(r)
 	session := e.session(r)
-	_, deviceID, _ := e.requestDeviceIdentity(r, now)
+	_, claims, _ := e.requestDeviceClaims(r, now)
+	deviceID := claims.DeviceID
 
 	ids := e.buildIdentifiers(r, subject, deviceID, session, ip)
 	owner := Owner(r.Host, tenant)
@@ -548,7 +549,7 @@ func (e *Engine) BanVisitor(ctx context.Context, r *http.Request, source, reason
 		TenantScope: e.tenantScopeBan,
 	}
 	busyEgress := sharedReason == SharedReasonBusyEgress
-	risk := e.deviceRisk(ctx, owner, deviceID, now)
+	risk := e.deviceRisk(ctx, owner, claims, now)
 	_, trigger := buildDecisionRisk(&Decision{
 		DeviceID:    deviceID,
 		Identifiers: ids,
@@ -813,12 +814,18 @@ func (e *Engine) ReportSignal(ctx context.Context, r *http.Request, action strin
 	if !e.allowedSignals[action] {
 		return false
 	}
+	rs, remember := e.store.(DeviceRiskStore)
+	if r == nil || (!remember && e.signalHandler == nil) {
+		return true
+	}
 	now := e.now()
-	_, deviceID, _ := e.requestDeviceIdentity(r, now)
-	// Remember the signal so later decisions on this device can score it. Reporting is
+	_, claims, _ := e.requestDeviceClaims(r, now)
+	deviceID := claims.DeviceID
+	// Remember the signal so later decisions on this credential can score it. Reporting is
 	// best effort: a store failure must not reject the client's report.
-	if rs, ok := e.store.(DeviceRiskStore); ok && deviceID != "" {
-		_ = rs.RecordDeviceSignal(ctx, Owner(r.Host, e.tenant(r)), IdentityDigest(e.secret, KindDevice, deviceID), action, now)
+	if remember && deviceID != "" {
+		_ = rs.RecordDeviceSignal(ctx, Owner(r.Host, e.tenant(r)),
+			IdentityDigest(e.secret, KindDevice, deviceID), e.tokenDigest(claims.TokenID), action, now)
 	}
 	if e.signalHandler != nil {
 		e.signalHandler(ctx, r, Signal{
@@ -1136,14 +1143,14 @@ func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner str
 	}
 }
 
-// deviceRisk loads what the store remembers about deviceID. It returns the zero value when
-// the store does not implement DeviceRiskStore or the lookup fails.
-func (e *Engine) deviceRisk(ctx context.Context, owner, deviceID string, now time.Time) DeviceRisk {
+// deviceRisk loads what the store remembers about the request's credential. It returns the
+// zero value when the store does not implement DeviceRiskStore or the lookup fails.
+func (e *Engine) deviceRisk(ctx context.Context, owner string, claims DeviceTokenClaims, now time.Time) DeviceRisk {
 	rs, ok := e.store.(DeviceRiskStore)
-	if !ok || deviceID == "" {
+	if !ok || claims.DeviceID == "" {
 		return DeviceRisk{}
 	}
-	risk, err := rs.DeviceRisk(ctx, owner, IdentityDigest(e.secret, KindDevice, deviceID), now)
+	risk, err := rs.DeviceRisk(ctx, owner, IdentityDigest(e.secret, KindDevice, claims.DeviceID), e.tokenDigest(claims.TokenID), now)
 	if err != nil {
 		return DeviceRisk{}
 	}
@@ -1159,14 +1166,21 @@ func (e *Engine) rememberedSignals(risk DeviceRisk) []string {
 	return append(slices.Clone(risk.Signals), SignalFingerprintChurn)
 }
 
-// featureMissingRate is the share of the fingerprint profile absent from the device's stored
-// fingerprint; 0 when the device has none, since nothing was observed to be missing.
+// featureMissingRate is the share of the current fingerprint profile absent from the stored
+// fingerprint; 0 when there is none, since nothing was observed to be missing. Codes outside
+// the profile (e.g. from a profile in use before a restart) do not count as present.
 func (e *Engine) featureMissingRate(risk DeviceRisk) float64 {
 	total := len(e.fpProfile.Weights)
-	if risk.Features <= 0 || total == 0 {
+	if len(risk.Features) == 0 || total == 0 {
 		return 0
 	}
-	return 1 - float64(min(risk.Features, total))/float64(total)
+	present := 0
+	for _, code := range risk.Features {
+		if e.fpProfile.Weights[code] > 0 {
+			present++
+		}
+	}
+	return 1 - float64(present)/float64(total)
 }
 
 func buildDecisionRisk(dec *Decision, churn int, missingRate float64) (infer.RiskInput, telemetry.RiskFeatures) {

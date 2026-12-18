@@ -31,6 +31,7 @@ const (
 	sweepInterval          = time.Minute
 	maxProbationsPerDevice = 16
 	maxEgressTracked       = 64
+	maxChurnEvents         = 64
 )
 
 var (
@@ -103,7 +104,7 @@ type Store struct {
 	edges        map[string]*edgeSet
 	fingerprints map[string]fpEntry
 	networks     map[string]*netSet
-	churns       map[string]counterEntry
+	churns       map[string][]time.Time
 	signals      map[string]map[string]time.Time
 	recoveries   map[string]*probationTable
 	egressDevs   map[string]*egressSet
@@ -123,7 +124,7 @@ func New() *Store {
 		edges:        make(map[string]*edgeSet),
 		fingerprints: make(map[string]fpEntry),
 		networks:     make(map[string]*netSet),
-		churns:       make(map[string]counterEntry),
+		churns:       make(map[string][]time.Time),
 		signals:      make(map[string]map[string]time.Time),
 		recoveries:   make(map[string]*probationTable),
 		egressDevs:   make(map[string]*egressSet),
@@ -535,15 +536,7 @@ func (s *Store) StoreFingerprintWithStatus(_ context.Context, owner, deviceDiges
 				}
 				churn := 0
 				if len(prev) > 0 && matcher.Churned(prev, features) {
-					ck := probChurnKey(owner, deviceDigest, tokenDigest)
-					c := s.churns[ck]
-					if !now.Before(c.expiresAt) {
-						c.count = 0
-					}
-					c.count++
-					c.expiresAt = now.Add(churnWindow)
-					s.churns[ck] = c
-					churn = c.count
+					churn = s.addChurnLocked(probChurnKey(owner, deviceDigest, tokenDigest), now)
 				}
 				pe.features = maps.Clone(features)
 				return churn, true, nil
@@ -554,15 +547,7 @@ func (s *Store) StoreFingerprintWithStatus(_ context.Context, owner, deviceDiges
 	churn := 0
 	if prev, ok := s.fingerprints[fk]; ok && now.Before(prev.expiresAt) {
 		if matcher.Churned(prev.features, features) {
-			ck := churnKey(owner, deviceDigest)
-			c := s.churns[ck]
-			if !now.Before(c.expiresAt) {
-				c.count = 0
-			}
-			c.count++
-			c.expiresAt = now.Add(churnWindow)
-			s.churns[ck] = c
-			churn = c.count
+			churn = s.addChurnLocked(churnKey(owner, deviceDigest), now)
 		}
 	}
 
@@ -668,8 +653,8 @@ func (s *Store) sweepLocked(now time.Time) {
 		return
 	}
 	s.nextSweep = now.Add(sweepInterval)
-	maps.DeleteFunc(s.churns, func(_ string, c counterEntry) bool {
-		return !now.Before(c.expiresAt)
+	maps.DeleteFunc(s.churns, func(_ string, events []time.Time) bool {
+		return liveChurns(events, now) == 0
 	})
 	maps.DeleteFunc(s.signals, func(_ string, sigs map[string]time.Time) bool {
 		maps.DeleteFunc(sigs, func(_ string, exp time.Time) bool { return !now.Before(exp) })
@@ -683,8 +668,33 @@ func (s *Store) sweepLocked(now time.Time) {
 	})
 }
 
-// RecordDeviceSignal remembers that deviceDigest reported signal under owner for 24 hours.
-func (s *Store) RecordDeviceSignal(_ context.Context, owner, deviceDigest, signal string, now time.Time) error {
+// addChurnLocked records a churn at now under key and returns the churns within the last
+// churnWindow. Counting event times keeps the window from sliding forward on every churn.
+func (s *Store) addChurnLocked(key string, now time.Time) int {
+	cut := now.Add(-churnWindow)
+	events := slices.DeleteFunc(s.churns[key], func(t time.Time) bool { return !t.After(cut) })
+	events = append(events, now)
+	if len(events) > maxChurnEvents {
+		events = events[len(events)-maxChurnEvents:]
+	}
+	s.churns[key] = events
+	return len(events)
+}
+
+// liveChurns counts the churns within the last churnWindow.
+func liveChurns(events []time.Time, now time.Time) int {
+	cut := now.Add(-churnWindow)
+	n := 0
+	for _, t := range events {
+		if t.After(cut) {
+			n++
+		}
+	}
+	return n
+}
+
+// RecordDeviceSignal remembers that the credential reported signal at now, for 24 hours.
+func (s *Store) RecordDeviceSignal(_ context.Context, owner, deviceDigest, tokenDigest, signal string, now time.Time) error {
 	if deviceDigest == "" || signal == "" {
 		return nil
 	}
@@ -692,18 +702,20 @@ func (s *Store) RecordDeviceSignal(_ context.Context, owner, deviceDigest, signa
 	defer s.mu.Unlock()
 	s.sweepLocked(now)
 
-	k := fpKey(owner, deviceDigest)
+	k := probChurnKey(owner, deviceDigest, tokenDigest)
 	sigs := s.signals[k]
 	if sigs == nil {
 		sigs = make(map[string]time.Time)
 		s.signals[k] = sigs
 	}
-	sigs[signal] = now.Add(churnWindow)
+	if exp := now.Add(churnWindow); exp.After(sigs[signal]) {
+		sigs[signal] = exp
+	}
 	return nil
 }
 
-// DeviceRisk returns the signals, churn count, and stored fingerprint size of deviceDigest.
-func (s *Store) DeviceRisk(_ context.Context, owner, deviceDigest string, now time.Time) (opentivec.DeviceRisk, error) {
+// DeviceRisk returns the credential's recent signals, churn count, and stored feature codes.
+func (s *Store) DeviceRisk(_ context.Context, owner, deviceDigest, tokenDigest string, now time.Time) (opentivec.DeviceRisk, error) {
 	var risk opentivec.DeviceRisk
 	if deviceDigest == "" {
 		return risk, nil
@@ -711,19 +723,28 @@ func (s *Store) DeviceRisk(_ context.Context, owner, deviceDigest string, now ti
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	k := fpKey(owner, deviceDigest)
-	for sig, exp := range s.signals[k] {
+	for sig, exp := range s.signals[probChurnKey(owner, deviceDigest, tokenDigest)] {
 		if now.Before(exp) {
 			risk.Signals = append(risk.Signals, sig)
 		}
 	}
 	slices.Sort(risk.Signals)
-	if c := s.churns[churnKey(owner, deviceDigest)]; now.Before(c.expiresAt) {
-		risk.Churn = c.count
+
+	var feats fingerprint.Features
+	if base, ok := s.fingerprints[fpKey(owner, deviceDigest)]; ok && now.Before(base.expiresAt) {
+		feats = base.features
 	}
-	if fp, ok := s.fingerprints[k]; ok && now.Before(fp.expiresAt) {
-		risk.Features = len(fp.features)
+	churnK := churnKey(owner, deviceDigest)
+	if tbl := s.recoveries[recKey(owner, deviceDigest)]; tbl != nil && tokenDigest != "" {
+		if pe, ok := tbl.entries[tokenDigest]; ok && pe.active(now.Unix()) {
+			churnK = probChurnKey(owner, deviceDigest, tokenDigest)
+			if len(pe.features) > 0 {
+				feats = pe.features
+			}
+		}
 	}
+	risk.Churn = liveChurns(s.churns[churnK], now)
+	risk.Features = slices.Sorted(maps.Keys(feats))
 	return risk, nil
 }
 

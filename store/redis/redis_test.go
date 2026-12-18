@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -1410,39 +1411,84 @@ func TestStoreFingerprintRewritesBaselineAtomically(t *testing.T) {
 }
 
 func TestDeviceRisk(t *testing.T) {
-	ctx := context.Background()
-	now := time.Unix(1700000000, 0).UTC()
 	s, mr := newTestStore(t, redis.WithClusterHashTags(true))
-	const owner, dev = "example.com|", "dev-1"
+	testDeviceRisk(t, s, s, mr.FastForward)
+}
 
-	// miniredis expires keys on its own clock, so FastForward keeps it in step with now.
-	for _, seed := range []string{"a", "b"} {
-		if _, err := s.StoreFingerprint(ctx, owner, dev, "id-1", "tok-1", makeFeatures(seed), "", nil, now); err != nil {
+func testDeviceRisk(t *testing.T, s opentivec.DeviceRiskStore, fp opentivec.Store, advance func(time.Duration)) {
+	t.Helper()
+	ctx := context.Background()
+	t0 := time.Unix(1700000000, 0).UTC()
+	const owner, dev, tokA, tokB = "example.com|", "dev-1", "tok-a", "tok-b"
+	elapsed := time.Duration(0)
+	at := func(d time.Duration) time.Time {
+		if d > elapsed {
+			advance(d - elapsed)
+			elapsed = d
+		}
+		return t0.Add(d)
+	}
+	full := slices.Sorted(maps.Keys(makeFeatures("x")))
+	partial := func(seed string) fingerprint.Features {
+		f := fingerprint.Features{}
+		for _, c := range full[:12] {
+			f[c] = seed + c
+		}
+		return f
+	}
+	store := func(tok string, f fingerprint.Features, d time.Duration) int {
+		t.Helper()
+		churn, err := fp.StoreFingerprint(ctx, owner, dev, "id-1", tok, f, "", nil, at(d))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return churn
+	}
+	signal := func(tok, sig string, d time.Duration) {
+		t.Helper()
+		if err := s.RecordDeviceSignal(ctx, owner, dev, tok, sig, t0.Add(d)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := s.RecordDeviceSignal(ctx, owner, dev, opentivec.SignalCanvasNoise, now); err != nil {
-		t.Fatal(err)
-	}
-	mr.FastForward(time.Hour)
-	if err := s.RecordDeviceSignal(ctx, owner, dev, opentivec.SignalProtoTamper, now.Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-
-	risk, err := s.DeviceRisk(ctx, owner, dev, now.Add(time.Hour))
-	want := opentivec.DeviceRisk{Signals: []string{opentivec.SignalCanvasNoise, opentivec.SignalProtoTamper}, Churn: 1, Features: 24}
-	if err != nil || !reflect.DeepEqual(risk, want) {
-		t.Fatalf("DeviceRisk = %+v, %v; want %+v", risk, err, want)
-	}
-	if risk, err := s.DeviceRisk(ctx, owner, "dev-2", now); err != nil || !reflect.DeepEqual(risk, opentivec.DeviceRisk{}) {
-		t.Fatalf("unknown device must have no risk, got %+v, %v", risk, err)
+	expect := func(tok string, d time.Duration, want opentivec.DeviceRisk) {
+		t.Helper()
+		got, err := s.DeviceRisk(ctx, owner, dev, tok, at(d))
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("DeviceRisk(%s, +%v) = %+v, %v; want %+v", tok, d, got, err, want)
+		}
 	}
 
-	// Each signal keeps its own 24h window; churn expires with its counter.
-	mr.FastForward(23*time.Hour + 30*time.Minute)
-	risk, _ = s.DeviceRisk(ctx, owner, dev, now.Add(24*time.Hour+30*time.Minute))
-	want = opentivec.DeviceRisk{Signals: []string{opentivec.SignalProtoTamper}, Features: 24}
-	if !reflect.DeepEqual(risk, want) {
-		t.Fatalf("DeviceRisk after 24h = %+v, want %+v", risk, want)
+	store(tokA, makeFeatures("a"), 0)
+	if churn := store(tokA, makeFeatures("b"), 0); churn != 1 {
+		t.Fatalf("first churn = %d, want 1", churn)
+	}
+	at(2 * time.Hour)
+	signal(tokA, opentivec.SignalCanvasNoise, 2*time.Hour)
+	signal(tokA, opentivec.SignalCanvasNoise, time.Hour) // a late write with an older time
+	if churn := store(tokA, makeFeatures("a"), 13*time.Hour); churn != 2 {
+		t.Fatalf("second churn = %d, want 2", churn)
+	}
+
+	expect(tokA, 14*time.Hour, opentivec.DeviceRisk{Signals: []string{opentivec.SignalCanvasNoise}, Churn: 2, Features: full})
+	expect(tokB, 14*time.Hour, opentivec.DeviceRisk{Churn: 2, Features: full}) // signals belong to the reporting credential
+	// The late write did not shorten the window, and the 0h churn has left the 24h window.
+	expect(tokA, 25*time.Hour+30*time.Minute, opentivec.DeviceRisk{Signals: []string{opentivec.SignalCanvasNoise}, Churn: 1, Features: full})
+	// Churns at 13h and 26h: the window counts events, it does not restart on each churn.
+	if churn := store(tokA, makeFeatures("b"), 26*time.Hour); churn != 2 {
+		t.Fatalf("churn at 26h = %d, want 2", churn)
+	}
+	expect(tokA, 26*time.Hour, opentivec.DeviceRisk{Churn: 2, Features: full})
+
+	// A recovered credential on the same device stays isolated during probation.
+	if err := fp.MarkRecovered(ctx, owner, dev, tokB, t0.Add(26*time.Hour), t0.Add(30*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	store(tokB, makeFeatures("c"), 26*time.Hour)
+	store(tokB, partial("d"), 26*time.Hour)
+	signal(tokB, opentivec.SignalProtoTamper, 26*time.Hour)
+	expect(tokB, 27*time.Hour, opentivec.DeviceRisk{Signals: []string{opentivec.SignalProtoTamper}, Churn: 2, Features: full[:12]})
+	expect(tokA, 27*time.Hour, opentivec.DeviceRisk{Churn: 2, Features: full})
+	if got, err := s.DeviceRisk(ctx, owner, "dev-2", tokA, t0); err != nil || !reflect.DeepEqual(got, opentivec.DeviceRisk{}) {
+		t.Fatalf("unknown device: %+v, %v", got, err)
 	}
 }
