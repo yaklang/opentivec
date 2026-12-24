@@ -81,18 +81,20 @@ local function matchHashPairs(key, pairsList)
   return true
 end
 
-local function parseRiskHitsForIncrement(raw)
-  if raw == false or raw == nil or raw == '' then
-    return true, 0
+local function parseOptionalUint64(raw)
+  if raw == false or raw == nil then
+    return true, 0, '0'
   end
-  local digits = string.match(raw, '^0*(%d+)$')
-  if not digits then
-    return false, 0
+  if raw == '0' then
+    return true, 0, '0'
   end
-  if #digits > 19 or (#digits == 19 and digits >= '9223372036854775807') then
-    return false, 0
+  if not string.match(raw, '^[1-9]%d*$') then
+    return false, 0, ''
   end
-  return true, tonumber(digits)
+  if #raw > 19 or (#raw == 19 and raw > '9223372036854775807') then
+    return false, 0, ''
+  end
+  return true, tonumber(raw), raw
 end
 
 local function nextRiskKeys(stored, dedupKey, nowSec, maxKeys, winSec)
@@ -155,20 +157,14 @@ end
 local function advanceHold(holdKey, netHundredths, nowSec, cfg)
   local state = redis.call('HMGET', holdKey, 'level', 'since', 'below', 'last')
   local had = state[1] ~= false
-  local level = tonumber(state[1] or 0)
-  local since = tonumber(state[2] or 0)
-  local below = tonumber(state[3] or 0)
-  local last = tonumber(state[4] or 0)
-  if not isFinite(level) or not isFinite(since) or not isFinite(below) or not isFinite(last) then
+  local ok1, level = parseOptionalUint64(state[1])
+  local ok2, since = parseOptionalUint64(state[2])
+  local ok3, below = parseOptionalUint64(state[3])
+  local ok4, last = parseOptionalUint64(state[4])
+  if not ok1 or not ok2 or not ok3 or not ok4 then
     return nil
   end
-  if level < 0 or level > 3 or level % 1 ~= 0 then
-    return nil
-  end
-  if since < 0 or below < 0 or last < 0 or since % 1 ~= 0 or below % 1 ~= 0 or last % 1 ~= 0 then
-    return nil
-  end
-  if last > nowSec then
+  if level > 3 or last > nowSec then
     return nil
   end
   if level > 0 and (since <= 0 or since > last or below > last) then
@@ -207,8 +203,15 @@ local function computeRisk(pKey, inp, nowSec, cfg)
       return nil, 'ERR non-finite persisted risk'
     end
   end
-  local prevTS = tonumber(prof[2]) or 0
-  local prevFZ = tonumber(prof[3]) or 0
+  local tsOK, prevTS = parseOptionalUint64(prof[2])
+  local fzOK, prevFZ = parseOptionalUint64(prof[3])
+  if not tsOK or not fzOK then
+    return nil, 'ERR invalid persisted risk timestamp'
+  end
+  local hitsOK, _, prevHitsStr = parseOptionalUint64(prof[4])
+  if not hitsOK then
+    return nil, 'ERR invalid persisted risk_hits'
+  end
   local prevKeys = prof[5] or ''
   if prevR < 0 then prevR = 0 end
   if prevR > cfg.maxRisk then prevR = cfg.maxRisk end
@@ -260,14 +263,11 @@ local function computeRisk(pKey, inp, nowSec, cfg)
     end
   end
 
-  local prevHits = tonumber(prof[4]) or 0
-  local finalHits, finalTS = prevHits, prevTS
+  local finalTS = prevTS
   if acc == 1 then
-    local hitsOK, parsedHits = parseRiskHitsForIncrement(prof[4])
-    if not hitsOK then
-      return nil, 'ERR risk_hits integer overflow or invalid'
+    if prevHitsStr == '9223372036854775807' then
+      return nil, 'ERR risk_hits integer overflow'
     end
-    finalHits = parsedHits + 1
     finalTS = nowSec
   end
 
@@ -284,7 +284,7 @@ local function computeRisk(pKey, inp, nowSec, cfg)
     dedup = dedup,
     writeKeys = writeKeys,
     finalKeys = finalKeys,
-    finalHits = finalHits,
+    prevHitsStr = prevHitsStr,
     finalTS = finalTS,
   }, nil
 end
@@ -332,6 +332,7 @@ if not isFinite(cfg.hlLow) or not isFinite(cfg.hlHigh) or not isFinite(cfg.rHigh
    not isFinite(cfg.alphaHigh) or not isFinite(cfg.alphaSplit) or not isFinite(cfg.netResMin) then
   return redis.error_reply('ERR non-finite policy parameter')
 end
+cfg.maxRisk = math.max(0.01, math.floor(cfg.maxRisk * 100 + 1e-9) / 100)
 
 local numTargets = tonumber(nextArg())
 local seenProfiles = {}
@@ -423,18 +424,20 @@ end
 local out = { 'OK' }
 for _, item in ipairs(plan) do
   local rk, hd, inp = item.rk, item.hd, item.inp
+  local finalHitsStr = rk.prevHitsStr
   if rk.acc == 1 then
     redis.call('HSET', item.pKey,
       'v', '1',
       'risk', string.format('%.2f', rk.newR),
       'risk_ts', tostring(nowSec),
-      'risk_fz', tostring(rk.newFZ),
+      'risk_fz', string.format('%.0f', rk.newFZ),
       'updated_at', tostring(nowSec)
     )
     if rk.writeKeys then
       redis.call('HSET', item.pKey, 'risk_keys', rk.writeKeys)
     end
     redis.call('HINCRBY', item.pKey, 'risk_hits', 1)
+    finalHitsStr = redis.call('HGET', item.pKey, 'risk_hits') or '0'
     redis.call('EXPIRE', item.pKey, cfg.profileTTL)
   end
   if inp.hasQuota == 1 then
@@ -451,11 +454,11 @@ for _, item in ipairs(plan) do
   table.insert(out, string.format('%.2f', rk.decayedR))
   table.insert(out, string.format('%.2f', rk.newR))
   table.insert(out, string.format('%.2f', rk.netRisk))
-  table.insert(out, tostring(rk.newFZ))
+  table.insert(out, string.format('%.0f', rk.newFZ))
   table.insert(out, tostring(rk.acc))
   table.insert(out, tostring(rk.dedup))
-  table.insert(out, tostring(rk.finalHits))
-  table.insert(out, tostring(rk.finalTS))
+  table.insert(out, finalHitsStr)
+  table.insert(out, string.format('%.0f', rk.finalTS))
   table.insert(out, rk.finalKeys)
   table.insert(out, tostring(hd.level))
   table.insert(out, tostring(hd.since))

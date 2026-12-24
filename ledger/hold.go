@@ -16,15 +16,17 @@ type HoldState struct {
 
 // ParseHoldState decodes a Redis hold hash ("level", "since", "below", "last") and
 // reports whether the persisted fields satisfy state invariants.
+// Absent fields default to 0; present fields must be canonical non-negative base-10 integers
+// (empty strings and fractional strings like "0.0" are rejected, matching ledger_commit.lua).
 func ParseHoldState(fields map[string]string) (HoldState, bool) {
 	if len(fields) == 0 {
 		return HoldState{}, true
 	}
-	level, err1 := parseOptionalInt64(fields["level"])
-	since, err2 := parseOptionalInt64(fields["since"])
-	below, err3 := parseOptionalInt64(fields["below"])
-	last, err4 := parseOptionalInt64(fields["last"])
-	if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
+	level, ok1 := parseHoldField(fields, "level")
+	since, ok2 := parseHoldField(fields, "since")
+	below, ok3 := parseHoldField(fields, "below")
+	last, ok4 := parseHoldField(fields, "last")
+	if !ok1 || !ok2 || !ok3 || !ok4 {
 		return HoldState{}, false
 	}
 	s := HoldState{
@@ -109,11 +111,27 @@ func AdvanceHysteresisHold(state HoldState, netRisk float64, now time.Time, para
 	}, true
 }
 
-func parseOptionalInt64(raw string) (int64, error) {
-	if raw == "" {
-		return 0, nil
+func parseHoldField(fields map[string]string, key string) (int64, bool) {
+	raw, exists := fields[key]
+	if !exists {
+		return 0, true
 	}
-	return strconv.ParseInt(raw, 10, 64)
+	if raw == "0" {
+		return 0, true
+	}
+	if raw == "" || raw[0] < '1' || raw[0] > '9' {
+		return 0, false
+	}
+	for i := 1; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func toHundredths(v float64) int64 {

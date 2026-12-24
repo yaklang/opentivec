@@ -344,34 +344,99 @@ func TestCommitRiskAndHoldPreChecksQuotasCASAndSafety(t *testing.T) {
 		t.Fatal("duplicate target must write zero keys")
 	}
 
-	// P1-1: MaxInt64 risk_hits on target 2 aborts atomically before writing target 1.
+	// P1-1: Non-canonical risk_hits ("", "01") or MaxInt64 on target 2 aborts atomically before writing target 1.
 	idClean := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-clean"}
-	idMax := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-maxhits"}
-	mr.HSet(s.ProfileKey(owner, idMax.Kind, idMax.Digest), "v", "1", "risk", "10.00", "risk_hits", "9223372036854775807")
-	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
-		Owner: owner,
-		Now:   now,
-		Targets: []redis.LedgerCommitTarget{
-			{ID: idClean, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
-			{ID: idMax, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
-		},
-	}); err == nil {
-		t.Fatal("expected MaxInt64 risk_hits overflow error")
-	}
-	if mr.Exists(s.ProfileKey(owner, idClean.Kind, idClean.Digest)) {
-		t.Fatal("MaxInt64 overflow on target 2 must abort writes on target 1")
+	for name, badHits := range map[string]string{
+		"empty":     "",
+		"lead_zero": "01",
+		"max_int64": "9223372036854775807",
+	} {
+		idBad := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-badhits-" + name}
+		mr.HSet(s.ProfileKey(owner, idBad.Kind, idBad.Digest), "v", "1", "risk", "10.00", "risk_hits", badHits)
+		if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+			Owner: owner,
+			Now:   now,
+			Targets: []redis.LedgerCommitTarget{
+				{ID: idClean, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+				{ID: idBad, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+			},
+		}); err == nil {
+			t.Fatalf("risk_hits=%q (%s): expected pre-write validation error", badHits, name)
+		}
+		if mr.Exists(s.ProfileKey(owner, idClean.Kind, idClean.Digest)) {
+			t.Fatalf("risk_hits=%q (%s): must abort writes on target 1", badHits, name)
+		}
 	}
 
-	// P1-4: Negative since at level=0 rejected in Lua just like Go.
-	idHoldNeg := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-hold-neg"}
-	mr.HSet(s.HoldKey(owner, site, idHoldNeg.Kind, idHoldNeg.Digest), "level", "0", "since", "-1", "below", "0", "last", "0")
-	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
-		Owner:     owner,
-		SiteScope: site,
-		Now:       now,
-		Targets:   []redis.LedgerCommitTarget{{ID: idHoldNeg, Signal: ledger.EvidenceSignal{RiskScore: 60, AccumulateRisk: true}}},
-	}); !errors.Is(err, redis.ErrHoldStateInvalid) {
-		t.Fatalf("expected ErrHoldStateInvalid for level=0 since=-1, got %v", err)
+	// P1-1: MaxInt64 - 1 increments cleanly to exact MaxInt64 without scientific notation or RiskHits=0.
+	idMaxMinusOne := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-max-minus-1"}
+	mr.HSet(s.ProfileKey(owner, idMaxMinusOne.Kind, idMaxMinusOne.Digest), "v", "1", "risk", "10.00", "risk_hits", "9223372036854775806")
+	maxRes, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:   owner,
+		Now:     now,
+		Targets: []redis.LedgerCommitTarget{{ID: idMaxMinusOne, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}}},
+	})
+	if err != nil || len(maxRes.Targets) != 1 || maxRes.Targets[0].RiskHits != math.MaxInt64 {
+		t.Fatalf("MaxInt64-1 increment: res=%+v err=%v want RiskHits=%d", maxRes, err, math.MaxInt64)
+	}
+	if got := mr.HGet(s.ProfileKey(owner, idMaxMinusOne.Kind, idMaxMinusOne.Digest), "risk_hits"); got != "9223372036854775807" {
+		t.Fatalf("persisted MaxInt64 risk_hits = %q", got)
+	}
+
+	// P1-4: Persisted NaN/Inf in risk_ts or risk_fz aborts atomically before writing target 1.
+	for name, pair := range map[string][2]string{
+		"ts_nan": {"risk_ts", "nan"},
+		"fz_inf": {"risk_fz", "inf"},
+	} {
+		idBadTS := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-badts-" + name}
+		mr.HSet(s.ProfileKey(owner, idBadTS.Kind, idBadTS.Digest), "v", "1", "risk", "10.00", pair[0], pair[1])
+		if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+			Owner: owner,
+			Now:   now,
+			Targets: []redis.LedgerCommitTarget{
+				{ID: idClean, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+				{ID: idBadTS, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+			},
+		}); err == nil {
+			t.Fatalf("%s: expected invalid persisted timestamp error", name)
+		}
+		if mr.Exists(s.ProfileKey(owner, idClean.Kind, idClean.Digest)) {
+			t.Fatalf("%s: must abort writes on target 1", name)
+		}
+	}
+
+	// P1-4: MaxRisk=100.009 + HardBlock writes 100.00 and reads back cleanly under the same PolicyParams.
+	idFracMax := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-frac-max"}
+	fracParams := ledger.PolicyParams{MaxRisk: 100.009}
+	fracCommit, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:   owner,
+		Now:     now,
+		Params:  fracParams,
+		Targets: []redis.LedgerCommitTarget{{ID: idFracMax, Signal: ledger.EvidenceSignal{HardBlock: true, Level: ledger.LevelE3}}},
+	})
+	if err != nil || len(fracCommit.Targets) != 1 || fracCommit.Targets[0].NewRisk != 100.00 {
+		t.Fatalf("MaxRisk=100.009 HardBlock commit: res=%+v err=%v", fracCommit, err)
+	}
+	fracPipe, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: "app.example.com", Tenant: "acme", IDs: []opentivec.Identifier{idFracMax},
+		ReadProfiles: true, Params: fracParams, Now: now,
+	})
+	if err != nil || fracPipe.Profiles[idFracMax.Kind+":"+idFracMax.Digest] == nil || fracPipe.Profiles[idFracMax.Kind+":"+idFracMax.Digest].Risk != 100.00 {
+		t.Fatalf("MaxRisk=100.009 pipeline readback failed: res=%+v err=%v", fracPipe, err)
+	}
+
+	// P1-4 & P2: Invalid hold fields (since="-1", "", "0.0") rejected identically in Lua and Go.
+	for name, badSince := range map[string]string{"neg": "-1", "empty": "", "float": "0.0"} {
+		idHoldBad := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-hold-" + name}
+		mr.HSet(s.HoldKey(owner, site, idHoldBad.Kind, idHoldBad.Digest), "level", "0", "since", badSince, "below", "0", "last", "0")
+		if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+			Owner:     owner,
+			SiteScope: site,
+			Now:       now,
+			Targets:   []redis.LedgerCommitTarget{{ID: idHoldBad, Signal: ledger.EvidenceSignal{RiskScore: 60, AccumulateRisk: true}}},
+		}); !errors.Is(err, redis.ErrHoldStateInvalid) {
+			t.Fatalf("hold since=%q (%s): expected ErrHoldStateInvalid, got %v", badSince, name, err)
+		}
 	}
 
 	// P1-4: Non-finite inputs rejected cleanly.

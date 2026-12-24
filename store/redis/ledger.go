@@ -366,15 +366,18 @@ func parseLedgerCommitResult(raw []string, targets []LedgerCommitTarget) (Ledger
 	out := make([]LedgerCommitTargetResult, len(targets))
 	for i, t := range targets {
 		base := 1 + i*stride
-		decayed, _ := strconv.ParseFloat(raw[base], 64)
-		newR, _ := strconv.ParseFloat(raw[base+1], 64)
-		netR, _ := strconv.ParseFloat(raw[base+2], 64)
-		fz, _ := strconv.ParseInt(raw[base+3], 10, 64)
-		hits, _ := strconv.Atoi(raw[base+6])
-		ts, _ := strconv.ParseInt(raw[base+7], 10, 64)
-		hLevel, _ := strconv.Atoi(raw[base+9])
-		hSince, _ := strconv.ParseInt(raw[base+10], 10, 64)
-		hBelow, _ := strconv.ParseInt(raw[base+11], 10, 64)
+		decayed, err1 := strconv.ParseFloat(raw[base], 64)
+		newR, err2 := strconv.ParseFloat(raw[base+1], 64)
+		netR, err3 := strconv.ParseFloat(raw[base+2], 64)
+		fz, err4 := strconv.ParseInt(raw[base+3], 10, 64)
+		hits, err5 := strconv.Atoi(raw[base+6])
+		ts, err6 := strconv.ParseInt(raw[base+7], 10, 64)
+		hLevel, err7 := strconv.Atoi(raw[base+9])
+		hSince, err8 := strconv.ParseInt(raw[base+10], 10, 64)
+		hBelow, err9 := strconv.ParseInt(raw[base+11], 10, 64)
+		if err := errors.Join(err1, err2, err3, err4, err5, err6, err7, err8, err9); err != nil {
+			return LedgerCommitResult{}, fmt.Errorf("opentivec/redis: malformed ledger commit result: %w", err)
+		}
 		out[i] = LedgerCommitTargetResult{
 			ID:             t.ID,
 			DecayedRisk:    decayed,

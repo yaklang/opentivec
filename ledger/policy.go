@@ -82,7 +82,7 @@ func (p PolicyParams) Normalized() PolicyParams {
 	p.RiskHighSplit = posFloat(p.RiskHighSplit, def.RiskHighSplit)
 	p.FreezeWindow = posDur(p.FreezeWindow, def.FreezeWindow)
 	p.FreezeMinRiskScore = posFloat(p.FreezeMinRiskScore, def.FreezeMinRiskScore)
-	p.MaxRisk = posFloat(p.MaxRisk, def.MaxRisk)
+	p.MaxRisk = alignMaxRisk(posFloat(p.MaxRisk, def.MaxRisk))
 
 	p.AlphaLowTrust = posFloat(p.AlphaLowTrust, def.AlphaLowTrust)
 	p.AlphaHighTrust = posFloat(p.AlphaHighTrust, def.AlphaHighTrust)
@@ -167,4 +167,14 @@ func posFloat(v, def float64) float64 {
 		return def
 	}
 	return v
+}
+
+// alignMaxRisk truncates MaxRisk to 2 decimal places (minimum 0.01) so that rounded
+// risk values capped at MaxRisk always satisfy ValidProfileFieldsForPolicy.
+func alignMaxRisk(v float64) float64 {
+	aligned := math.Floor(v*100+1e-9) / 100
+	if aligned < 0.01 {
+		return 0.01
+	}
+	return aligned
 }

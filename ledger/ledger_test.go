@@ -265,6 +265,21 @@ func TestAdvanceHysteresisHoldParameterized(t *testing.T) {
 	if _, ok := AdvanceHysteresisHold(HoldState{Level: 0, Since: -1}, 10, start, custom); ok {
 		t.Fatal("negative Since at level=0 must return ok=false")
 	}
+
+	// ParseHoldState accepts absent fields and "0", rejects "", "0.0", "01", "-1".
+	if hs, ok := ParseHoldState(map[string]string{"level": "0"}); !ok || hs.Level != 0 {
+		t.Fatalf("expected absent since to default to 0, got %+v ok=%v", hs, ok)
+	}
+	for _, bad := range []map[string]string{
+		{"level": "0", "since": ""},
+		{"level": "0", "since": "0.0"},
+		{"level": "0", "since": "01"},
+		{"level": "0", "since": "-1"},
+	} {
+		if _, ok := ParseHoldState(bad); ok {
+			t.Fatalf("ParseHoldState(%v) must fail", bad)
+		}
+	}
 }
 
 func TestPolicyZeroValueSafetyMaxRiskAndCeilSeconds(t *testing.T) {
@@ -277,7 +292,16 @@ func TestPolicyZeroValueSafetyMaxRiskAndCeilSeconds(t *testing.T) {
 		t.Fatalf("unexpected normalized partial params: %+v", partial)
 	}
 
-	// Custom MaxRisk is honored by ValidProfileFieldsForPolicy and MarshalFields.
+	// Custom MaxRisk is aligned to 2 decimals so HardBlock output always passes ValidProfileFieldsForPolicy.
+	fracMax := PolicyParams{MaxRisk: 100.009}
+	hb := EvaluateRiskUpdate(nil, EvidenceSignal{HardBlock: true, Level: LevelE3}, 0, 0, time.Unix(1800000000, 0).UTC(), fracMax)
+	if hb.NewRisk != 100.00 {
+		t.Fatalf("MaxRisk=100.009 HardBlock: got %.2f want 100.00", hb.NewRisk)
+	}
+	if !ValidProfileFieldsForPolicy((&Profile{Risk: hb.NewRisk}).MarshalFields(), fracMax) {
+		t.Fatal("HardBlock output under MaxRisk=100.009 must pass ValidProfileFieldsForPolicy")
+	}
+
 	customMax := PolicyParams{MaxRisk: 200}
 	if !ValidProfileFieldsForPolicy(map[string]string{"v": "1", "risk": "150.00"}, customMax) {
 		t.Fatal("risk=150 should be valid when MaxRisk=200")
