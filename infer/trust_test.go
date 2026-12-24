@@ -130,6 +130,38 @@ func TestAssessTrustNewDeviceAndWeakIdentityFailClosed(t *testing.T) {
 	}
 }
 
+func TestAssessTrustVerifiedSubjectNewVsMatureDevice(t *testing.T) {
+	// Verified subject on a new device MUST fail closed to zero trust regardless of
+	// account verification or historical baseline.
+	for _, age := range []time.Duration{0, 30 * time.Minute, 5*time.Hour + 59*time.Minute} {
+		in := veteranFamiliarInput()
+		in.HasVerifiedSubject = true
+		in.HasDeviceIdentity = true
+		in.DeviceAge = age
+		got := AssessTrust(in)
+		if got.TrustScore != 0 || got.Tier != TrustTierNone || got.DeductionFactor != 0 || got.VetoReason != "device_too_new" {
+			t.Fatalf("verified subject + new device (age=%v) must fail closed, got %+v", age, got)
+		}
+	}
+
+	// Verified subject on an established device (>= MinDeviceAge) earns positive trust,
+	// and a mature device on a familiar endpoint reaches TrustTierHigh.
+	established := veteranFamiliarInput()
+	established.DeviceAge = 6 * time.Hour
+	gotEst := AssessTrust(established)
+	if gotEst.VetoReason != "" || gotEst.TrustScore <= 0 || gotEst.DeductionFactor <= 0 {
+		t.Fatalf("verified subject + 6h established device should earn positive trust, got %+v", gotEst)
+	}
+
+	mature := veteranFamiliarInput()
+	mature.DeviceAge = 14 * 24 * time.Hour
+	gotMature := AssessTrust(mature)
+	if gotMature.Tier != TrustTierHigh || gotMature.TrustScore <= gotEst.TrustScore {
+		t.Fatalf("expected mature device (%.3f, %s) > 6h device (%.3f, %s)",
+			gotMature.TrustScore, gotMature.Tier, gotEst.TrustScore, gotEst.Tier)
+	}
+}
+
 func TestAssessTrustDriftAndCrossLayerContradictionsFailClosed(t *testing.T) {
 	cases := []struct {
 		name     string

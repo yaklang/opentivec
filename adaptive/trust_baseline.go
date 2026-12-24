@@ -221,6 +221,11 @@ func (t *TrustBaselineTracker) ResetDrift(entityKey string, at time.Time) {
 		return
 	}
 	node := elem.Value.(*entityBaselineNode)
+	if at.Sub(node.lastSeen) > t.cfg.EntityTTL {
+		t.order.Remove(elem)
+		delete(t.entities, entityKey)
+		return
+	}
 	t.order.MoveToFront(elem)
 	if at.After(node.lastSeen) {
 		node.lastSeen = at
@@ -472,16 +477,38 @@ func (t *TrustBaselineTracker) evictEndpointIfFullLocked(node *entityBaselineNod
 	if len(node.endpoints) < t.cfg.MaxEndpointsPerEntity {
 		return
 	}
+	if victimKey, _ := findEvictEndpoint(node.endpoints); victimKey != "" {
+		delete(node.endpoints, victimKey)
+	}
+}
+
+func findEvictEndpoint(endpoints map[string]*endpointBaselineState) (string, *endpointBaselineState) {
 	var victimKey string
 	var victim *endpointBaselineState
-	for k, ep := range node.endpoints {
+	for k, ep := range endpoints {
 		if victim == nil || endpointEvictBefore(ep, k, victim, victimKey) {
 			victimKey = k
 			victim = ep
 		}
 	}
-	if victimKey != "" {
-		delete(node.endpoints, victimKey)
+	return victimKey, victim
+}
+
+func insertEndpointBounded(endpoints map[string]*endpointBaselineState, key string, state *endpointBaselineState, limit int) {
+	if existing, ok := endpoints[key]; ok {
+		if !endpointEvictBefore(state, key, existing, key) {
+			endpoints[key] = state
+		}
+		return
+	}
+	if len(endpoints) < limit {
+		endpoints[key] = state
+		return
+	}
+	victimKey, victim := findEvictEndpoint(endpoints)
+	if victim != nil && endpointEvictBefore(victim, victimKey, state, key) {
+		delete(endpoints, victimKey)
+		endpoints[key] = state
 	}
 }
 
@@ -598,10 +625,7 @@ func restoreEntityNode(es EntityBaselineSnapshot, cfg TrustBaselineConfig) *enti
 		if norm == "" {
 			continue
 		}
-		if len(node.endpoints) >= cfg.MaxEndpointsPerEntity {
-			break
-		}
-		node.endpoints[norm] = &endpointBaselineState{
+		state := &endpointBaselineState{
 			endpoint:   norm,
 			requests:   ep.Requests,
 			activeDays: normalizeDays(ep.ActiveDays, cfg.ActiveDayHorizon),
@@ -610,6 +634,7 @@ func restoreEntityNode(es EntityBaselineSnapshot, cfg TrustBaselineConfig) *enti
 			firstSeen:  ep.FirstSeen,
 			lastSeen:   ep.LastSeen,
 		}
+		insertEndpointBounded(node.endpoints, norm, state, cfg.MaxEndpointsPerEntity)
 	}
 	return node
 }
@@ -661,7 +686,11 @@ func normalizeDays(days []int64, horizon int) []int64 {
 	slices.Sort(out)
 	out = slices.Compact(out)
 	cutoff := out[len(out)-1] - int64(horizon) + 1
-	return pruneDaysBefore(out, cutoff)
+	out = pruneDaysBefore(out, cutoff)
+	if cap(out) > len(out) {
+		return slices.Clone(out)
+	}
+	return out
 }
 
 func pruneDaysBefore(days []int64, cutoff int64) []int64 {

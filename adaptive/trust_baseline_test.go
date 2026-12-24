@@ -210,6 +210,81 @@ func TestTrustBaselineTrackerBoundsCompactAndSnapshotRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTrustBaselineTrackerResetDriftDoesNotResurrectExpiredEntity(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	tr := NewTrustBaselineTracker(TrustBaselineConfig{
+		EntityTTL: 7 * 24 * time.Hour,
+		Now:       func() time.Time { return t0 },
+	})
+
+	for i := range 10 {
+		tr.Observe(TrustObservation{
+			EntityKey: "stale:ent",
+			Endpoint:  "POST /api/orders/create",
+			Time:      t0.Add(time.Duration(i) * time.Minute),
+		})
+	}
+
+	expiredAt := t0.Add(8 * 24 * time.Hour)
+	tr.ResetDrift("stale:ent", expiredAt)
+	if tr.Len() != 0 {
+		t.Fatalf("expected expired entity to be evicted by ResetDrift, got Len=%d", tr.Len())
+	}
+	if _, ok := tr.Baseline("stale:ent", expiredAt.Add(time.Minute)); ok {
+		t.Fatal("ResetDrift resurrected an expired entity baseline")
+	}
+}
+
+func TestTrustBaselineTrackerRestoreShrinksEndpointsByRecency(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	src := NewTrustBaselineTracker(TrustBaselineConfig{
+		MaxEndpointsPerEntity: 4,
+		Now:                   func() time.Time { return t0 },
+	})
+
+	// "alpha" is lexicographically first but least recently used; "beta" and "gamma" are newer.
+	src.Observe(TrustObservation{EntityKey: "u1", Endpoint: "GET /api/alpha", Time: t0.Add(1 * time.Minute)})
+	src.Observe(TrustObservation{EntityKey: "u1", Endpoint: "GET /api/gamma", Time: t0.Add(2 * time.Minute)})
+	src.Observe(TrustObservation{EntityKey: "u1", Endpoint: "GET /api/beta", Time: t0.Add(3 * time.Minute)})
+
+	snap := src.Snapshot()
+	dst := NewTrustBaselineTracker(TrustBaselineConfig{
+		MaxEndpointsPerEntity: 2,
+		Now:                   func() time.Time { return t0 },
+	})
+	if err := dst.Restore(snap); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	base, ok := dst.Baseline("u1", t0.Add(5*time.Minute))
+	if !ok || len(base.TopEndpoints) != 2 {
+		t.Fatalf("expected 2 restored endpoints, got %+v (ok=%v)", base.TopEndpoints, ok)
+	}
+	if _, hasAlpha := base.TopEndpoints["GET /api/alpha"]; hasAlpha {
+		t.Fatalf("expected oldest endpoint GET /api/alpha to be evicted on shrink restore, got %+v", base.TopEndpoints)
+	}
+	if _, hasBeta := base.TopEndpoints["GET /api/beta"]; !hasBeta {
+		t.Fatalf("expected recent endpoint GET /api/beta to survive, got %+v", base.TopEndpoints)
+	}
+	if _, hasGamma := base.TopEndpoints["GET /api/gamma"]; !hasGamma {
+		t.Fatalf("expected recent endpoint GET /api/gamma to survive, got %+v", base.TopEndpoints)
+	}
+}
+
+func TestNormalizeDaysReleasesOversizedBackingArray(t *testing.T) {
+	dups := make([]int64, 1024)
+	for i := range dups {
+		dups[i] = 20400
+	}
+	got := normalizeDays(dups, 30)
+	if len(got) != 1 || got[0] != 20400 {
+		t.Fatalf("unexpected normalized days: %v", got)
+	}
+	if cap(got) != 1 {
+		t.Fatalf("expected compact backing array cap=1, got cap=%d", cap(got))
+	}
+}
+
 func TestTrustBaselineTrackerConcurrencySafety(t *testing.T) {
 	t0 := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	tr := NewTrustBaselineTracker(TrustBaselineConfig{

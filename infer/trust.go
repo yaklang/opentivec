@@ -350,11 +350,10 @@ func checkTrustVeto(in TrustInput, cfg TrustConfig) (veto, reason string) {
 	if risk >= cfg.HardRiskVetoThreshold {
 		return "high_risk_score", "high_risk_score"
 	}
-	establishedDevice := in.HasDeviceIdentity && in.DeviceAge >= cfg.MinDeviceAge
-	if !in.HasVerifiedSubject && !establishedDevice {
-		if in.HasDeviceIdentity {
-			return "device_too_new", "device_too_new"
-		}
+	if in.HasDeviceIdentity && in.DeviceAge < cfg.MinDeviceAge {
+		return "device_too_new", "device_too_new"
+	}
+	if !in.HasVerifiedSubject && !in.HasDeviceIdentity {
 		return "no_strong_identity", "no_strong_identity"
 	}
 	return "", ""
