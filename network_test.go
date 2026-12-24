@@ -81,3 +81,24 @@ func TestIPClassificationsAndCIDRs(t *testing.T) {
 		t.Fatal("expected unmatched IP not to match prefixes")
 	}
 }
+
+func TestClassifySharedIP(t *testing.T) {
+	prefixes := ParseCIDRs([]string{"198.51.100.0/24"})
+	tests := []struct {
+		ip                string
+		privateIndividual bool
+		want              string
+	}{
+		{"", false, ""},
+		{"100.64.10.5", false, SharedReasonCGNAT},
+		{"10.0.1.20", false, SharedReasonPrivate},
+		{"10.0.1.20", true, ""},
+		{"198.51.100.42", true, SharedReasonConfiguredCIDR},
+		{"203.0.113.9", false, ""},
+	}
+	for _, tc := range tests {
+		if got := ClassifySharedIP(tc.ip, prefixes, tc.privateIndividual); got != tc.want {
+			t.Errorf("ClassifySharedIP(%q, privateIndividual=%v) = %q, want %q", tc.ip, tc.privateIndividual, got, tc.want)
+		}
+	}
+}
