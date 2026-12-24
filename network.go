@@ -135,3 +135,23 @@ func InPrefixes(ip string, prefixes []netip.Prefix) bool {
 	}
 	return false
 }
+
+// ClassifySharedIP returns the static shared-egress reason for ip
+// (SharedReasonCGNAT, SharedReasonPrivate, or SharedReasonConfiguredCIDR),
+// or "" when ip is treated as an individual address.
+func ClassifySharedIP(ip string, sharedPrefixes []netip.Prefix, privateIndividual bool) string {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return ""
+	}
+	if IsCGNAT(ip) {
+		return SharedReasonCGNAT
+	}
+	if !privateIndividual && IsPrivateIP(ip) {
+		return SharedReasonPrivate
+	}
+	if InPrefixes(ip, sharedPrefixes) {
+		return SharedReasonConfiguredCIDR
+	}
+	return ""
+}

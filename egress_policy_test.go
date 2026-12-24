@@ -1,0 +1,277 @@
+package opentivec
+
+import (
+	"testing"
+	"time"
+)
+
+func TestEgressIsolationPolicy_OfficeNATProtectsEstablishedDevices(t *testing.T) {
+	policy := DefaultEgressIsolationPolicy()
+
+	// Scenario: 200 office employees share one busy NAT egress IP.
+	// An attacker behind the same NAT triggers an active incident / IP hit.
+	// 1. Established benign employee (verified subject + mature device): MUST be allowed and protected.
+	employeeTrust := AssessTrust(TrustInput{
+		HasVerifiedSubject: true,
+		HasDeviceIdentity:  true,
+		DeviceAge:          48 * time.Hour,
+		CleanHistoryAge:    48 * time.Hour,
+	}, TrustConfig{})
+
+	empDec := policy.Evaluate(EgressEvaluationInput{
+		SharedNetwork:        true,
+		SharedReason:         SharedReasonBusyEgress,
+		BusyEgress:           true,
+		HasVerifiedSubject:   true,
+		HasDeviceIdentity:    true,
+		DeviceAge:            48 * time.Hour,
+		Trust:                employeeTrust,
+		EgressIncidentActive: true,
+		EgressIPHitOnly:      true,
+	})
+	if empDec.Action != ActionAllow || !empDec.Protected || empDec.AllowIPBan || empDec.Scope != IsolationScopeNone {
+		t.Fatalf("established employee on busy NAT must not be collaterally impacted: %+v", empDec)
+	}
+
+	// 2. Established unauthenticated office browser (clean 2h device token, < 6h TrustConfig.MinDeviceAge):
+	//    Still protected by MinEstablishedDeviceAge (1h) against IP-level collateral impact.
+	guestDeviceTrust := AssessTrust(TrustInput{
+		HasDeviceIdentity: true,
+		DeviceAge:         2 * time.Hour,
+	}, TrustConfig{})
+	guestDec := policy.Evaluate(EgressEvaluationInput{
+		SharedNetwork:        true,
+		SharedReason:         SharedReasonConfiguredCIDR,
+		HasDeviceIdentity:    true,
+		DeviceAge:            2 * time.Hour,
+		Trust:                guestDeviceTrust,
+		EgressIncidentActive: true,
+		EgressIPHitOnly:      true,
+	})
+	if guestDec.Action != ActionAllow || !guestDec.Protected || guestDec.AllowIPBan {
+		t.Fatalf("established 2h office device must be protected behind configured corporate NAT: %+v", guestDec)
+	}
+
+	// 3. Fresh/unverified newcomer behind the same incident-active NAT:
+	//    Targeted challenge only (unverified_only), never IP ban.
+	newcomerDec := policy.Evaluate(EgressEvaluationInput{
+		SharedNetwork:        true,
+		SharedReason:         SharedReasonBusyEgress,
+		BusyEgress:           true,
+		EgressIncidentActive: true,
+	})
+	if newcomerDec.Action != ActionChallenge || newcomerDec.Scope != IsolationScopeUnverifiedOnly || newcomerDec.AllowIPBan || newcomerDec.Protected {
+		t.Fatalf("unverified newcomer during NAT incident should get unverified_only challenge: %+v", newcomerDec)
+	}
+}
+
+func TestEgressIsolationPolicy_OffendingEntityIsolatedWithoutIPBan(t *testing.T) {
+	policy := DefaultEgressIsolationPolicy()
+	highTrust := AssessTrust(TrustInput{
+		HasVerifiedSubject: true,
+		HasDeviceIdentity:  true,
+		DeviceAge:          72 * time.Hour,
+		CleanHistoryAge:    72 * time.Hour,
+	}, TrustConfig{})
+
+	// 1. Certain exploit from a compromised device behind corporate NAT:
+	//    MUST block the device/account, MUST NOT allow IP ban.
+	certainDec := policy.Evaluate(EgressEvaluationInput{
+		SharedNetwork:      true,
+		SharedReason:       SharedReasonBusyEgress,
+		BusyEgress:         true,
+		HasVerifiedSubject: true,
+		HasDeviceIdentity:  true,
+		DeviceAge:          72 * time.Hour,
+		Trust:              highTrust,
+		Certainty:          EvidenceCertain,
+	})
+	if certainDec.Action != ActionBlock || certainDec.Scope != IsolationScopeEntityOnly || certainDec.AllowIPBan {
+		t.Fatalf("certain exploit behind shared NAT must isolate entity only without IP ban: %+v", certainDec)
+	}
+
+	// 2. Frozen risk ledger entity behind shared NAT: blocked with entity_only scope.
+	frozenDec := policy.Evaluate(EgressEvaluationInput{
+		SharedNetwork: true,
+		SharedReason:  SharedReasonBusyEgress,
+		BusyEgress:    true,
+		Risk:          RiskSnapshot{Score: 95, Frozen: true},
+	})
+	if frozenDec.Action != ActionBlock || frozenDec.Scope != IsolationScopeEntityOnly || frozenDec.AllowIPBan {
+		t.Fatalf("frozen entity behind shared NAT must isolate entity only: %+v", frozenDec)
+	}
+
+	// 3. Device carrying adversarial signal cannot claim protection even if caller passed high trust.
+	spoofDec := policy.Evaluate(EgressEvaluationInput{
+		SharedNetwork:        true,
+		SharedReason:         SharedReasonBusyEgress,
+		BusyEgress:           true,
+		HasVerifiedSubject:   true,
+		HasDeviceIdentity:    true,
+		DeviceAge:            72 * time.Hour,
+		Trust:                highTrust,
+		Signals:              []string{SignalHeaderMismatch},
+		EgressIncidentActive: true,
+	})
+	if spoofDec.Action != ActionChallenge || spoofDec.Scope != IsolationScopeEntityOnly || spoofDec.Protected || spoofDec.AllowIPBan {
+		t.Fatalf("device with adversarial signal must be fail-closed challenged at entity scope: %+v", spoofDec)
+	}
+
+	// 4. Hard-vetoed trust (recent ban history) is never treated as established clean device.
+	flaggedTrust := AssessTrust(TrustInput{
+		HasVerifiedSubject: true,
+		HasDeviceIdentity:  true,
+		DeviceAge:          72 * time.Hour,
+		Flagged:            true,
+	}, TrustConfig{})
+	flaggedDec := policy.Evaluate(EgressEvaluationInput{
+		SharedNetwork:        true,
+		SharedReason:         SharedReasonBusyEgress,
+		BusyEgress:           true,
+		HasDeviceIdentity:    true,
+		DeviceAge:            72 * time.Hour,
+		Trust:                flaggedTrust,
+		EgressIncidentActive: true,
+	})
+	if flaggedDec.Action != ActionChallenge || flaggedDec.Protected {
+		t.Fatalf("recently banned device must not receive established protection: %+v", flaggedDec)
+	}
+}
+
+func TestEgressIsolationPolicy_IndividualIPAllowsIPBan(t *testing.T) {
+	policy := DefaultEgressIsolationPolicy()
+	if !policy.AllowsIPBan(false, false, "") {
+		t.Fatal("individual IP should allow IP ban")
+	}
+	if policy.AllowsIPBan(true, false, SharedReasonConfiguredCIDR) {
+		t.Fatal("shared egress must never allow IP ban")
+	}
+
+	dec := policy.Evaluate(EgressEvaluationInput{
+		Certainty: EvidenceCertain,
+	})
+	if dec.Action != ActionBlock || dec.Scope != IsolationScopeEntityAndIP || !dec.AllowIPBan {
+		t.Fatalf("individual IP certain exploit should allow entity_and_ip block: %+v", dec)
+	}
+
+	ipHitDec := policy.Evaluate(EgressEvaluationInput{
+		EgressIPHitOnly: true,
+	})
+	if ipHitDec.Action != ActionBlock || ipHitDec.Scope != IsolationScopeEntityAndIP || !ipHitDec.AllowIPBan {
+		t.Fatalf("individual IP ban hit should enforce block: %+v", ipHitDec)
+	}
+}
+
+func TestRiskLedgerWithEgressPolicy_RepeatedFormSaveVsNATAttack(t *testing.T) {
+	ledger := NewRiskLedger(DefaultRiskLedgerConfig())
+	policy := DefaultEgressIsolationPolicy()
+	base := time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC)
+
+	empTrust := AssessTrust(TrustInput{
+		HasVerifiedSubject: true,
+		HasDeviceIdentity:  true,
+		DeviceAge:          72 * time.Hour,
+		CleanHistoryAge:    72 * time.Hour,
+	}, TrustConfig{})
+
+	// Employee behind corporate NAT repeatedly saves a form with special characters (12 clicks).
+	formShape := ShapeDigest("POST", "/crm/notes", "ambiguous-sqli-quote")
+	for i := range 12 {
+		ts := base.Add(time.Duration(i) * 20 * time.Second)
+		out := ledger.Record("emp:alice", RiskEvent{
+			Shape:     formShape,
+			Delta:     25,
+			Certainty: EvidenceAmbiguous,
+		}, ts)
+		dec := policy.Evaluate(EgressEvaluationInput{
+			SharedNetwork:      true,
+			SharedReason:       SharedReasonBusyEgress,
+			BusyEgress:         true,
+			HasVerifiedSubject: true,
+			HasDeviceIdentity:  true,
+			DeviceAge:          72 * time.Hour,
+			Trust:              empTrust,
+			Risk:               out.RiskSnapshot,
+			Certainty:          EvidenceAmbiguous,
+		})
+		if dec.Action != ActionMonitor || dec.AllowIPBan || !dec.Protected {
+			t.Fatalf("employee retry %d should stay monitored & protected, got %+v (risk=%+v)", i+1, dec, out)
+		}
+	}
+
+	// Meanwhile, an attacker behind the exact same NAT sends 4 distinct exploit probes -> isolated.
+	var attackerOut RiskOutcome
+	for i := range 4 {
+		attackerOut = ledger.Record("soft:attacker", RiskEvent{
+			Shape:     ShapeDigest("GET", "/probe", string(rune('a'+i))),
+			Delta:     30,
+			Certainty: EvidenceAmbiguous,
+		}, base.Add(time.Duration(i)*time.Second))
+	}
+	attackerDec := policy.Evaluate(EgressEvaluationInput{
+		SharedNetwork: true,
+		SharedReason:  SharedReasonBusyEgress,
+		BusyEgress:    true,
+		Risk:          attackerOut.RiskSnapshot,
+	})
+	if attackerDec.Action != ActionBlock || attackerDec.Scope != IsolationScopeEntityOnly || attackerDec.AllowIPBan {
+		t.Fatalf("attacker behind office NAT must be entity-isolated without IP ban: %+v", attackerDec)
+	}
+
+	// Alice's next normal request during the active NAT incident stays unaffected.
+	aliceClean := policy.Evaluate(EgressEvaluationInput{
+		SharedNetwork:        true,
+		SharedReason:         SharedReasonBusyEgress,
+		BusyEgress:           true,
+		HasVerifiedSubject:   true,
+		HasDeviceIdentity:    true,
+		DeviceAge:            72 * time.Hour,
+		Trust:                empTrust,
+		Risk:                 ledger.Inspect("emp:alice", base.Add(5*time.Minute)),
+		EgressIncidentActive: true,
+		EgressIPHitOnly:      true,
+	})
+	if aliceClean.Action != ActionAllow || !aliceClean.Protected || aliceClean.AllowIPBan {
+		t.Fatalf("alice must remain unaffected by attacker on same NAT: %+v", aliceClean)
+	}
+}
+
+func TestEgressInputFromDecision(t *testing.T) {
+	now := time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)
+	policy := DefaultEgressIsolationPolicy()
+
+	// IP-only hit on busy egress for an established device -> allowed & protected.
+	dec := Decision{
+		DeviceID:      "dev-established",
+		DeviceIssued:  now.Add(-3 * time.Hour),
+		Subject:       "alice",
+		SharedNetwork: true,
+		SharedReason:  SharedReasonBusyEgress,
+		BusyEgress:    true,
+		Hits:          []Hit{{Entity: "e1", MatchedKind: KindIP}},
+		Trust: AssessTrust(TrustInput{
+			HasVerifiedSubject: true,
+			HasDeviceIdentity:  true,
+			DeviceAge:          3 * time.Hour,
+		}, TrustConfig{}),
+	}
+	in := EgressInputFromDecision(dec, RiskSnapshot{}, "", now)
+	if !in.EgressIPHitOnly || in.EntityBanHit {
+		t.Fatalf("expected IP-only hit classification, got %+v", in)
+	}
+	res := policy.Evaluate(in)
+	if res.Action != ActionAllow || !res.Protected || res.AllowIPBan {
+		t.Fatalf("expected busy egress established device to be protected: %+v", res)
+	}
+
+	// Direct device ban hit on busy egress -> entity isolated, never bypassed.
+	dec.Hits = []Hit{{Entity: "e2", MatchedKind: KindDevice}}
+	inDirect := EgressInputFromDecision(dec, RiskSnapshot{}, "", now)
+	if inDirect.EgressIPHitOnly || !inDirect.EntityBanHit {
+		t.Fatalf("expected direct entity ban hit classification, got %+v", inDirect)
+	}
+	resDirect := policy.Evaluate(inDirect)
+	if resDirect.Action != ActionBlock || resDirect.Scope != IsolationScopeEntityOnly || resDirect.AllowIPBan {
+		t.Fatalf("direct device ban hit must remain blocked at entity scope: %+v", resDirect)
+	}
+}
