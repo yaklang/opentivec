@@ -1,7 +1,9 @@
 package opentivec
 
 import (
+	"context"
 	"math"
+	"net/http"
 	"time"
 )
 
@@ -107,6 +109,7 @@ type EgressEvaluationInput struct {
 	HasDeviceIdentity    bool
 	DeviceAge            time.Duration
 	Trust                TrustAssessment
+	TrustConfig          *TrustConfig // optional trust scoring config used when re-evaluating collateral IP bans
 	Risk                 RiskSnapshot
 	Certainty            EvidenceCertainty
 	Signals              []string
@@ -126,12 +129,11 @@ type EgressDecision struct {
 	Reason     string         `json:"reason"`
 }
 
-// EgressInputFromDecision constructs an EgressEvaluationInput from an Engine Decision,
-// an entity's RiskSnapshot, and the current request's rule EvidenceCertainty.
-// When dec has an IP-only hit behind a non-busy shared egress (e.g. configured corporate NAT CIDR),
-// Engine short-circuits before checking 7-day entity ban history; callers with Store access should
-// additionally populate EntityFlagged if the entity's strong identifier is flagged.
-func EgressInputFromDecision(dec Decision, risk RiskSnapshot, certainty EvidenceCertainty, now time.Time) EgressEvaluationInput {
+// EgressInputFromDecision constructs an EgressEvaluationInput from a Decision without an Engine.
+// trustCfg is optional and falls back to default TrustConfig when nil.
+// When calling from an Engine-backed gateway, prefer Engine.BuildEgressInput or Engine.EvaluateEgress
+// so recent subject/device ban history and the Engine's effective TrustConfig are applied automatically.
+func EgressInputFromDecision(dec Decision, risk RiskSnapshot, certainty EvidenceCertainty, now time.Time, trustCfg *TrustConfig) EgressEvaluationInput {
 	var deviceAge time.Duration
 	if dec.DeviceID != "" && !dec.DeviceIssued.IsZero() && now.After(dec.DeviceIssued) {
 		deviceAge = now.Sub(dec.DeviceIssued)
@@ -143,6 +145,11 @@ func EgressInputFromDecision(dec Decision, risk RiskSnapshot, certainty Evidence
 			break
 		}
 	}
+	var cfgCopy *TrustConfig
+	if trustCfg != nil {
+		cp := *trustCfg
+		cfgCopy = &cp
+	}
 	return EgressEvaluationInput{
 		SharedNetwork:      dec.SharedNetwork,
 		SharedReason:       dec.SharedReason,
@@ -151,6 +158,7 @@ func EgressInputFromDecision(dec Decision, risk RiskSnapshot, certainty Evidence
 		HasDeviceIdentity:  dec.DeviceID != "",
 		DeviceAge:          deviceAge,
 		Trust:              dec.Trust,
+		TrustConfig:        cfgCopy,
 		Risk:               risk,
 		Certainty:          certainty,
 		Signals:            dec.Signals,
@@ -159,6 +167,50 @@ func EgressInputFromDecision(dec Decision, risk RiskSnapshot, certainty Evidence
 		EntityBanHit:       len(dec.Hits) > 0 && !ipHitOnly,
 		EgressIPHitOnly:    ipHitOnly,
 	}
+}
+
+// BuildEgressInput builds a complete EgressEvaluationInput from an Engine Decision.
+// It propagates the Engine's effective TrustConfig and checks the Store for 7-day subject and
+// device ban history whenever Engine.Evaluate short-circuited (such as a collateral IP-only ban
+// behind a shared egress or a young device token below TrustConfig.MinDeviceAge).
+func (e *Engine) BuildEgressInput(ctx context.Context, r *http.Request, dec Decision, risk RiskSnapshot, certainty EvidenceCertainty) EgressEvaluationInput {
+	now := e.now()
+	trustCfg := e.trustCfg
+	in := EgressInputFromDecision(dec, risk, certainty, now, &trustCfg)
+	if in.EntityFlagged || in.EntityBanHit || in.TwinSplit || r == nil {
+		return in
+	}
+	needsFlagCheck := in.EgressIPHitOnly || (in.HasDeviceIdentity && dec.Trust.VetoReason == "device_too_new")
+	if !needsFlagCheck {
+		return in
+	}
+	if ctx == nil {
+		ctx = r.Context()
+	}
+	if e.entityRecentlyFlagged(ctx, r.Host, e.tenant(r), dec.Subject, dec.DeviceID, now) {
+		in.EntityFlagged = true
+	}
+	return in
+}
+
+// EvaluateEgress evaluates policy against an Engine Decision using Engine.BuildEgressInput.
+func (e *Engine) EvaluateEgress(ctx context.Context, r *http.Request, dec Decision, risk RiskSnapshot, certainty EvidenceCertainty, policy EgressIsolationPolicy) EgressDecision {
+	return policy.Evaluate(e.BuildEgressInput(ctx, r, dec, risk, certainty))
+}
+
+func (e *Engine) entityRecentlyFlagged(ctx context.Context, host, tenant, subject, deviceID string, now time.Time) bool {
+	if subject != "" {
+		subID := Identifier{Kind: KindSubject, Digest: IdentityDigest(e.secret, KindSubject, subject)}
+		if flagged, err := e.store.Flagged(ctx, host, tenant, subID, now); err != nil || flagged {
+			return true
+		}
+	}
+	if deviceID != "" {
+		if flagged, err := e.store.Flagged(ctx, host, tenant, e.deviceIdentifier(deviceID), now); err != nil || flagged {
+			return true
+		}
+	}
+	return false
 }
 
 // IsProtectedSharedEgress reports whether shared-egress isolation protection applies.
@@ -354,14 +406,19 @@ func effectiveTrustForEgress(in EgressEvaluationInput, shared, hasAdversarialSig
 	}
 	// On a shared egress where Engine only matched a collateral IP ban (e.g. static corporate NAT
 	// CIDR not spared by busy-egress), Engine marks Decision.Trust as active_ban. Re-evaluate the
-	// entity's own strong identity without treating the collateral IP hit as an entity ban.
+	// entity's own strong identity using the effective TrustConfig without treating the collateral
+	// IP hit as an entity ban.
 	if shared && in.EgressIPHitOnly && !in.EntityBanHit && in.Trust.VetoReason == "active_ban" {
+		var trustCfg TrustConfig
+		if in.TrustConfig != nil {
+			trustCfg = *in.TrustConfig
+		}
 		return AssessTrust(TrustInput{
 			HasVerifiedSubject: in.HasVerifiedSubject,
 			HasDeviceIdentity:  in.HasDeviceIdentity,
 			DeviceAge:          in.DeviceAge,
 			CleanHistoryAge:    in.DeviceAge,
-		}, TrustConfig{})
+		}, trustCfg)
 	}
 	return in.Trust
 }

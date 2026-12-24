@@ -255,7 +255,7 @@ func TestEgressInputFromDecision(t *testing.T) {
 			DeviceAge:          3 * time.Hour,
 		}, TrustConfig{}),
 	}
-	in := EgressInputFromDecision(dec, RiskSnapshot{}, "", now)
+	in := EgressInputFromDecision(dec, RiskSnapshot{}, "", now, nil)
 	if !in.EgressIPHitOnly || in.EntityBanHit {
 		t.Fatalf("expected IP-only hit classification, got %+v", in)
 	}
@@ -264,9 +264,24 @@ func TestEgressInputFromDecision(t *testing.T) {
 		t.Fatalf("expected busy egress established device to be protected: %+v", res)
 	}
 
+	// Custom TrustConfig passed to EgressInputFromDecision is preserved for collateral IP re-evaluation.
+	strictTrust := &TrustConfig{MinDeviceAge: 1 * time.Hour, MatureDeviceAge: 2 * time.Hour, CleanHistoryHorizon: 2 * time.Hour}
+	collateralDec := dec
+	collateralDec.BusyEgress = false
+	collateralDec.SharedReason = SharedReasonConfiguredCIDR
+	collateralDec.Trust = TrustAssessment{Level: TrustNone, VetoReason: "active_ban"}
+	inCustom := EgressInputFromDecision(collateralDec, RiskSnapshot{}, EvidenceAmbiguous, now, strictTrust)
+	if inCustom.TrustConfig == nil || inCustom.TrustConfig.MinDeviceAge != time.Hour {
+		t.Fatalf("expected TrustConfig to be propagated: %+v", inCustom.TrustConfig)
+	}
+	resCustom := policy.Evaluate(inCustom)
+	if resCustom.Action != ActionMonitor || !resCustom.Protected {
+		t.Fatalf("expected custom TrustConfig to yield TrustHigh -> ActionMonitor, got %+v", resCustom)
+	}
+
 	// Direct device ban hit on busy egress -> entity isolated, never bypassed.
 	dec.Hits = []Hit{{Entity: "e2", MatchedKind: KindDevice}}
-	inDirect := EgressInputFromDecision(dec, RiskSnapshot{}, "", now)
+	inDirect := EgressInputFromDecision(dec, RiskSnapshot{}, "", now, nil)
 	if inDirect.EgressIPHitOnly || !inDirect.EntityBanHit {
 		t.Fatalf("expected direct entity ban hit classification, got %+v", inDirect)
 	}
