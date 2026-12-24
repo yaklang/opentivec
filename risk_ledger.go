@@ -18,6 +18,9 @@ const (
 	defaultRiskFreezeThreshold    = 100.0
 	defaultRiskFreezeDuration     = 10 * time.Minute
 	riskDecayZeroFloor            = 1e-6
+
+	// DisableAutoFreeze disables automatic freeze windows when assigned to RiskLedgerConfig.FreezeDuration.
+	DisableAutoFreeze time.Duration = -1
 )
 
 // RiskLedgerConfig configures exponential decay, shape deduplication,
@@ -74,9 +77,8 @@ func (c RiskLedgerConfig) normalized() RiskLedgerConfig {
 	}
 	if c.FreezeDuration == 0 {
 		c.FreezeDuration = defaultRiskFreezeDuration
-	}
-	if c.FreezeDuration < 0 {
-		c.FreezeDuration = 0
+	} else if c.FreezeDuration < 0 {
+		c.FreezeDuration = DisableAutoFreeze
 	}
 	if c.FreezeThreshold <= 0 || math.IsNaN(c.FreezeThreshold) || math.IsInf(c.FreezeThreshold, 0) {
 		c.FreezeThreshold = c.MaxScore
@@ -341,6 +343,8 @@ func resolveFreezeWindow(current time.Time, score float64, deduped bool, ev Risk
 	dur := cfg.FreezeDuration
 	if ev.FreezeDuration > 0 {
 		dur = ev.FreezeDuration
+	} else if ev.FreezeDuration < 0 {
+		dur = 0
 	}
 	if dur <= 0 {
 		return freezeUntil, false
@@ -382,6 +386,10 @@ func (l *RiskLedger) Config() RiskLedgerConfig {
 
 // Record applies ev to entityKey at now and returns the resulting RiskOutcome.
 // Empty entityKey is a no-op returning the zero outcome.
+// When the ledger is at MaxEntities capacity after pruning stale entries, unfrozen entries are
+// evicted oldest-first; if every slot holds an active freeze, unfrozen newcomers are not stored
+// (protecting active freezes from eviction floods) while a newly frozen newcomer evicts the
+// active freeze that expires soonest.
 func (l *RiskLedger) Record(entityKey string, ev RiskEvent, now time.Time) RiskOutcome {
 	if entityKey == "" {
 		return RiskOutcome{}
@@ -390,13 +398,13 @@ func (l *RiskLedger) Record(entityKey string, ev RiskEvent, now time.Time) RiskO
 	defer l.mu.Unlock()
 
 	state, exists := l.entries[entityKey]
+	next, out := ApplyRiskEvent(state, ev, now, l.cfg)
 	if !exists && len(l.entries) >= l.cfg.MaxEntities {
 		l.pruneLocked(now)
-		if len(l.entries) >= l.cfg.MaxEntities {
-			l.evictOneLocked(now)
+		if len(l.entries) >= l.cfg.MaxEntities && !l.evictOneLocked(now, out.Frozen) {
+			return out
 		}
 	}
-	next, out := ApplyRiskEvent(state, ev, now, l.cfg)
 	l.entries[entityKey] = next
 	return out
 }
@@ -418,6 +426,7 @@ func (l *RiskLedger) Inspect(entityKey string, now time.Time) RiskSnapshot {
 }
 
 // Freeze sets or extends an entity's freeze window to at least until.
+// When the ledger is saturated with active freezes, the soonest-expiring active freeze is evicted.
 func (l *RiskLedger) Freeze(entityKey string, until, now time.Time) RiskSnapshot {
 	if entityKey == "" || !until.After(now) {
 		return l.Inspect(entityKey, now)
@@ -429,7 +438,7 @@ func (l *RiskLedger) Freeze(entityKey string, until, now time.Time) RiskSnapshot
 	if !exists && len(l.entries) >= l.cfg.MaxEntities {
 		l.pruneLocked(now)
 		if len(l.entries) >= l.cfg.MaxEntities {
-			l.evictOneLocked(now)
+			l.evictOneLocked(now, true)
 		}
 	}
 	state.Score = decayedStateScore(state, now, l.cfg)
@@ -500,22 +509,44 @@ func (l *RiskLedger) pruneLocked(now time.Time) int {
 	return removed
 }
 
-func (l *RiskLedger) evictOneLocked(now time.Time) {
+func (l *RiskLedger) evictOneLocked(now time.Time, allowEvictFrozen bool) bool {
+	if victim := l.oldestUnfrozenLocked(now); victim != "" {
+		delete(l.entries, victim)
+		return true
+	}
+	if !allowEvictFrozen {
+		return false
+	}
+	if victim := l.soonestExpiringFrozenLocked(); victim != "" {
+		delete(l.entries, victim)
+		return true
+	}
+	return false
+}
+
+func (l *RiskLedger) oldestUnfrozenLocked(now time.Time) string {
 	var victim string
 	var victimTime time.Time
-	foundUnfrozen := false
 	for k, state := range l.entries {
-		frozen := !state.FreezeUntil.IsZero() && now.Before(state.FreezeUntil)
-		if foundUnfrozen && frozen {
+		if !state.FreezeUntil.IsZero() && now.Before(state.FreezeUntil) {
 			continue
 		}
-		if victim == "" || (!frozen && !foundUnfrozen) || state.UpdatedAt.Before(victimTime) {
+		if victim == "" || state.UpdatedAt.Before(victimTime) {
 			victim = k
 			victimTime = state.UpdatedAt
-			foundUnfrozen = !frozen
 		}
 	}
-	if victim != "" {
-		delete(l.entries, victim)
+	return victim
+}
+
+func (l *RiskLedger) soonestExpiringFrozenLocked() string {
+	var victim string
+	var earliestFreeze time.Time
+	for k, state := range l.entries {
+		if victim == "" || state.FreezeUntil.Before(earliestFreeze) {
+			victim = k
+			earliestFreeze = state.FreezeUntil
+		}
 	}
+	return victim
 }

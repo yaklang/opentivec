@@ -261,6 +261,94 @@ func TestRiskLedger_CapacityAndPrune(t *testing.T) {
 	}
 }
 
+func TestRiskLedger_DisableAutoFreezeIdempotentAndConsistent(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 13, 30, 0, 0, time.UTC)
+	for _, rawDur := range []time.Duration{DisableAutoFreeze, -5 * time.Minute} {
+		cfg := RiskLedgerConfig{
+			MaxScore:        100,
+			HalfLife:        15 * time.Minute,
+			DedupWindow:     5 * time.Minute,
+			FreezeThreshold: 50,
+			FreezeDuration:  rawDur,
+		}
+		norm1 := cfg.normalized()
+		norm2 := norm1.normalized()
+		if norm1 != norm2 || norm1.FreezeDuration != DisableAutoFreeze {
+			t.Fatalf("normalized() not idempotent for FreezeDuration=%v: norm1=%+v norm2=%+v", rawDur, norm1, norm2)
+		}
+
+		ev := RiskEvent{Shape: "burst", Delta: 100, Certainty: EvidenceCertain}
+		_, pureOut := ApplyRiskEvent(RiskState{}, ev, t0, cfg)
+		ledger := NewRiskLedger(cfg)
+		ledgerOut := ledger.Record("ent-1", ev, t0)
+		_, pureFromLedgerCfg := ApplyRiskEvent(RiskState{}, ev, t0, ledger.Config())
+
+		if pureOut.Frozen || ledgerOut.Frozen || pureFromLedgerCfg.Frozen {
+			t.Fatalf("negative FreezeDuration=%v must disable auto-freeze consistently: pure=%+v ledger=%+v reapplied=%+v",
+				rawDur, pureOut, ledgerOut, pureFromLedgerCfg)
+		}
+
+		// Per-event positive FreezeDuration override still works even when default auto-freeze is disabled.
+		overrideOut := ledger.Record("ent-2", RiskEvent{
+			Shape:          "override",
+			Delta:          100,
+			Certainty:      EvidenceCertain,
+			FreezeDuration: 3 * time.Minute,
+		}, t0)
+		if !overrideOut.Frozen || !overrideOut.FreezeUntil.Equal(t0.Add(3*time.Minute)) {
+			t.Fatalf("expected per-event FreezeDuration override to freeze for 3m: %+v", overrideOut)
+		}
+	}
+}
+
+func TestRiskLedger_FrozenSaturationProtectsActiveFreezes(t *testing.T) {
+	cfg := RiskLedgerConfig{
+		MaxScore:        100,
+		HalfLife:        15 * time.Minute,
+		DedupWindow:     5 * time.Minute,
+		MaxEntities:     2,
+		FreezeThreshold: 100,
+		FreezeDuration:  10 * time.Minute,
+	}
+	ledger := NewRiskLedger(cfg)
+	t0 := time.Date(2026, 12, 25, 13, 45, 0, 0, time.UTC)
+
+	// Fill all slots with active freezes: f-short expires at +5m, f-long expires at +20m.
+	ledger.Freeze("f-short", t0.Add(5*time.Minute), t0)
+	ledger.Freeze("f-long", t0.Add(20*time.Minute), t0.Add(time.Second))
+
+	// Low-risk unfrozen flood must NOT evict any active freeze.
+	for i := range 10 {
+		out := ledger.Record(fmt.Sprintf("noise-%d", i), RiskEvent{Shape: "s", Delta: 10}, t0.Add(2*time.Second))
+		if out.Score != 10 || out.Frozen {
+			t.Fatalf("expected accurate stateless outcome for noise-%d, got %+v", i, out)
+		}
+	}
+	if ledger.Len() != 2 {
+		t.Fatalf("expected ledger size capped at 2, got %d", ledger.Len())
+	}
+	if !ledger.Inspect("f-short", t0.Add(3*time.Second)).Frozen || !ledger.Inspect("f-long", t0.Add(3*time.Second)).Frozen {
+		t.Fatal("unfrozen newcomers must not evict active freezes when ledger is saturated")
+	}
+
+	// A newly frozen newcomer evicts the soonest-expiring freeze (f-short) and keeps f-long.
+	newFrozen := ledger.Record("f-new", RiskEvent{
+		Shape:          "critical",
+		Delta:          100,
+		Certainty:      EvidenceCertain,
+		FreezeDuration: 15 * time.Minute,
+	}, t0.Add(4*time.Second))
+	if !newFrozen.Frozen || ledger.Len() != 2 {
+		t.Fatalf("expected f-new to be frozen and stored within capacity: %+v len=%d", newFrozen, ledger.Len())
+	}
+	if !ledger.Inspect("f-long", t0.Add(5*time.Second)).Frozen || !ledger.Inspect("f-new", t0.Add(5*time.Second)).Frozen {
+		t.Fatal("expected f-long and f-new to be retained")
+	}
+	if ledger.Inspect("f-short", t0.Add(5*time.Second)).Frozen {
+		t.Fatal("expected soonest-expiring freeze f-short to be evicted")
+	}
+}
+
 func TestRiskLedger_ConcurrentSafety(t *testing.T) {
 	ledger := NewRiskLedger(RiskLedgerConfig{
 		MaxEntities:        64,

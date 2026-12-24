@@ -275,3 +275,62 @@ func TestEgressInputFromDecision(t *testing.T) {
 		t.Fatalf("direct device ban hit must remain blocked at entity scope: %+v", resDirect)
 	}
 }
+
+func TestDefaultEgressIsolationPolicy_IndependentBoolPointers(t *testing.T) {
+	policy := DefaultEgressIsolationPolicy()
+	if policy.ChallengeUnverifiedOnIncident == policy.ProtectAllSharedNetworks {
+		t.Fatal("boolean policy switches must not alias the same pointer")
+	}
+	*policy.ChallengeUnverifiedOnIncident = false
+	if !*policy.ProtectAllSharedNetworks {
+		t.Fatal("mutating ChallengeUnverifiedOnIncident must not affect ProtectAllSharedNetworks")
+	}
+}
+
+func TestEgressIsolationPolicy_SharedNATCollateralActiveBanVsEntityVeto(t *testing.T) {
+	policy := DefaultEgressIsolationPolicy()
+
+	// Collateral IP-only active_ban on static corporate NAT CIDR must not veto a clean established employee.
+	cleanEmp := policy.Evaluate(EgressEvaluationInput{
+		SharedNetwork:      true,
+		SharedReason:       SharedReasonConfiguredCIDR,
+		HasVerifiedSubject: true,
+		HasDeviceIdentity:  true,
+		DeviceAge:          24 * time.Hour,
+		Trust:              TrustAssessment{Level: TrustNone, VetoReason: "active_ban"},
+		EgressIPHitOnly:    true,
+	})
+	if cleanEmp.Action != ActionAllow || !cleanEmp.Protected || cleanEmp.AllowIPBan {
+		t.Fatalf("clean established employee with collateral IP-only active_ban must be allowed: %+v", cleanEmp)
+	}
+
+	// Same collateral IP-only hit with TwinSplit must still be challenged at entity scope.
+	twin := policy.Evaluate(EgressEvaluationInput{
+		SharedNetwork:      true,
+		SharedReason:       SharedReasonConfiguredCIDR,
+		HasVerifiedSubject: true,
+		HasDeviceIdentity:  true,
+		DeviceAge:          24 * time.Hour,
+		Trust:              TrustAssessment{Level: TrustNone, VetoReason: "active_ban"},
+		TwinSplit:          true,
+		EgressIPHitOnly:    true,
+	})
+	if twin.Action != ActionChallenge || twin.Scope != IsolationScopeEntityOnly || twin.Protected {
+		t.Fatalf("twin_split must never receive collateral protection: %+v", twin)
+	}
+
+	// Same collateral IP-only hit with EntityFlagged (recent ban history) must not be protected.
+	flagged := policy.Evaluate(EgressEvaluationInput{
+		SharedNetwork:      true,
+		SharedReason:       SharedReasonConfiguredCIDR,
+		HasVerifiedSubject: true,
+		HasDeviceIdentity:  true,
+		DeviceAge:          24 * time.Hour,
+		Trust:              TrustAssessment{Level: TrustNone, VetoReason: "active_ban"},
+		EntityFlagged:      true,
+		EgressIPHitOnly:    true,
+	})
+	if flagged.Action != ActionChallenge || flagged.Protected {
+		t.Fatalf("flagged entity must never receive collateral protection: %+v", flagged)
+	}
+}

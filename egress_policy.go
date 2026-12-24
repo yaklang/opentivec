@@ -58,14 +58,15 @@ type EgressIsolationPolicy struct {
 
 // DefaultEgressIsolationPolicy returns the recommended office-NAT / shared-egress isolation policy.
 func DefaultEgressIsolationPolicy() EgressIsolationPolicy {
-	t := true
+	challengeUnverified := true
+	protectAllShared := true
 	return EgressIsolationPolicy{
 		MinEstablishedDeviceAge:       defaultBusyEgressDeviceAge,
 		MinProtectedTrust:             TrustLow,
 		BlockRiskThreshold:            defaultEgressBlockRiskThreshold,
 		ChallengeRiskThreshold:        defaultEgressChallengeRiskThreshold,
-		ChallengeUnverifiedOnIncident: &t,
-		ProtectAllSharedNetworks:      &t,
+		ChallengeUnverifiedOnIncident: &challengeUnverified,
+		ProtectAllSharedNetworks:      &protectAllShared,
 	}
 }
 
@@ -109,6 +110,8 @@ type EgressEvaluationInput struct {
 	Risk                 RiskSnapshot
 	Certainty            EvidenceCertainty
 	Signals              []string
+	TwinSplit            bool // true when the request credential conflicted as a cloned twin
+	EntityFlagged        bool // true when the entity's strong identity (subject/device) has recent ban history
 	EntityBanHit         bool // true when a strong entity identifier (device/subject/session) matched an active ban
 	EgressIncidentActive bool // true when another entity on this exit IP has an active incident
 	EgressIPHitOnly      bool // true when the request only matched an IP-level ban/throttle
@@ -125,6 +128,9 @@ type EgressDecision struct {
 
 // EgressInputFromDecision constructs an EgressEvaluationInput from an Engine Decision,
 // an entity's RiskSnapshot, and the current request's rule EvidenceCertainty.
+// When dec has an IP-only hit behind a non-busy shared egress (e.g. configured corporate NAT CIDR),
+// Engine short-circuits before checking 7-day entity ban history; callers with Store access should
+// additionally populate EntityFlagged if the entity's strong identifier is flagged.
 func EgressInputFromDecision(dec Decision, risk RiskSnapshot, certainty EvidenceCertainty, now time.Time) EgressEvaluationInput {
 	var deviceAge time.Duration
 	if dec.DeviceID != "" && !dec.DeviceIssued.IsZero() && now.After(dec.DeviceIssued) {
@@ -148,6 +154,8 @@ func EgressInputFromDecision(dec Decision, risk RiskSnapshot, certainty Evidence
 		Risk:               risk,
 		Certainty:          certainty,
 		Signals:            dec.Signals,
+		TwinSplit:          dec.TwinSplit,
+		EntityFlagged:      dec.Trust.VetoReason == "recent_ban_history",
 		EntityBanHit:       len(dec.Hits) > 0 && !ipHitOnly,
 		EgressIPHitOnly:    ipHitOnly,
 	}
@@ -186,7 +194,7 @@ func (p EgressIsolationPolicy) Evaluate(in EgressEvaluationInput) EgressDecision
 	p = p.normalized()
 	shared := p.IsProtectedSharedEgress(in.SharedNetwork, in.BusyEgress, in.SharedReason)
 	hasAdversarialSignal := hasVetoSignal(in.Signals)
-	effectiveTrust := effectiveTrustForEgress(in.Trust, hasAdversarialSignal)
+	effectiveTrust := effectiveTrustForEgress(in, shared, hasAdversarialSignal)
 	established := isEstablishedCleanEntity(in, effectiveTrust, hasAdversarialSignal, p)
 
 	if in.Certainty == EvidenceCertain {
@@ -217,6 +225,9 @@ func evaluateDirectEvidence(in EgressEvaluationInput, trust TrustAssessment, sha
 			reason = "entity_risk_challenge"
 		}
 		return actionDecision(action, shared, action == ActionMonitor && shared, reason), true
+	}
+	if in.TwinSplit {
+		return actionDecision(ActionChallenge, shared, false, "twin_split"), true
 	}
 	if hasSignal {
 		return actionDecision(ActionChallenge, shared, false, "adversarial_signal"), true
@@ -331,15 +342,32 @@ func hasVetoSignal(signals []string) bool {
 	return false
 }
 
-func effectiveTrustForEgress(trust TrustAssessment, hasAdversarialSignal bool) TrustAssessment {
+func effectiveTrustForEgress(in EgressEvaluationInput, shared, hasAdversarialSignal bool) TrustAssessment {
 	if hasAdversarialSignal {
 		return TrustAssessment{Level: TrustNone, VetoReason: "adversarial_signal"}
 	}
-	return trust
+	if in.TwinSplit {
+		return TrustAssessment{Level: TrustNone, VetoReason: "twin_split"}
+	}
+	if in.EntityFlagged {
+		return TrustAssessment{Level: TrustNone, VetoReason: "recent_ban_history"}
+	}
+	// On a shared egress where Engine only matched a collateral IP ban (e.g. static corporate NAT
+	// CIDR not spared by busy-egress), Engine marks Decision.Trust as active_ban. Re-evaluate the
+	// entity's own strong identity without treating the collateral IP hit as an entity ban.
+	if shared && in.EgressIPHitOnly && !in.EntityBanHit && in.Trust.VetoReason == "active_ban" {
+		return AssessTrust(TrustInput{
+			HasVerifiedSubject: in.HasVerifiedSubject,
+			HasDeviceIdentity:  in.HasDeviceIdentity,
+			DeviceAge:          in.DeviceAge,
+			CleanHistoryAge:    in.DeviceAge,
+		}, TrustConfig{})
+	}
+	return in.Trust
 }
 
 func isEstablishedCleanEntity(in EgressEvaluationInput, trust TrustAssessment, hasSignal bool, p EgressIsolationPolicy) bool {
-	if hasSignal || in.Risk.Frozen || in.Risk.Score >= p.ChallengeRiskThreshold {
+	if hasSignal || in.TwinSplit || in.EntityFlagged || in.Risk.Frozen || in.Risk.Score >= p.ChallengeRiskThreshold {
 		return false
 	}
 	if hasHardVeto(trust.VetoReason) {
