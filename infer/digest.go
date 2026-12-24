@@ -109,16 +109,24 @@ func computeRiskDigest(r *RiskScorer) string {
 	if r == nil {
 		return ""
 	}
+	fs := r.FeatureSpace()
 	h := sha256.New()
-	writeHashStr(h, "risk:"+RiskFeatureSpaceV1)
+	writeHashStr(h, "risk:"+fs)
 	weights := heuristicRiskWeights
+	behavior := heuristicRiskBehaviorWeights
 	bias := heuristicRiskBias
 	if r.learned {
 		weights = r.weights
+		behavior = r.behaviorWeights
 		bias = r.bias
 	}
 	for i := range RiskDim {
 		writeHashFloat64(h, weights[i])
+	}
+	if fs == RiskFeatureSpaceV2 {
+		for i := range RiskBehaviorDim {
+			writeHashFloat64(h, behavior[i])
+		}
 	}
 	writeHashFloat64(h, bias)
 	writeHashBool(h, r.learned)

@@ -215,9 +215,14 @@ func FromCheckpoint(cp Checkpoint, cfg Config) (*Learner, error) {
 		if err != nil {
 			return nil, fmt.Errorf("adaptive: invalid checkpoint active risk scorer: %w", err)
 		}
+		if cfg.RiskFeatureSpace == "" {
+			cfg.RiskFeatureSpace = r.FeatureSpace()
+		}
 		if !blockedSet[r.Digest()] {
 			cfg.BaseRisk = r
 		}
+	} else if anchorR != nil && cfg.RiskFeatureSpace == "" {
+		cfg.RiskFeatureSpace = anchorR.FeatureSpace()
 	}
 
 	l, err := New(cfg)

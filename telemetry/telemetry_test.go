@@ -324,3 +324,86 @@ func TestChannelConcurrentDropCountersAndRanges(t *testing.T) {
 		t.Fatalf("bounded tail forgot a loss: %v", spans)
 	}
 }
+
+func TestFeedbackEventRoundTripAndChannelPriority(t *testing.T) {
+	if !IsFeedbackKind(KindFeedback) {
+		t.Fatal("expected IsFeedbackKind(KindFeedback) == true")
+	}
+
+	var buf bytes.Buffer
+	jw := NewJSONLWriter(&buf)
+	ts := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
+
+	labels := []struct {
+		label   FeedbackLabel
+		outcome string
+	}{
+		{FeedbackFalsePositive, ""},
+		{FeedbackFalseNegative, ""},
+		{FeedbackAPIHarm, ""},
+		{FeedbackAttackerVerdict, "malicious"},
+		{FeedbackChallengeOutcome, string(ChallengePassed)},
+		{FeedbackManualLift, "false_positive"},
+	}
+
+	for i, item := range labels {
+		jw.Emit(context.Background(), Event{
+			ID:    "ext-fb-" + string(rune('a'+i)),
+			Kind:  KindFeedback,
+			Time:  ts.Add(time.Duration(i) * time.Second),
+			Owner: "example.com",
+			Feedback: &FeedbackEvent{
+				Scope:       "example.com",
+				EntityID:    "ent-fb",
+				Label:       item.label,
+				Outcome:     item.outcome,
+				Confidence:  0.9,
+				Source:      "operator",
+				Identifiers: []DigestRef{{Kind: "subject", Digest: "sub-1"}},
+				Features:    &RiskFeatures{HeaderMismatch: true},
+				Behavior:    &RiskBehaviorFeatures{ActiveDays: 10, OKCount: 80, DriftSeverity: 0.5},
+			},
+		})
+	}
+	if err := jw.Err(); err != nil {
+		t.Fatalf("JSONLWriter error: %v", err)
+	}
+
+	events, err := ReadJSONL(&buf)
+	if err != nil {
+		t.Fatalf("ReadJSONL: %v", err)
+	}
+	if len(events) != len(labels) {
+		t.Fatalf("expected %d events, got %d", len(labels), len(events))
+	}
+	for i, ev := range events {
+		if ev.Kind != KindFeedback || ev.Feedback == nil || ev.Feedback.Label != labels[i].label {
+			t.Fatalf("event %d mismatch: %+v", i, ev)
+		}
+		if ev.Feedback.Behavior == nil || ev.Feedback.Behavior.ActiveDays != 10 {
+			t.Fatalf("event %d missing behavior features: %+v", i, ev.Feedback)
+		}
+	}
+
+	// Verify ChannelSink routes KindFeedback to feedback lane and tracks counters.
+	var delivered int
+	cs := NewChannelSink(ChannelConfig{
+		Target: SinkFunc(func(_ context.Context, ev Event) {
+			if ev.Kind == KindFeedback {
+				delivered++
+			}
+		}),
+		BufferSize:         4,
+		FeedbackBufferSize: 8,
+	})
+	for _, ev := range events {
+		cs.Emit(context.Background(), ev)
+	}
+	if err := cs.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	stats := cs.Stats()
+	if delivered != len(labels) || stats.EmittedByKind[KindFeedback] != uint64(len(labels)) {
+		t.Fatalf("unexpected KindFeedback channel stats: delivered=%d stats=%+v", delivered, stats)
+	}
+}

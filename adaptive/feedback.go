@@ -30,20 +30,23 @@ type MatcherStepSummary struct {
 
 // RiskStepSummary reports one rolling RiskScorer training and holdout gate evaluation cycle.
 type RiskStepSummary struct {
-	TrainPositives        int                   `json:"train_positives"`
-	TrainNegatives        int                   `json:"train_negatives"`
-	ValPositives          int                   `json:"val_positives"`
-	ValNegatives          int                   `json:"val_negatives"`
-	ImmatureDecisions     int                   `json:"immature_decisions"`
-	LossTaintedDecisions  int                   `json:"loss_tainted_decisions"`
-	LossTaintedBans       int                   `json:"loss_tainted_bans"`
-	QuarantinedDecisions  int                   `json:"quarantined_decisions"`
-	NeutralizedPolicyLift int                   `json:"neutralized_policy_lifts"`
-	FalsePositiveLifts    int                   `json:"false_positive_lifts"`
-	Gate                  train.RiskGateVerdict `json:"gate"`
-	Published             bool                  `json:"published"`
-	Digest                string                `json:"digest,omitempty"`
-	Error                 string                `json:"error,omitempty"`
+	TrainPositives            int                   `json:"train_positives"`
+	TrainNegatives            int                   `json:"train_negatives"`
+	ValPositives              int                   `json:"val_positives"`
+	ValNegatives              int                   `json:"val_negatives"`
+	ImmatureDecisions         int                   `json:"immature_decisions"`
+	LossTaintedDecisions      int                   `json:"loss_tainted_decisions"`
+	LossTaintedBans           int                   `json:"loss_tainted_bans"`
+	QuarantinedDecisions      int                   `json:"quarantined_decisions"`
+	NeutralizedPolicyLift     int                   `json:"neutralized_policy_lifts"`
+	FalsePositiveLifts        int                   `json:"false_positive_lifts"`
+	ExternalFeedbackPositives int                   `json:"external_feedback_positives,omitempty"`
+	ExternalFeedbackNegatives int                   `json:"external_feedback_negatives,omitempty"`
+	ChallengeCalibrations     int                   `json:"challenge_calibrations,omitempty"`
+	Gate                      train.RiskGateVerdict `json:"gate"`
+	Published                 bool                  `json:"published"`
+	Digest                    string                `json:"digest,omitempty"`
+	Error                     string                `json:"error,omitempty"`
 }
 
 // StepReport summarizes one complete deterministic online learning tick at StepTime.
@@ -199,20 +202,27 @@ func evaluateRiskCycle(
 	blocked map[string]bool,
 ) riskEvalOutcome {
 	fullDS := train.BuildRiskDataset(events, opts)
+	fbStats, fbBehaviors := mergeExternalFeedback(fullDS, events, opts)
+	if cfg.RiskFeatureSpace == infer.RiskFeatureSpaceV2 {
+		return evaluateRiskCycleV2(fullDS, events, fbBehaviors, fbStats, cfg, anchor, incumbent, blocked)
+	}
 	trainDS, valDS := train.SplitRiskDatasetByEntity(fullDS, cfg.ValidationRatio, cfg.SplitSeed)
 
 	out := riskEvalOutcome{
 		summary: RiskStepSummary{
-			TrainPositives:        trainDS.Positives,
-			TrainNegatives:        trainDS.Negatives,
-			ValPositives:          valDS.Positives,
-			ValNegatives:          valDS.Negatives,
-			ImmatureDecisions:     fullDS.ImmatureDecisions,
-			LossTaintedDecisions:  fullDS.LossTaintedDecisions,
-			LossTaintedBans:       fullDS.LossTaintedBans,
-			QuarantinedDecisions:  fullDS.QuarantinedDecisions,
-			NeutralizedPolicyLift: fullDS.NeutralizedPolicyLift,
-			FalsePositiveLifts:    fullDS.FalsePositiveLifts,
+			TrainPositives:            trainDS.Positives,
+			TrainNegatives:            trainDS.Negatives,
+			ValPositives:              valDS.Positives,
+			ValNegatives:              valDS.Negatives,
+			ImmatureDecisions:         fullDS.ImmatureDecisions,
+			LossTaintedDecisions:      fullDS.LossTaintedDecisions,
+			LossTaintedBans:           fullDS.LossTaintedBans,
+			QuarantinedDecisions:      fullDS.QuarantinedDecisions,
+			NeutralizedPolicyLift:     fullDS.NeutralizedPolicyLift,
+			FalsePositiveLifts:        fullDS.FalsePositiveLifts,
+			ExternalFeedbackPositives: fbStats.positives,
+			ExternalFeedbackNegatives: fbStats.negatives,
+			ChallengeCalibrations:     fbStats.challenges,
 		},
 	}
 

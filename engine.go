@@ -628,6 +628,24 @@ func (e *Engine) ListBans(ctx context.Context, scope string) ([]BanRecord, error
 	return e.store.ListBans(ctx, scope, e.now())
 }
 
+// EmitFeedback publishes an external operational or verification feedback event to all
+// attached telemetry sinks (including any attached adaptive.Learner).
+func (e *Engine) EmitFeedback(ctx context.Context, owner string, fb telemetry.FeedbackEvent) {
+	if e == nil || fb.Label == "" {
+		return
+	}
+	cp := fb
+	cp.Identifiers = slices.Clone(fb.Identifiers)
+	cp.Features = cloneRiskFeatures(fb.Features)
+	if fb.Behavior != nil {
+		b := *fb.Behavior
+		cp.Behavior = &b
+	}
+	e.emitTelemetry(ctx, e.now(), owner, telemetry.KindFeedback, func(ev *telemetry.Event) {
+		ev.Feedback = &cp
+	})
+}
+
 // EnsureDevice guarantees the browser has a valid device identity cookie and returns (token, deviceID).
 // Priority: valid cookie -> valid restoreToken -> unique fingerprint recovery -> fresh random device ID.
 func (e *Engine) EnsureDevice(w http.ResponseWriter, r *http.Request, restoreToken string, features fingerprint.Features) (token, deviceID string) {

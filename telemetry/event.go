@@ -21,13 +21,36 @@ const (
 	KindDecision  EventKind = "decision"
 	KindBan       EventKind = "ban"
 	KindLift      EventKind = "lift"
+	KindFeedback  EventKind = "feedback"
 )
 
-// IsFeedbackKind reports whether kind carries supervision feedback (recover, twin_split, ban, lift)
-// that must be prioritized over high-volume background observations.
+// FeedbackLabel classifies a domain-agnostic security operations supervision signal.
+type FeedbackLabel string
+
+const (
+	FeedbackFalsePositive    FeedbackLabel = "false_positive"
+	FeedbackFalseNegative    FeedbackLabel = "false_negative"
+	FeedbackAPIHarm          FeedbackLabel = "api_harm"
+	FeedbackAttackerVerdict  FeedbackLabel = "attacker_verdict"
+	FeedbackChallengeOutcome FeedbackLabel = "challenge_outcome"
+	FeedbackManualLift       FeedbackLabel = "manual_lift"
+)
+
+// ChallengeOutcome classifies the terminal result of an interactive verification challenge.
+type ChallengeOutcome string
+
+const (
+	ChallengePassed  ChallengeOutcome = "passed"
+	ChallengeFailed  ChallengeOutcome = "failed"
+	ChallengeExpired ChallengeOutcome = "expired"
+)
+
+// IsFeedbackKind reports whether kind carries supervision feedback
+// (recover, twin_split, ban, lift, feedback) that must be prioritized
+// over high-volume background observations.
 func IsFeedbackKind(kind EventKind) bool {
 	switch kind {
-	case KindRecover, KindTwinSplit, KindBan, KindLift:
+	case KindRecover, KindTwinSplit, KindBan, KindLift, KindFeedback:
 		return true
 	default:
 		return false
@@ -49,6 +72,7 @@ type Event struct {
 	Decision  *DecisionEvent  `json:"decision,omitempty"`
 	Ban       *BanEvent       `json:"ban,omitempty"`
 	Lift      *LiftEvent      `json:"lift,omitempty"`
+	Feedback  *FeedbackEvent  `json:"feedback,omitempty"`
 }
 
 // DigestRef identifies a digested visitor attribute without display labels or raw PII/IP strings.
@@ -104,18 +128,32 @@ type TwinSplitEvent struct {
 	NewTokenDigest  string `json:"new_token_digest"`
 }
 
+// RiskBehaviorFeatures captures the 7 longitudinal entity behavior primitives for risk20.v2.
+type RiskBehaviorFeatures struct {
+	ActiveDays       int     `json:"active_days,omitempty"`
+	OKCount          int     `json:"ok_count,omitempty"`
+	DecayedR         float64 `json:"decayed_r,omitempty"`
+	Slow7d           int     `json:"slow_7d,omitempty"`
+	Slow7dCap        int     `json:"slow_7d_cap,omitempty"`
+	E2Shapes24h      int     `json:"e2_shapes_24h,omitempty"`
+	E2ShapeQuota24h  int     `json:"e2_shape_quota_24h,omitempty"`
+	DriftSeverity    float64 `json:"drift_severity,omitempty"`
+	SharedEgressFlag bool    `json:"shared_egress_flag,omitempty"`
+}
+
 // DecisionEvent records an evaluated request's digested identifiers and point-in-time risk primitives.
 type DecisionEvent struct {
-	DeviceDigest string       `json:"device_digest,omitempty"`
-	TokenDigest  string       `json:"token_digest,omitempty"`
-	Identifiers  []DigestRef  `json:"identifiers,omitempty"`
-	Allowed      bool         `json:"allowed"`
-	Exempt       bool         `json:"exempt,omitempty"`
-	SharedNet    bool         `json:"shared_net,omitempty"`
-	BusyEgress   bool         `json:"busy_egress,omitempty"`
-	Signals      []string     `json:"signals,omitempty"`
-	Risk         RiskFeatures `json:"risk"`
-	RiskScore    float64      `json:"risk_score,omitempty"`
+	DeviceDigest string                `json:"device_digest,omitempty"`
+	TokenDigest  string                `json:"token_digest,omitempty"`
+	Identifiers  []DigestRef           `json:"identifiers,omitempty"`
+	Allowed      bool                  `json:"allowed"`
+	Exempt       bool                  `json:"exempt,omitempty"`
+	SharedNet    bool                  `json:"shared_net,omitempty"`
+	BusyEgress   bool                  `json:"busy_egress,omitempty"`
+	Signals      []string              `json:"signals,omitempty"`
+	Risk         RiskFeatures          `json:"risk"`
+	RiskBehavior *RiskBehaviorFeatures `json:"risk_behavior,omitempty"`
+	RiskScore    float64               `json:"risk_score,omitempty"`
 }
 
 // BanEvent records an enforced ban entity, its digested identifiers, and optional point-in-time trigger features.
@@ -135,4 +173,20 @@ type LiftEvent struct {
 	EntityID      string `json:"entity_id"`
 	Reason        string `json:"reason,omitempty"`
 	FalsePositive bool   `json:"false_positive,omitempty"`
+}
+
+// FeedbackEvent records external security operations or verification supervision feedback
+// (such as false_positive, false_negative, api_harm, attacker_verdict, challenge_outcome,
+// or manual_lift) without coupling to any specific detection engine or rule format.
+type FeedbackEvent struct {
+	Scope       string                `json:"scope,omitempty"`
+	EntityID    string                `json:"entity_id,omitempty"`
+	Label       FeedbackLabel         `json:"label"`
+	Outcome     string                `json:"outcome,omitempty"`
+	Confidence  float64               `json:"confidence,omitempty"`
+	Source      string                `json:"source,omitempty"`
+	Reason      string                `json:"reason,omitempty"`
+	Identifiers []DigestRef           `json:"identifiers,omitempty"`
+	Features    *RiskFeatures         `json:"features,omitempty"`
+	Behavior    *RiskBehaviorFeatures `json:"behavior,omitempty"`
 }
