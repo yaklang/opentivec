@@ -1,0 +1,898 @@
+package redis_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"testing"
+	"time"
+
+	goredis "github.com/redis/go-redis/v9"
+
+	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/ledger"
+	"github.com/yaklang/opentivec/store/redis"
+)
+
+func TestLedgerKeyCompatibility(t *testing.T) {
+	s, _ := newTestStore(t,
+		redis.WithPrefix("dd:"),
+		redis.WithClusterHashTags(true),
+		redis.WithReleaseSegment("lift-behavior"),
+	)
+
+	cases := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"profile", s.ProfileKey("t:acme", "device", "d1"), "dd:entity:p:{t:acme}:device:d1"},
+		{"q24", s.QuotaKey24h("t:acme", "device", "d1"), "dd:entity:q24:{t:acme}:device:d1"},
+		{"q10", s.QuotaKey10m("t:acme", "device", "d1"), "dd:entity:q10:{t:acme}:device:d1"},
+		{"qs", s.SlowLedgerKey("t:acme", "device", "d1"), "dd:entity:qs:{t:acme}:device:d1"},
+		{"hold", s.HoldKey("t:acme", "site42", "device", "d1"), "dd:entity:hold:{t:acme}:site42:v1:device:d1"},
+		{"scored", s.IsolatedBanKey("App.Example.COM", "acme", "site42", "device", "d1"), "dd:ban:scored:{app.example.com}:acme:site42:device:d1"},
+		{"scored_lift", s.IsolatedBanLiftKey("App.Example.COM", "acme", "site42", "device", "d1"), "dd:ban:scored-lift:{app.example.com}:acme:site42:device:d1"},
+		{"ban_epoch", s.BanEpochKey(), "dd:entity:ban-epoch"},
+		{"probation", s.ProbationKey("t:acme", "d1"), "dd:dev:probation:{t:acme:d1}"},
+	}
+	for _, tc := range cases {
+		if tc.got != tc.want {
+			t.Errorf("%s key: got %q want %q", tc.name, tc.got, tc.want)
+		}
+	}
+
+	untagged, _ := newTestStore(t)
+	if got := untagged.ProfileKey("t:acme", "device", "d1"); got != "otv:entity:p:t:acme:device:d1" {
+		t.Errorf("default untagged profile key: got %q", got)
+	}
+}
+
+func TestLedgerGoVsLuaDifferentialParity(t *testing.T) {
+	type diffStep struct {
+		offsetSec int64
+		trust     float64
+		deduction float64
+		sig       ledger.EvidenceSignal
+	}
+	runScenario := func(t *testing.T, params ledger.PolicyParams, steps []diffStep) {
+		t.Helper()
+		ctx := context.Background()
+		s, mr := newTestStore(t, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
+		owner := "t:diff"
+		site := "site-1"
+		id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev-diff"}
+		base := time.Unix(1800000000, 0).UTC()
+
+		var goProf *ledger.Profile
+		var goHold ledger.HoldState
+
+		for i, st := range steps {
+			now := base.Add(time.Duration(st.offsetSec) * time.Second)
+			goRes := ledger.EvaluateRiskUpdate(goProf, st.sig, st.trust, st.deduction, now, params)
+			nextHold, ok := ledger.AdvanceHysteresisHold(goHold, goRes.NetRisk, now, params)
+			if !ok {
+				t.Fatalf("step %d: Go AdvanceHysteresisHold failed", i)
+			}
+			if goRes.Accumulated {
+				if goProf == nil {
+					goProf = &ledger.Profile{Version: ledger.ProfileVersion}
+				}
+				goProf.Risk = goRes.NewRisk
+				goProf.RiskTS = goRes.NewRiskTS
+				goProf.RiskFreezeUntil = goRes.NewFreezeUntil
+				goProf.RiskHits = goRes.NewRiskHits
+				goProf.RiskKeys = goRes.NextRiskKeys
+				goProf.UpdatedAt = now.Unix()
+			}
+			goHold = nextHold
+
+			luaCommit, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+				Owner:     owner,
+				SiteScope: site,
+				Now:       now,
+				Params:    params,
+				Targets: []redis.LedgerCommitTarget{{
+					ID:         id,
+					TrustScore: st.trust,
+					Deduction:  st.deduction,
+					Signal:     st.sig,
+				}},
+			})
+			if err != nil || luaCommit.Conflict || len(luaCommit.Targets) != 1 {
+				t.Fatalf("step %d: CommitRiskAndHold err=%v conflict=%v len=%d", i, err, luaCommit.Conflict, len(luaCommit.Targets))
+			}
+			lr := luaCommit.Targets[0]
+
+			if math.Abs(lr.DecayedRisk-goRes.DecayedRisk) > 0.01 {
+				t.Fatalf("step %d: DecayedRisk lua=%.4f go=%.4f", i, lr.DecayedRisk, goRes.DecayedRisk)
+			}
+			if math.Abs(lr.NewRisk-goRes.NewRisk) > 0.01 {
+				t.Fatalf("step %d: NewRisk lua=%.4f go=%.4f", i, lr.NewRisk, goRes.NewRisk)
+			}
+			if math.Abs(lr.NetRisk-goRes.NetRisk) > 0.01 {
+				t.Fatalf("step %d: NetRisk lua=%.4f go=%.4f", i, lr.NetRisk, goRes.NetRisk)
+			}
+			if lr.NewFreezeUntil != goRes.NewFreezeUntil ||
+				lr.Accumulated != goRes.Accumulated ||
+				lr.Deduplicated != goRes.Deduplicated ||
+				lr.RiskHits != goRes.NewRiskHits ||
+				lr.RiskTS != goRes.NewRiskTS ||
+				lr.RiskKeys != goRes.NextRiskKeys {
+				t.Fatalf("step %d: risk metadata mismatch\nlua=%+v\ngo =%+v", i, lr, goRes)
+			}
+			if lr.HoldLevel != goHold.Level || lr.HoldSince != goHold.Since || lr.HoldBelow != goHold.Below {
+				t.Fatalf("step %d: hold mismatch lua=(%d,%d,%d) go=(%d,%d,%d)",
+					i, lr.HoldLevel, lr.HoldSince, lr.HoldBelow, goHold.Level, goHold.Since, goHold.Below)
+			}
+
+			pKey := s.ProfileKey(owner, id.Kind, id.Digest)
+			if mr.Exists(pKey) {
+				fields := make(map[string]string)
+				for _, k := range mustHKeys(t, mr, pKey) {
+					fields[k] = mr.HGet(pKey, k)
+				}
+				if !ledger.ValidProfileFieldsForPolicy(fields, params) {
+					t.Fatalf("step %d: persisted profile failed ValidProfileFieldsForPolicy: %v", i, fields)
+				}
+			}
+			hKey := s.HoldKey(owner, site, id.Kind, id.Digest)
+			if goHold.Level == 0 && mr.Exists(hKey) {
+				t.Fatalf("step %d: expected hold key deleted at level 0", i)
+			}
+		}
+	}
+
+	t.Run("default_policy_full_lifecycle", func(t *testing.T) {
+		runScenario(t, ledger.DefaultPolicyParams(), []diffStep{
+			{0, 10, 10, ledger.EvidenceSignal{RiskScore: 25, AccumulateRisk: true, RiskDedupKey: "k0"}},
+			// Precision boundary P1-4: 19.99999 < 20.0 must NOT accumulate in Go or Lua.
+			{5, 10, 0, ledger.EvidenceSignal{RiskScore: 19.99999, AccumulateRisk: true, RiskDedupKey: "k-sub20"}},
+			// Precision boundary P1-4: trust=29.99999 (<30 => alpha=0.8) and risk=29.99999 (<30 => no freeze).
+			{8, 29.99999, 0, ledger.EvidenceSignal{RiskScore: 29.99999, AccumulateRisk: true, RiskDedupKey: "k-sub30"}},
+			{10, 10, 5, ledger.EvidenceSignal{RiskScore: 50, Level: ledger.LevelE2, AccumulateRisk: true, RiskDedupKey: "k1"}},
+			{100, 10, 5, ledger.EvidenceSignal{RiskScore: 60, Level: ledger.LevelE2, AccumulateRisk: true, RiskDedupKey: "k1"}},
+			{500, 50, 5, ledger.EvidenceSignal{RiskScore: 45, Level: ledger.LevelE2, AccumulateRisk: true, RiskDedupKey: "k2"}},
+			{600, 50, 0, ledger.EvidenceSignal{RiskScore: 40, Level: ledger.LevelE2, AccumulateRisk: true, RiskDedupKey: "k3"}},
+			{4200 + 3600, 50, 0, ledger.EvidenceSignal{RiskScore: 0, AccumulateRisk: false}},
+			{4200 + 18000, 50, 0, ledger.EvidenceSignal{RiskScore: 15, AccumulateRisk: false}},
+			{4200 + 18599, 50, 0, ledger.EvidenceSignal{RiskScore: 0, AccumulateRisk: false}},
+			{4200 + 18600, 50, 0, ledger.EvidenceSignal{RiskScore: 0, AccumulateRisk: false}},
+			{4200 + 19000, 80, 10, ledger.EvidenceSignal{HardBlock: true, Level: ledger.LevelE3, RiskDedupKey: "k1"}},
+			{90000, 10, 0, ledger.EvidenceSignal{RiskScore: 30, Level: ledger.LevelE1, AccumulateRisk: true, RiskDedupKey: "k1"}},
+			{300000, 10, 0, ledger.EvidenceSignal{}},
+			{300600, 10, 0, ledger.EvidenceSignal{}},
+			{300601, 10, 0, ledger.EvidenceSignal{}},
+			{301201, 10, 0, ledger.EvidenceSignal{}},
+			{301202, 10, 0, ledger.EvidenceSignal{}},
+			{301802, 10, 0, ledger.EvidenceSignal{}},
+		})
+	})
+
+	t.Run("custom_policy_and_dedup_eviction", func(t *testing.T) {
+		p := ledger.DefaultPolicyParams()
+		p.HalfLifeLowRisk = 600 * time.Second
+		p.HalfLifeHighRisk = 3600 * time.Second
+		p.RiskHighSplit = 50
+		p.FreezeWindow = 300 * time.Second
+		p.DisableNetResidual = true
+		p.NetResidualMin = 10
+		p.MaxRiskKeys = 3
+		p.RiskKeyWindow = 3600 * time.Second
+		p.HoldEntryThresholds = [3]float64{30, 55, 80}
+		p.HoldExitThresholds = [3]float64{25, 45, 70}
+		p.HoldCooldown = 120 * time.Second
+
+		runScenario(t, p, []diffStep{
+			{0, 10, 20, ledger.EvidenceSignal{RiskScore: 15, AccumulateRisk: true, RiskDedupKey: "a"}},
+			{10, 10, 0, ledger.EvidenceSignal{RiskScore: 25, AccumulateRisk: true, RiskDedupKey: "b"}},
+			{20, 10, 0, ledger.EvidenceSignal{RiskScore: 25, AccumulateRisk: true, RiskDedupKey: "c"}},
+			{30, 10, 0, ledger.EvidenceSignal{RiskScore: 20, AccumulateRisk: true, RiskDedupKey: "d"}},
+			{40, 10, 0, ledger.EvidenceSignal{RiskScore: 15, AccumulateRisk: true, RiskDedupKey: "a"}},
+			{50, 10, 0, ledger.EvidenceSignal{RiskScore: 15, AccumulateRisk: true, RiskDedupKey: "d"}},
+			{5000, 10, 0, ledger.EvidenceSignal{}},
+			{5120, 10, 0, ledger.EvidenceSignal{}},
+		})
+	})
+}
+
+func TestCommitRiskAndHoldPreChecksQuotasCASAndSafety(t *testing.T) {
+	ctx := context.Background()
+	s, mr := newTestStore(t, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
+	now := time.Unix(1800000000, 0).UTC()
+	owner := "t:acme"
+	site := "site1"
+	id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d1"}
+
+	mr.Set("guard:win", "snap-v1")
+	mr.Set("guard:epoch", "full:7")
+
+	// Failing PreCheck aborts with zero side effects.
+	mr.HSet("guard:breaker", site, "tripped")
+	_, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:     owner,
+		SiteScope: site,
+		Now:       now,
+		PreCheckKeys: []redis.PreCheckKey{
+			{Key: "guard:breaker", Op: redis.PreCheckHashFieldAbsent, Field: site},
+			{Key: "guard:win", Op: redis.PreCheckStringEquals, Expected: "snap-v1"},
+			{Key: "guard:epoch", Op: redis.PreCheckKeyPrefix, Expected: "full:"},
+		},
+		Targets: []redis.LedgerCommitTarget{{
+			ID: id,
+			Signal: ledger.EvidenceSignal{
+				RiskScore:      75,
+				AccumulateRisk: true,
+				ShapeKeys:      []string{"shape1"},
+				SlowLedger:     true,
+			},
+		}},
+	})
+	if !errors.Is(err, redis.ErrPreCheckFailed) {
+		t.Fatalf("expected ErrPreCheckFailed, got %v", err)
+	}
+	if mr.Exists(s.ProfileKey(owner, id.Kind, id.Digest)) || mr.Exists(s.QuotaKey24h(owner, id.Kind, id.Digest)) {
+		t.Fatal("failed precheck must not write any profile or quota key")
+	}
+
+	// Clear breaker: commit succeeds with ExpectedProfileFields (empty map = expects absent hash) & ExpectedQuotaCounts.
+	mr.HDel("guard:breaker", site)
+	commit, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:     owner,
+		SiteScope: site,
+		Now:       now,
+		PreCheckKeys: []redis.PreCheckKey{
+			{Key: "guard:breaker", Op: redis.PreCheckHashFieldAbsent, Field: site},
+			{Key: "guard:win", Op: redis.PreCheckStringEquals, Expected: "snap-v1"},
+			{Key: "guard:epoch", Op: redis.PreCheckKeyPrefix, Expected: "full:"},
+		},
+		Targets: []redis.LedgerCommitTarget{{
+			ID:                    id,
+			TrustScore:            10,
+			ExpectedProfileFields: map[string]string{},
+			ExpectedQuotaCounts:   &redis.ExpectedQuotaCounts{Q10Fields: map[string]string{}},
+			Signal: ledger.EvidenceSignal{
+				RiskScore:          75,
+				AccumulateRisk:     true,
+				ShapeKeys:          []string{"s1", "s2"},
+				ScopedValueDigests: []ledger.ShapeValueDigest{{Shape: "s1", Digest: "v1"}, {Shape: "s1", Digest: "v2"}},
+				SlowLedger:         true,
+				SlowDedupMember:    "weak:form-a",
+			},
+		}},
+	})
+	if err != nil || commit.Conflict || len(commit.Targets) != 1 || commit.Targets[0].NewRisk != 60.0 || commit.Targets[0].HoldLevel != 1 {
+		t.Fatalf("commit with prechecks+CAS: res=%+v err=%v", commit, err)
+	}
+
+	// P1-3: Stale ExpectedProfileFields returns Conflict=true with zero writes across targets.
+	idOther := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "u-cas"}
+	conflictRes, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:     owner,
+		SiteScope: site,
+		Now:       now.Add(10 * time.Second),
+		Targets: []redis.LedgerCommitTarget{
+			{
+				ID:     idOther,
+				Signal: ledger.EvidenceSignal{RiskScore: 80, AccumulateRisk: true, ShapeKeys: []string{"s-other"}},
+			},
+			{
+				ID:                    id,
+				ExpectedProfileFields: map[string]string{"v": "1", "risk": "99.99"},
+				Signal:                ledger.EvidenceSignal{RiskScore: 80, AccumulateRisk: true},
+			},
+		},
+	})
+	if err != nil || !conflictRes.Conflict || len(conflictRes.Targets) != 0 {
+		t.Fatalf("expected CAS conflict, got res=%+v err=%v", conflictRes, err)
+	}
+	if mr.Exists(s.ProfileKey(owner, idOther.Kind, idOther.Digest)) || mr.Exists(s.QuotaKey24h(owner, idOther.Kind, idOther.Digest)) {
+		t.Fatal("CAS conflict must leave zero writes on sibling targets")
+	}
+
+	// P1-3: Stale ExpectedQuotaCounts also returns Conflict=true with zero writes.
+	quotaConflict, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:     owner,
+		SiteScope: site,
+		Now:       now.Add(20 * time.Second),
+		Targets: []redis.LedgerCommitTarget{{
+			ID:                  id,
+			ExpectedQuotaCounts: &redis.ExpectedQuotaCounts{Shapes24h: 99, Slow24h: 1, Slow7d: 1},
+			Signal:              ledger.EvidenceSignal{RiskScore: 80, AccumulateRisk: true},
+		}},
+	})
+	if err != nil || !quotaConflict.Conflict {
+		t.Fatalf("expected quota CAS conflict, got res=%+v err=%v", quotaConflict, err)
+	}
+	if mr.HGet(s.ProfileKey(owner, id.Kind, id.Digest), "risk_hits") != "1" {
+		t.Fatal("quota CAS conflict must not modify profile")
+	}
+
+	// P2: Default empty SlowDedupMember uses pure UnixNano (no :ordinal suffix).
+	idQS := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-qs"}
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner: owner,
+		Now:   now,
+		Targets: []redis.LedgerCommitTarget{{
+			ID:     idQS,
+			Signal: ledger.EvidenceSignal{SlowLedger: true},
+		}},
+	}); err != nil {
+		t.Fatalf("default slow member commit: %v", err)
+	}
+	members, err := mr.ZMembers(s.SlowLedgerKey(owner, idQS.Kind, idQS.Digest))
+	if err != nil || len(members) != 1 || members[0] != strconv.FormatInt(now.UnixNano(), 10) {
+		t.Fatalf("expected pure UnixNano slow member, got %v err=%v", members, err)
+	}
+
+	// P1-1: Duplicate target is rejected with zero writes.
+	idDup := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-dup"}
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner: owner,
+		Now:   now,
+		Targets: []redis.LedgerCommitTarget{
+			{ID: idDup, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+			{ID: idDup, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+		},
+	}); !errors.Is(err, redis.ErrDuplicateTarget) {
+		t.Fatalf("expected ErrDuplicateTarget, got %v", err)
+	}
+	if mr.Exists(s.ProfileKey(owner, idDup.Kind, idDup.Digest)) {
+		t.Fatal("duplicate target must write zero keys")
+	}
+
+	// P1-1: Non-canonical risk_hits ("", "01") or MaxInt64 on target 2 aborts atomically before writing target 1.
+	idClean := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-clean"}
+	for name, badHits := range map[string]string{
+		"empty":     "",
+		"lead_zero": "01",
+		"max_int64": "9223372036854775807",
+	} {
+		idBad := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-badhits-" + name}
+		mr.HSet(s.ProfileKey(owner, idBad.Kind, idBad.Digest), "v", "1", "risk", "10.00", "risk_hits", badHits)
+		if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+			Owner: owner,
+			Now:   now,
+			Targets: []redis.LedgerCommitTarget{
+				{ID: idClean, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+				{ID: idBad, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+			},
+		}); err == nil {
+			t.Fatalf("risk_hits=%q (%s): expected pre-write validation error", badHits, name)
+		}
+		if mr.Exists(s.ProfileKey(owner, idClean.Kind, idClean.Digest)) {
+			t.Fatalf("risk_hits=%q (%s): must abort writes on target 1", badHits, name)
+		}
+	}
+
+	// P1-1: MaxInt64 - 1 increments cleanly to exact MaxInt64 without scientific notation or RiskHits=0.
+	idMaxMinusOne := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-max-minus-1"}
+	mr.HSet(s.ProfileKey(owner, idMaxMinusOne.Kind, idMaxMinusOne.Digest), "v", "1", "risk", "10.00", "risk_hits", "9223372036854775806")
+	maxRes, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:   owner,
+		Now:     now,
+		Targets: []redis.LedgerCommitTarget{{ID: idMaxMinusOne, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}}},
+	})
+	if err != nil || len(maxRes.Targets) != 1 || maxRes.Targets[0].RiskHits != math.MaxInt64 {
+		t.Fatalf("MaxInt64-1 increment: res=%+v err=%v want RiskHits=%d", maxRes, err, math.MaxInt64)
+	}
+	if got := mr.HGet(s.ProfileKey(owner, idMaxMinusOne.Kind, idMaxMinusOne.Digest), "risk_hits"); got != "9223372036854775807" {
+		t.Fatalf("persisted MaxInt64 risk_hits = %q", got)
+	}
+
+	// P1-4: Persisted NaN/Inf or >2^53-1 (MaxInt64) in risk_ts or risk_fz aborts atomically before writing target 1.
+	for name, pair := range map[string][2]string{
+		"ts_nan":      {"risk_ts", "nan"},
+		"fz_inf":      {"risk_fz", "inf"},
+		"ts_maxint64": {"risk_ts", "9223372036854775807"},
+		"fz_maxint64": {"risk_fz", "9223372036854775807"},
+		"fz_over2p53": {"risk_fz", "9007199254740992"},
+	} {
+		idBadTS := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-badts-" + name}
+		mr.HSet(s.ProfileKey(owner, idBadTS.Kind, idBadTS.Digest), "v", "1", "risk", "10.00", pair[0], pair[1])
+		if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+			Owner:     owner,
+			SiteScope: site,
+			Now:       now,
+			Targets: []redis.LedgerCommitTarget{
+				{ID: idClean, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true, ShapeKeys: []string{"s-clean"}}},
+				{ID: idBadTS, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+			},
+		}); err == nil {
+			t.Fatalf("%s: expected invalid persisted timestamp error", name)
+		}
+		if mr.Exists(s.ProfileKey(owner, idClean.Kind, idClean.Digest)) ||
+			mr.Exists(s.QuotaKey24h(owner, idClean.Kind, idClean.Digest)) ||
+			mr.Exists(s.HoldKey(owner, site, idClean.Kind, idClean.Digest)) {
+			t.Fatalf("%s: must abort all writes on target 1", name)
+		}
+	}
+
+	// P1-4: MaxRisk=100.009 + HardBlock writes 100.00 and reads back cleanly under the same PolicyParams.
+	idFracMax := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-frac-max"}
+	fracParams := ledger.PolicyParams{MaxRisk: 100.009}
+	fracCommit, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:   owner,
+		Now:     now,
+		Params:  fracParams,
+		Targets: []redis.LedgerCommitTarget{{ID: idFracMax, Signal: ledger.EvidenceSignal{HardBlock: true, Level: ledger.LevelE3}}},
+	})
+	if err != nil || len(fracCommit.Targets) != 1 || fracCommit.Targets[0].NewRisk != 100.00 {
+		t.Fatalf("MaxRisk=100.009 HardBlock commit: res=%+v err=%v", fracCommit, err)
+	}
+	fracPipe, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: "app.example.com", Tenant: "acme", IDs: []opentivec.Identifier{idFracMax},
+		ReadProfiles: true, Params: fracParams, Now: now,
+	})
+	if err != nil || fracPipe.Profiles[idFracMax.Kind+":"+idFracMax.Digest] == nil || fracPipe.Profiles[idFracMax.Kind+":"+idFracMax.Digest].Risk != 100.00 {
+		t.Fatalf("MaxRisk=100.009 pipeline readback failed: res=%+v err=%v", fracPipe, err)
+	}
+
+	// P1-4 & P2: Invalid hold fields (since="-1", "", "0.0") rejected identically in Lua and Go.
+	for name, badSince := range map[string]string{"neg": "-1", "empty": "", "float": "0.0"} {
+		idHoldBad := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-hold-" + name}
+		mr.HSet(s.HoldKey(owner, site, idHoldBad.Kind, idHoldBad.Digest), "level", "0", "since", badSince, "below", "0", "last", "0")
+		if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+			Owner:     owner,
+			SiteScope: site,
+			Now:       now,
+			Targets:   []redis.LedgerCommitTarget{{ID: idHoldBad, Signal: ledger.EvidenceSignal{RiskScore: 60, AccumulateRisk: true}}},
+		}); !errors.Is(err, redis.ErrHoldStateInvalid) {
+			t.Fatalf("hold since=%q (%s): expected ErrHoldStateInvalid, got %v", badSince, name, err)
+		}
+	}
+
+	// P1-4: Non-finite inputs rejected cleanly.
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner: owner,
+		Now:   now,
+		Targets: []redis.LedgerCommitTarget{{
+			ID:     idClean,
+			Signal: ledger.EvidenceSignal{RiskScore: math.NaN(), AccumulateRisk: true},
+		}},
+	}); !errors.Is(err, redis.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for NaN, got %v", err)
+	}
+
+	// P1-4: Sub-second TTLs (500ms) round up to 1s instead of truncating to 0 and deleting the key.
+	idShortTTL := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-short-ttl"}
+	shortParams := ledger.PolicyParams{
+		ProfileTTL:             500 * time.Millisecond,
+		ShapeQuota24hTTL:       500 * time.Millisecond,
+		ScopedValueQuota10mTTL: 500 * time.Millisecond,
+		SlowLedger7dTTL:        500 * time.Millisecond,
+	}
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:     owner,
+		SiteScope: site,
+		Now:       now,
+		Params:    shortParams,
+		Targets: []redis.LedgerCommitTarget{{
+			ID: idShortTTL,
+			Signal: ledger.EvidenceSignal{
+				RiskScore:          75,
+				AccumulateRisk:     true,
+				ShapeKeys:          []string{"s1"},
+				ScopedValueDigests: []ledger.ShapeValueDigest{{Shape: "s1", Digest: "v1"}},
+				SlowLedger:         true,
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("sub-second TTL commit: %v", err)
+	}
+	for _, k := range []string{
+		s.ProfileKey(owner, idShortTTL.Kind, idShortTTL.Digest),
+		s.QuotaKey24h(owner, idShortTTL.Kind, idShortTTL.Digest),
+		s.QuotaKey10m(owner, idShortTTL.Kind, idShortTTL.Digest),
+		s.SlowLedgerKey(owner, idShortTTL.Kind, idShortTTL.Digest),
+		s.HoldKey(owner, site, idShortTTL.Kind, idShortTTL.Digest),
+	} {
+		if !mr.Exists(k) || mr.TTL(k) < time.Second {
+			t.Fatalf("key %s vanished or TTL < 1s: exists=%v ttl=%v", k, mr.Exists(k), mr.TTL(k))
+		}
+	}
+}
+
+func TestStrictClusterSlotChecks(t *testing.T) {
+	ctx := context.Background()
+	s, mr := newTestStore(t,
+		redis.WithPrefix("dd:"),
+		redis.WithClusterHashTags(true),
+		redis.WithStrictClusterSlots(true),
+	)
+	now := time.Unix(1800000000, 0).UTC()
+	owner := "t:acme"
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d1"}
+	subj := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "u1"}
+
+	// Same-slot multi-target CommitRiskAndHold (all share {t:acme}) succeeds in strict cluster mode.
+	res, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:     owner,
+		SiteScope: "site1",
+		Now:       now,
+		Targets: []redis.LedgerCommitTarget{
+			{ID: dev, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+			{ID: subj, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+		},
+	})
+	if err != nil || len(res.Targets) != 2 {
+		t.Fatalf("same-slot strict cluster commit failed: res=%+v err=%v", res, err)
+	}
+
+	// Cross-slot PreCheckKey is rejected with ErrCrossSlot before touching Redis.
+	_, err = s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:        owner,
+		SiteScope:    "site1",
+		Now:          now,
+		PreCheckKeys: []redis.PreCheckKey{{Key: "dd:entity:window:{other}:site1:v1", Op: redis.PreCheckStringEquals, Expected: "ok"}},
+		Targets:      []redis.LedgerCommitTarget{{ID: dev, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}}},
+	})
+	if !errors.Is(err, redis.ErrCrossSlot) {
+		t.Fatalf("expected ErrCrossSlot for cross-slot PreCheckKey, got %v", err)
+	}
+
+	// Isolated ban keys span epoch/owner/host/entity slots -> rejected cleanly in strict cluster mode.
+	if _, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{
+		Host: "app.example.com", Tenant: "acme", SiteScope: "site1", ID: dev, Revision: "1:1", Now: now,
+	}); !errors.Is(err, redis.ErrCrossSlot) {
+		t.Fatalf("PutIsolatedBan expected ErrCrossSlot, got %v", err)
+	}
+	if _, err := s.IsIsolatedBanned(ctx, redis.IsolatedBanQuery{
+		Host: "app.example.com", Tenant: "acme", SiteScope: "site1", ID: dev, Now: now,
+	}); !errors.Is(err, redis.ErrCrossSlot) {
+		t.Fatalf("IsIsolatedBanned expected ErrCrossSlot, got %v", err)
+	}
+	if err := s.LiftIsolatedBan(ctx, redis.IsolatedBanLiftRequest{
+		Host: "app.example.com", Tenant: "acme", SiteScope: "site1", ID: dev, Now: now,
+	}); !errors.Is(err, redis.ErrCrossSlot) {
+		t.Fatalf("LiftIsolatedBan expected ErrCrossSlot, got %v", err)
+	}
+	if mr.Exists(s.IsolatedBanKey("app.example.com", "acme", "site1", dev.Kind, dev.Digest)) {
+		t.Fatal("cross-slot rejected isolated ban must not write keys")
+	}
+}
+
+func TestIsolatedBanEpochRetiredCompatLiftValueAndIndexWrongType(t *testing.T) {
+	ctx := context.Background()
+	s, mr := newTestStore(t,
+		redis.WithPrefix("dd:"),
+		redis.WithClusterHashTags(true),
+		redis.WithReleaseSegment("lift-behavior"),
+	)
+	now := time.Unix(1800000000, 0).UTC()
+	host := "app.example.com"
+	tenant := "acme"
+	owner := opentivec.Owner(host, tenant)
+	site := "site7"
+	guardKey := "dd:entity:guard:{t:acme}:v1"
+	retiredField := "retired:" + site
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev-compat"}
+
+	mr.Set(s.BanEpochKey(), "full:abc")
+	mr.HSet(s.ProfileKey(owner, dev.Kind, dev.Digest), "v", "1", "risk", "92.00", "risk_ts", "1800000000", "risk_hits", "3")
+	mr.HSet(s.HoldKey(owner, site, dev.Kind, dev.Digest), "level", "3")
+
+	// P0-1 Direction A: PutIsolatedBan writes exact "full:abc:" (with trailing colon when retired is absent).
+	hit, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{
+		Host: host, Tenant: tenant, SiteScope: site, ID: dev,
+		Revision: "1800000000:3", UseEpochKey: true, EpochPrefix: "full:",
+		EpochHashKey: guardKey, EpochHashField: retiredField,
+		MinRisk: 85, RequireHoldLevel: 3, Now: now,
+	})
+	if err != nil || hit.Entity == "" {
+		t.Fatalf("PutIsolatedBan with EpochHash: hit=%+v err=%v", hit, err)
+	}
+	scoredKey := s.IsolatedBanKey(host, tenant, site, dev.Kind, dev.Digest)
+	if got := mr.HGet(scoredKey, "epoch"); got != "full:abc:" {
+		t.Fatalf("stored epoch = %q, want byte-for-byte %q", got, "full:abc:")
+	}
+
+	// P0-1 Direction B: Setting guard retired:<site> immediately invalidates the old ban.
+	mr.HSet(guardKey, retiredField, "inc-42")
+	afterRetired, err := s.IsIsolatedBanned(ctx, redis.IsolatedBanQuery{
+		Host: host, Tenant: tenant, SiteScope: site, ID: dev,
+		UseEpochKey: true, EpochPrefix: "full:",
+		EpochHashKey: guardKey, EpochHashField: retiredField, Now: now.Add(time.Minute),
+	})
+	if err != nil || afterRetired.Entity != "" {
+		t.Fatalf("retired field change must invalidate old ban: hit=%+v err=%v", afterRetired, err)
+	}
+
+	// Seed a ban directly in legacy format with retired="inc-42" -> epoch="full:abc:inc-42" and verify IsIsolatedBanned reads it.
+	mr.HSet(scoredKey, "epoch", "full:abc:inc-42")
+	matched, err := s.IsIsolatedBanned(ctx, redis.IsolatedBanQuery{
+		Host: host, Tenant: tenant, SiteScope: site, ID: dev,
+		UseEpochKey: true, EpochPrefix: "full:",
+		EpochHashKey: guardKey, EpochHashField: retiredField, Now: now.Add(time.Minute),
+	})
+	if err != nil || matched.Entity != hit.Entity {
+		t.Fatalf("expected bidirectional read of full:abc:inc-42 ban: hit=%+v err=%v", matched, err)
+	}
+
+	// P0-2: LiftIsolatedBan writes explicit LiftValue (entity ID) to scored-lift key.
+	if err := s.LiftIsolatedBan(ctx, redis.IsolatedBanLiftRequest{
+		Host: host, Tenant: tenant, SiteScope: site, ID: dev,
+		LiftTTL: 5 * time.Minute, LiftValue: hit.Entity, Now: now.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("LiftIsolatedBan: %v", err)
+	}
+	liftVal, err := mr.Get(s.IsolatedBanLiftKey(host, tenant, site, dev.Kind, dev.Digest))
+	if err != nil || liftVal != hit.Entity {
+		t.Fatalf("scored-lift value = %q (err=%v), want %q", liftVal, err, hit.Entity)
+	}
+
+	// P1-1: WRONGTYPE on indexKey aborts PutIsolatedBan BEFORE creating any orphan ban:e:{id} entity!
+	dev2 := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev-idx-wt"}
+	mr.HSet(s.ProfileKey(owner, dev2.Kind, dev2.Digest), "v", "1", "risk", "95.00", "risk_ts", "1800000000", "risk_hits", "1")
+	mr.HSet(s.HoldKey(owner, site, dev2.Kind, dev2.Digest), "level", "3")
+	mr.Del(s.IndexKey(host))
+	mr.Set(s.IndexKey(host), "corrupted-index")
+	keysBefore := len(mr.Keys())
+	if _, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{
+		Host: host, Tenant: tenant, SiteScope: site, ID: dev2,
+		Revision: "1800000000:1", UseEpochKey: true, EpochPrefix: "full:",
+		MinRisk: 85, RequireHoldLevel: 3, Now: now,
+	}); err == nil {
+		t.Fatal("expected WRONGTYPE error on corrupted indexKey")
+	}
+	if len(mr.Keys()) != keysBefore {
+		t.Fatalf("WRONGTYPE indexKey left orphan keys: before=%d after=%d keys=%v", keysBefore, len(mr.Keys()), mr.Keys())
+	}
+}
+
+func TestIsolatedBanLifecycleIdempotencyAndNoResurrection(t *testing.T) {
+	for _, hashTags := range []bool{true, false} {
+		t.Run(fmt.Sprintf("hashTags=%v", hashTags), func(t *testing.T) {
+			ctx := context.Background()
+			s, mr := newTestStore(t,
+				redis.WithPrefix("dd:"),
+				redis.WithClusterHashTags(hashTags),
+				redis.WithReleaseSegment("lift-behavior"),
+			)
+			now := time.Unix(1800000000, 0).UTC()
+			host := "app.example.com"
+			tenant := "acme"
+			owner := opentivec.Owner(host, tenant)
+			site := "site7"
+			dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev111222333"}
+			subj := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "sub111222333"}
+
+			if err := s.Link(ctx, owner, dev, subj, time.Hour, true, now); err != nil {
+				t.Fatalf("Link: %v", err)
+			}
+
+			mr.Set(s.BanEpochKey(), "full:1")
+			mr.Set("win:site7", "ready")
+			mr.HSet(s.ProfileKey(owner, dev.Kind, dev.Digest), "v", "1", "risk", "92.00", "risk_ts", "1800000000", "risk_hits", "3")
+			mr.HSet(s.HoldKey(owner, site, dev.Kind, dev.Digest), "level", "3", "since", "1800000000", "below", "0", "last", "1800000000")
+
+			pre := []redis.PreCheckKey{
+				{Key: "guard:acme", Op: redis.PreCheckHashFieldAbsent, Field: site},
+				{Key: "win:site7", Op: redis.PreCheckStringEquals, Expected: "ready"},
+			}
+
+			if _, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{
+				Host: host, Tenant: tenant, SiteScope: site, ID: dev,
+				Revision: "1800000000:2", UseEpochKey: true, EpochPrefix: "full:",
+				MinRisk: 85, RequireHoldLevel: 3, PreCheckKeys: pre, Now: now,
+			}); !errors.Is(err, redis.ErrIsolatedBanRejected) {
+				t.Fatalf("stale revision: expected ErrIsolatedBanRejected, got %v", err)
+			}
+
+			hit, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{
+				Host: host, Tenant: tenant, SiteScope: site, ID: dev,
+				Revision: "1800000000:3", UseEpochKey: true, EpochPrefix: "full:",
+				MinRisk: 85, RequireHoldLevel: 3, PreCheckKeys: pre, Now: now,
+			})
+			if err != nil || hit.Entity == "" || hit.Source != "entity_scoring" || hit.Left != 15*time.Minute {
+				t.Fatalf("PutIsolatedBan create: hit=%+v err=%v", hit, err)
+			}
+
+			var ids []opentivec.Identifier
+			if err := json.Unmarshal([]byte(mr.HGet(s.EntityKey(hit.Entity), "ids")), &ids); err != nil || len(ids) != 1 || ids[0].Digest != dev.Digest {
+				t.Fatalf("unexpected entity ids: %+v err=%v", ids, err)
+			}
+			if mr.Exists(s.IDKey(host, dev)) || mr.Exists(s.IDKey(host, subj)) {
+				t.Fatal("isolated ban must never write generic ban:id pointers")
+			}
+
+			mr.FastForward(2 * time.Minute)
+			again, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{
+				Host: host, Tenant: tenant, SiteScope: site, ID: dev,
+				Revision: "1800000000:3", UseEpochKey: true, EpochPrefix: "full:",
+				PreCheckKeys: pre, Now: now.Add(2 * time.Minute),
+			})
+			if err != nil || again.Entity != hit.Entity || again.Left != 13*time.Minute {
+				t.Fatalf("idempotent PutIsolatedBan: got %+v err=%v", again, err)
+			}
+
+			if err := s.LiftIsolatedBan(ctx, redis.IsolatedBanLiftRequest{
+				Host: host, Tenant: tenant, SiteScope: site, ID: dev,
+				LiftTTL: 5 * time.Minute, Now: now.Add(3 * time.Minute),
+			}); err != nil {
+				t.Fatalf("LiftIsolatedBan: %v", err)
+			}
+
+			mr.FastForward(6 * time.Minute)
+			resurrect, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{
+				Host: host, Tenant: tenant, SiteScope: site, ID: dev,
+				Revision: "1800000000:3", UseEpochKey: true, EpochPrefix: "full:",
+				PreCheckKeys: pre, Now: now.Add(9 * time.Minute),
+			})
+			if err != nil || resurrect.Entity != "" {
+				t.Fatalf("lifted revision must not resurrect ban: hit=%+v err=%v", resurrect, err)
+			}
+
+			mr.HSet(s.ProfileKey(owner, dev.Kind, dev.Digest), "risk_ts", "1800000600", "risk_hits", "4")
+			mr.HSet(s.HoldKey(owner, site, dev.Kind, dev.Digest), "level", "3")
+			fresh, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{
+				Host: host, Tenant: tenant, SiteScope: site, ID: dev,
+				Revision: "1800000600:4", UseEpochKey: true, EpochPrefix: "full:",
+				MinRisk: 85, RequireHoldLevel: 3, PreCheckKeys: pre, Now: now.Add(10 * time.Minute),
+			})
+			if err != nil || fresh.Entity == "" || fresh.Entity == hit.Entity {
+				t.Fatalf("fresh revision must create new isolated ban: hit=%+v err=%v", fresh, err)
+			}
+		})
+	}
+}
+
+func TestEvalLookupLedgerPipelineAndErrScoringReadIsolation(t *testing.T) {
+	ctx := context.Background()
+	s, mr := newTestStore(t, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
+	now := time.Unix(1800000000, 0).UTC()
+	host := "shop.example.com"
+	tenant := "acme"
+	owner := opentivec.Owner(host, tenant)
+	site := "site9"
+
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev9", Label: "d9", TTLMs: (10 * time.Minute).Milliseconds()}
+	subj := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "sub9", Label: "u9", TTLMs: (10 * time.Minute).Milliseconds()}
+	ip := opentivec.Identifier{Kind: opentivec.KindIP, Digest: "ip9", Label: "203.0.113.9", TTLMs: (5 * time.Minute).Milliseconds()}
+
+	banID, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant, Source: "manual", Reason: "test"}, []opentivec.Identifier{dev}, now)
+	if err != nil || banID == "" {
+		t.Fatalf("PutBan: %v", err)
+	}
+	mr.Set(s.ReleaseKey(opentivec.SiteScope(host), subj), "1799999500000")
+	mr.Set("custom:vouch:key", "acct-9")
+
+	if err := s.MarkRecovered(ctx, owner, dev.Digest, "tok-rec", now.Add(-time.Hour), now.Add(24*time.Hour)); err != nil {
+		t.Fatalf("MarkRecovered: %v", err)
+	}
+	_, err = s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:     owner,
+		SiteScope: site,
+		Now:       now,
+		Targets: []redis.LedgerCommitTarget{{
+			ID:         dev,
+			TrustScore: 10,
+			Signal: ledger.EvidenceSignal{
+				RiskScore:          70,
+				AccumulateRisk:     true,
+				ShapeKeys:          []string{"sh1", "sh2"},
+				ScopedValueDigests: []ledger.ShapeValueDigest{{Shape: "sh1", Digest: "val1"}},
+				SlowLedger:         true,
+				SlowDedupMember:    "m1",
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CommitRiskAndHold: %v", err)
+	}
+
+	var extraCmd *goredis.StringCmd
+	res, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host:          host,
+		Tenant:        tenant,
+		SiteScope:     site,
+		IDs:           []opentivec.Identifier{ip, dev, subj},
+		Links:         []redis.LinkWrite{{Owner: owner, From: dev, To: subj, TTL: time.Hour, BothWays: true}},
+		SharedIP:      true,
+		ReadProfiles:  true,
+		ReadProbation: true,
+		ReadHolds:     true,
+		ReadQuotas:    true,
+		Now:           now.Add(time.Minute),
+		ExtraHook: func(ctx context.Context, pipe goredis.Pipeliner) {
+			extraCmd = pipe.Get(ctx, "custom:vouch:key")
+		},
+	})
+	if err != nil {
+		t.Fatalf("EvalLookupLedgerPipeline: %v", err)
+	}
+	if !res.LinksOK || len(res.Hits) != 1 || res.Hits[0].Entity != banID || res.ReleasedMs != 1799999500000 {
+		t.Fatalf("unexpected core results: %+v", res)
+	}
+	if extraCmd == nil || extraCmd.Val() != "acct-9" {
+		t.Fatalf("ExtraHook did not execute in same pipeline")
+	}
+
+	// P0-2: Corrupted probation entry format triggers ErrScoringRead while preserving Hits & ReleasedMs.
+	mr.HSet(s.ProbationKey(owner, dev.Digest), "tok-corrupt", "not|valid")
+	probBad, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, SiteScope: site, IDs: []opentivec.Identifier{dev, subj},
+		ReadProfiles: true, ReadProbation: true, Now: now.Add(2 * time.Minute),
+	})
+	if !errors.Is(err, redis.ErrScoringRead) || len(probBad.Hits) != 1 || probBad.Probations != nil {
+		t.Fatalf("corrupted probation format must return ErrScoringRead with intact hits: res=%+v err=%v", probBad, err)
+	}
+	mr.HDel(s.ProbationKey(owner, dev.Digest), "tok-corrupt")
+
+	// P0-2: Malformed Q10 field (no '|') triggers ErrScoringRead while preserving Hits & ReleasedMs.
+	mr.HSet(s.QuotaKey10m(owner, dev.Kind, dev.Digest), "badfield-no-pipe", "1")
+	q10Bad, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, SiteScope: site, IDs: []opentivec.Identifier{dev, subj},
+		ReadProfiles: true, ReadQuotas: true, Now: now.Add(2 * time.Minute),
+	})
+	if !errors.Is(err, redis.ErrScoringRead) || len(q10Bad.Hits) != 1 || q10Bad.Quotas != nil {
+		t.Fatalf("malformed Q10 field must return ErrScoringRead with intact hits: res=%+v err=%v", q10Bad, err)
+	}
+	mr.HDel(s.QuotaKey10m(owner, dev.Kind, dev.Digest), "badfield-no-pipe")
+
+	// P0-2: ExtraHook error MUST NOT be silently swallowed.
+	mr.Set("hook:wrongtype", "a-string")
+	hookRes, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, SiteScope: site, IDs: []opentivec.Identifier{dev, subj},
+		ReadProfiles: true, Now: now.Add(2 * time.Minute),
+		ExtraHook: func(ctx context.Context, pipe goredis.Pipeliner) {
+			pipe.HGetAll(ctx, "hook:wrongtype")
+		},
+	})
+	if err == nil || hookRes.ExtraHookErr == nil || len(hookRes.Hits) != 1 {
+		t.Fatalf("ExtraHook error must be surfaced while keeping ban hits: res=%+v err=%v", hookRes, err)
+	}
+
+	// P1-4: Custom PolicyParams.MaxRisk honored during profile validation in pipeline.
+	mr.HSet(s.ProfileKey(owner, dev.Kind, dev.Digest), "v", "1", "risk", "150.00")
+	customRes, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
+		ReadProfiles: true, Params: ledger.PolicyParams{MaxRisk: 200}, Now: now.Add(2 * time.Minute),
+	})
+	if err != nil || customRes.Profiles[dev.Kind+":"+dev.Digest] == nil || customRes.Profiles[dev.Kind+":"+dev.Digest].Risk != 150.0 {
+		t.Fatalf("custom MaxRisk=200 should accept risk=150: res=%+v err=%v", customRes, err)
+	}
+
+	// WRONGTYPE on every optional ledger key type isolates to ErrScoringRead while keeping Hits intact.
+	mr.HSet(s.ProfileKey(owner, dev.Kind, dev.Digest), "v", "1", "risk", "10.00")
+	for name, corruptKey := range map[string]string{
+		"profile":   s.ProfileKey(owner, dev.Kind, dev.Digest),
+		"hold":      s.HoldKey(owner, site, dev.Kind, dev.Digest),
+		"q24":       s.QuotaKey24h(owner, dev.Kind, dev.Digest),
+		"q10":       s.QuotaKey10m(owner, dev.Kind, dev.Digest),
+		"qs":        s.SlowLedgerKey(owner, dev.Kind, dev.Digest),
+		"probation": s.ProbationKey(owner, dev.Digest),
+	} {
+		t.Run("wrongtype_"+name, func(t *testing.T) {
+			mr.Del(corruptKey)
+			mr.Set(corruptKey, "wrong-type")
+			defer mr.Del(corruptKey)
+
+			out, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+				Host: host, Tenant: tenant, SiteScope: site, IDs: []opentivec.Identifier{dev, subj},
+				ReadProfiles: true, ReadProbation: true, ReadHolds: true, ReadQuotas: true,
+				Now: now.Add(2 * time.Minute),
+			})
+			if !errors.Is(err, redis.ErrScoringRead) || len(out.Hits) != 1 || out.Hits[0].Entity != banID || out.ReleasedMs != 1799999500000 {
+				t.Fatalf("%s WRONGTYPE: expected ErrScoringRead with intact ban hit, got out=%+v err=%v", name, out, err)
+			}
+			if out.Profiles != nil || out.Holds != nil || out.Quotas != nil || out.Probations != nil {
+				t.Fatalf("%s WRONGTYPE: expected cleared ledger maps, got %+v", name, out)
+			}
+		})
+	}
+}
+
+func mustHKeys(t *testing.T, mr interface {
+	HKeys(string) ([]string, error)
+}, key string) []string {
+	t.Helper()
+	keys, err := mr.HKeys(key)
+	if err != nil {
+		t.Fatalf("HKeys(%s): %v", key, err)
+	}
+	return keys
+}

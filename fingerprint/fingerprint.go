@@ -29,6 +29,12 @@ const (
 	ChurnThreshold    = 0.5 // similarity below this counts as a major fingerprint churn
 	FeatureHexChars   = 8
 	StableWeight      = 3
+
+	// BeyondDoubtThreshold, BeyondDoubtMinStableEqual, and BeyondDoubtMinCommon govern
+	// high-confidence matching when no shared network or account corroborates the device.
+	BeyondDoubtThreshold      = 0.90
+	BeyondDoubtMinStableEqual = 8
+	BeyondDoubtMinCommon      = 20
 )
 
 // Features maps a feature code to its scoped digest.
@@ -172,6 +178,18 @@ func (p *Profile) Same(a, b Features) bool {
 	return true
 }
 
+// SameBeyondDoubt reports whether two fingerprints belong to the same machine with
+// nothing else to go by (no shared network or account): at least 20 common features,
+// at least 8 equal stable features, zero stable mismatches, and at least 90% equal by weight.
+func (p *Profile) SameBeyondDoubt(a, b Features) bool {
+	cfg := p.normalized()
+	share, stable, common := cfg.Similarity(a, b)
+	return common >= BeyondDoubtMinCommon &&
+		stable >= BeyondDoubtMinStableEqual &&
+		share >= BeyondDoubtThreshold &&
+		cfg.StableMismatches(a, b) == 0
+}
+
 // StableMismatches counts how many common high-stability features (weight >= StableWeight)
 // have explicitly different digests between a and b.
 func (p *Profile) StableMismatches(a, b Features) int {
@@ -208,6 +226,9 @@ func Similarity(a, b Features) (share float64, stableEqual, common int) {
 
 // Same reports whether two fingerprints match under DefaultBrowserProfile.
 func Same(a, b Features) bool { return defaultProfile.Same(a, b) }
+
+// SameBeyondDoubt reports whether two fingerprints match beyond doubt under DefaultBrowserProfile.
+func SameBeyondDoubt(a, b Features) bool { return defaultProfile.SameBeyondDoubt(a, b) }
 
 // Churned reports whether a fingerprint change counts as churn under DefaultBrowserProfile.
 func Churned(prev, next Features) bool { return defaultProfile.Churned(prev, next) }

@@ -139,3 +139,74 @@ func TestCustomNonBrowserProfile(t *testing.T) {
 		t.Fatal("expected completely different mobile fingerprint to be flagged as churn")
 	}
 }
+
+func dropFeatures(src Features, codes ...string) Features {
+	out := make(Features, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	for _, c := range codes {
+		delete(out, c)
+	}
+	return out
+}
+
+func TestSameBeyondDoubtBoundaries(t *testing.T) {
+	base := Parse(fullRaw(1, nil), "t:1")
+
+	if !SameBeyondDoubt(base, base) {
+		t.Fatal("identical 24-feature fingerprint must match beyond doubt")
+	}
+	if SameBeyondDoubt(nil, base) || SameBeyondDoubt(Features{}, Features{}) {
+		t.Fatal("empty fingerprints must not match beyond doubt")
+	}
+
+	// Monitor/window resize changes 3 weight-1 features (share = 46/49 ~= 0.939 >= 0.90, 9 stable equal, 0 mismatch).
+	monitorDrift := Parse(fullRaw(1, map[string]string{
+		"sc": "ffffffff", "sa": "ffffffff", "pr": "ffffffff",
+	}), "t:1")
+	if !SameBeyondDoubt(base, monitorDrift) {
+		t.Fatal("window resize / monitor move must still match beyond doubt")
+	}
+
+	// Missing 1 stable feature leaves 8/9 stable equal and 23 common -> still passes.
+	missingOneStable := dropFeatures(base, "mc")
+	if !SameBeyondDoubt(base, missingOneStable) {
+		t.Fatal("8 equal stable features and 23 common must match beyond doubt")
+	}
+
+	// Missing 2 stable features leaves 7/9 stable equal (< 8) -> rejected.
+	missingTwoStable := dropFeatures(base, "mc", "mp")
+	if SameBeyondDoubt(base, missingTwoStable) {
+		t.Fatal("fewer than 8 stable features equal must be rejected")
+	}
+
+	// Single stable mismatch (gl differs: 8 stable equal, 24 common, share=46/49>=0.90, 1 stable mismatch) -> rejected.
+	oneStableMismatch := Parse(fullRaw(1, map[string]string{"gl": "ffffffff"}), "t:1")
+	if SameBeyondDoubt(base, oneStableMismatch) {
+		t.Fatal("any stable feature contradiction must fail SameBeyondDoubt")
+	}
+
+	// Exactly 20 common features (drop 4 weight-1 features) -> passes.
+	twentyCommon := dropFeatures(base, "sc", "sa", "cd", "pr")
+	if !SameBeyondDoubt(base, twentyCommon) {
+		t.Fatal("20 common features with 9 equal stable must match beyond doubt")
+	}
+
+	// 19 common features (drop 5 weight-1 features) -> rejected.
+	nineteenCommon := dropFeatures(base, "sc", "sa", "cd", "pr", "tp")
+	if SameBeyondDoubt(base, nineteenCommon) {
+		t.Fatal("19 common features (< 20) must be rejected")
+	}
+
+	// Weighted share below 0.90 (3 weight-2 features changed -> 43/49 ~= 0.878): Same=true, SameBeyondDoubt=false.
+	belowNinety := Parse(fullRaw(1, map[string]string{
+		"cv": "ffffffff", "au": "ffffffff", "tz": "ffffffff",
+	}), "t:1")
+	if !Same(base, belowNinety) {
+		t.Fatal("expected Same=true at 43/49 weighted share")
+	}
+	if SameBeyondDoubt(base, belowNinety) {
+		t.Fatal("weighted share below 0.90 must fail SameBeyondDoubt")
+	}
+}
