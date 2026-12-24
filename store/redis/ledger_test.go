@@ -383,25 +383,31 @@ func TestCommitRiskAndHoldPreChecksQuotasCASAndSafety(t *testing.T) {
 		t.Fatalf("persisted MaxInt64 risk_hits = %q", got)
 	}
 
-	// P1-4: Persisted NaN/Inf in risk_ts or risk_fz aborts atomically before writing target 1.
+	// P1-4: Persisted NaN/Inf or >2^53-1 (MaxInt64) in risk_ts or risk_fz aborts atomically before writing target 1.
 	for name, pair := range map[string][2]string{
-		"ts_nan": {"risk_ts", "nan"},
-		"fz_inf": {"risk_fz", "inf"},
+		"ts_nan":      {"risk_ts", "nan"},
+		"fz_inf":      {"risk_fz", "inf"},
+		"ts_maxint64": {"risk_ts", "9223372036854775807"},
+		"fz_maxint64": {"risk_fz", "9223372036854775807"},
+		"fz_over2p53": {"risk_fz", "9007199254740992"},
 	} {
 		idBadTS := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-badts-" + name}
 		mr.HSet(s.ProfileKey(owner, idBadTS.Kind, idBadTS.Digest), "v", "1", "risk", "10.00", pair[0], pair[1])
 		if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
-			Owner: owner,
-			Now:   now,
+			Owner:     owner,
+			SiteScope: site,
+			Now:       now,
 			Targets: []redis.LedgerCommitTarget{
-				{ID: idClean, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+				{ID: idClean, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true, ShapeKeys: []string{"s-clean"}}},
 				{ID: idBadTS, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
 			},
 		}); err == nil {
 			t.Fatalf("%s: expected invalid persisted timestamp error", name)
 		}
-		if mr.Exists(s.ProfileKey(owner, idClean.Kind, idClean.Digest)) {
-			t.Fatalf("%s: must abort writes on target 1", name)
+		if mr.Exists(s.ProfileKey(owner, idClean.Kind, idClean.Digest)) ||
+			mr.Exists(s.QuotaKey24h(owner, idClean.Kind, idClean.Digest)) ||
+			mr.Exists(s.HoldKey(owner, site, idClean.Kind, idClean.Digest)) {
+			t.Fatalf("%s: must abort all writes on target 1", name)
 		}
 	}
 

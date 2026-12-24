@@ -81,7 +81,10 @@ local function matchHashPairs(key, pairsList)
   return true
 end
 
-local function parseOptionalUint64(raw)
+local MAX_INT64 = '9223372036854775807'
+local MAX_SAFE_INT = '9007199254740991'
+
+local function parseOptionalUint64(raw, maxStr)
   if raw == false or raw == nil then
     return true, 0, '0'
   end
@@ -91,7 +94,8 @@ local function parseOptionalUint64(raw)
   if not string.match(raw, '^[1-9]%d*$') then
     return false, 0, ''
   end
-  if #raw > 19 or (#raw == 19 and raw > '9223372036854775807') then
+  local limit = maxStr or MAX_INT64
+  if #raw > #limit or (#raw == #limit and raw > limit) then
     return false, 0, ''
   end
   return true, tonumber(raw), raw
@@ -157,10 +161,10 @@ end
 local function advanceHold(holdKey, netHundredths, nowSec, cfg)
   local state = redis.call('HMGET', holdKey, 'level', 'since', 'below', 'last')
   local had = state[1] ~= false
-  local ok1, level = parseOptionalUint64(state[1])
-  local ok2, since = parseOptionalUint64(state[2])
-  local ok3, below = parseOptionalUint64(state[3])
-  local ok4, last = parseOptionalUint64(state[4])
+  local ok1, level = parseOptionalUint64(state[1], MAX_SAFE_INT)
+  local ok2, since = parseOptionalUint64(state[2], MAX_SAFE_INT)
+  local ok3, below = parseOptionalUint64(state[3], MAX_SAFE_INT)
+  local ok4, last = parseOptionalUint64(state[4], MAX_SAFE_INT)
   if not ok1 or not ok2 or not ok3 or not ok4 then
     return nil
   end
@@ -203,12 +207,12 @@ local function computeRisk(pKey, inp, nowSec, cfg)
       return nil, 'ERR non-finite persisted risk'
     end
   end
-  local tsOK, prevTS = parseOptionalUint64(prof[2])
-  local fzOK, prevFZ = parseOptionalUint64(prof[3])
+  local tsOK, prevTS = parseOptionalUint64(prof[2], MAX_SAFE_INT)
+  local fzOK, prevFZ = parseOptionalUint64(prof[3], MAX_SAFE_INT)
   if not tsOK or not fzOK then
     return nil, 'ERR invalid persisted risk timestamp'
   end
-  local hitsOK, _, prevHitsStr = parseOptionalUint64(prof[4])
+  local hitsOK, _, prevHitsStr = parseOptionalUint64(prof[4], MAX_INT64)
   if not hitsOK then
     return nil, 'ERR invalid persisted risk_hits'
   end
