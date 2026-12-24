@@ -549,15 +549,49 @@ func reconcileExistingSamples(ds *train.RiskDataset, ctx *feedbackContext) {
 }
 
 func resolveSampleEntity(ctx *feedbackContext, s train.RiskSample) (string, bool) {
-	if refs := ctx.refsByEventKey[s.EventKey]; len(refs) > 0 {
-		return ctx.resolver.resolve(s.Owner, "", refs)
+	bestKey := ""
+	bestRank := 6
+	complete := true
+	consider := func(key string, ok bool) {
+		if !ok {
+			complete = false
+		}
+		if key == "" {
+			return
+		}
+		rank := entityKeyRank(key)
+		if bestKey == "" || rank < bestRank || (rank == bestRank && key < bestKey) {
+			bestKey = key
+			bestRank = rank
+		}
 	}
 	if s.TriggerEventKey != "" {
 		if refs := ctx.refsByEventKey[s.TriggerEventKey]; len(refs) > 0 {
-			return ctx.resolver.resolve(s.Owner, "", refs)
+			consider(ctx.resolver.resolve(s.Owner, "", refs))
 		}
 	}
-	return ctx.resolver.resolveNodeKey(s.EntityKey)
+	if s.EntityKey != "" {
+		consider(ctx.resolver.resolveNodeKey(s.EntityKey))
+	}
+	if refs := ctx.refsByEventKey[s.EventKey]; len(refs) > 0 {
+		consider(ctx.resolver.resolve(s.Owner, "", refs))
+	}
+	return bestKey, complete
+}
+
+func entityKeyRank(key string) int {
+	_, rest, ok := strings.Cut(key, "\x00")
+	if !ok || rest == "" || rest == "anon" {
+		return 5
+	}
+	kind, _, hasKind := strings.Cut(rest, ":")
+	if !hasKind {
+		return 5
+	}
+	if kind == "ip" {
+		return 4
+	}
+	return strongIDRank(kind)
 }
 
 func dropTaintedSample(ds *train.RiskDataset, s train.RiskSample) {

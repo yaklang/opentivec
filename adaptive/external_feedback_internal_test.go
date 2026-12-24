@@ -211,3 +211,96 @@ func TestExternalFeedbackUnpairedQuarantineAndCandidateLossFailClosed(t *testing
 		t.Fatalf("expected ScopedCandidateLosses to block fallback pairing, got ds=%+v stats=%+v", ds2, stats2)
 	}
 }
+
+func makeIPOnlyBanTriggerFixtures(t0 time.Time) ([]telemetry.Event, []telemetry.DigestRef) {
+	strongRefs := []telemetry.DigestRef{
+		{Kind: "subject", Digest: "A"},
+		{Kind: "device", Digest: "3"},
+	}
+	decRefs := []telemetry.DigestRef{
+		{Kind: "ip", Digest: "a"},
+		{Kind: "subject", Digest: "A"},
+		{Kind: "device", Digest: "3"},
+	}
+	baseEvents := []telemetry.Event{
+		{
+			ID: "dec-ip-strong", Kind: telemetry.KindDecision, Time: t0, Owner: "app.example",
+			Decision: &telemetry.DecisionEvent{
+				DeviceDigest: "3", Identifiers: decRefs, Allowed: false,
+				Risk: telemetry.RiskFeatures{HeaderMismatch: true},
+			},
+		},
+		{
+			ID: "ban-ip-only", Kind: telemetry.KindBan, Time: t0.Add(time.Minute), Owner: "app.example",
+			Ban: &telemetry.BanEvent{
+				Scope: "app.example", EntityID: "ent-ban-1",
+				Identifiers: []telemetry.DigestRef{{Kind: "ip", Digest: "a"}},
+			},
+		},
+	}
+	return baseEvents, strongRefs
+}
+
+func TestIPOnlyBanPreservesStrongTriggerEntityWithExternalFeedback(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	baseEvents, strongRefs := makeIPOnlyBanTriggerFixtures(t0)
+	ban2 := telemetry.Event{
+		ID: "ban-strong", Kind: telemetry.KindBan, Time: t0.Add(2 * time.Minute), Owner: "app.example",
+		Ban: &telemetry.BanEvent{
+			Scope: "app.example", EntityID: "ent-ban-2", Identifiers: strongRefs,
+			Trigger: &telemetry.RiskFeatures{ProtoTamper: true},
+		},
+	}
+	neutralLift := telemetry.Event{
+		ID: "neutral-lift", Kind: telemetry.KindFeedback, Time: t0.Add(3 * time.Minute), Owner: "app.example",
+		Feedback: &telemetry.FeedbackEvent{
+			Scope: "app.example", Label: telemetry.FeedbackManualLift, Outcome: "policy",
+			Identifiers: []telemetry.DigestRef{{Kind: "subject", Digest: "unrelated"}},
+			Features:    &telemetry.RiskFeatures{TLSMismatch: true},
+		},
+	}
+	sameFN := telemetry.Event{
+		ID: "fn-strong", Kind: telemetry.KindFeedback, Time: t0.Add(2 * time.Minute), Owner: "app.example",
+		Feedback: &telemetry.FeedbackEvent{
+			Scope: "app.example", Label: telemetry.FeedbackFalseNegative, Identifiers: strongRefs,
+			Features: &telemetry.RiskFeatures{ProtoTamper: true},
+		},
+	}
+
+	opts := train.RiskDatasetOptions{
+		ReferenceTime:        t0.Add(time.Hour),
+		TriggerWindow:        5 * time.Minute,
+		QuarantineWindow:     24 * time.Hour,
+		MaxEntityCleanWeight: 1.0,
+	}
+	for name, extra := range map[string][]telemetry.Event{
+		"ban2_plus_neutral_policy_manual_lift": {ban2, neutralLift},
+		"same_entity_fn_replaces_ban2":         {sameFN},
+	} {
+		events := append(append([]telemetry.Event(nil), baseEvents...), extra...)
+		ds := train.BuildRiskDataset(events, opts)
+		mergeExternalFeedback(ds, events, opts)
+		assertSameStrongEntitySplitAndCap(t, name, ds, "app.example\x00subject:A", 1.0)
+	}
+}
+
+func assertSameStrongEntitySplitAndCap(t *testing.T, name string, ds *train.RiskDataset, wantKey string, maxW float64) {
+	t.Helper()
+	if len(ds.Samples) != 2 || ds.Positives != 2 {
+		t.Fatalf("%s: expected 2 positive samples, got %+v", name, ds)
+	}
+	var totalW float64
+	for i, s := range ds.Samples {
+		if s.EntityKey != wantKey {
+			t.Fatalf("%s: sample[%d] EntityKey=%q, want %q", name, i, s.EntityKey, wantKey)
+		}
+		totalW += s.Weight
+	}
+	if totalW > maxW+1e-9 {
+		t.Fatalf("%s: combined positive weight %.6f exceeded cap %.6f", name, totalW, maxW)
+	}
+	trainDS, valDS := train.SplitRiskDatasetByEntity(ds, 0.3, 42)
+	if trainDS.Positives > 0 && valDS.Positives > 0 {
+		t.Fatalf("%s: same entity split across train (%d) and val (%d)", name, trainDS.Positives, valDS.Positives)
+	}
+}
