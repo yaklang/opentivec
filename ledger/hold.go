@@ -1,0 +1,118 @@
+package ledger
+
+import (
+	"math"
+	"strconv"
+	"time"
+)
+
+// HoldState tracks an entity's site-scoped hysteresis action level (0..3).
+type HoldState struct {
+	Level int
+	Since int64
+	Below int64
+	Last  int64
+}
+
+// ParseHoldState decodes a Redis hold hash ("level", "since", "below", "last") and
+// reports whether the persisted fields satisfy state invariants.
+func ParseHoldState(fields map[string]string) (HoldState, bool) {
+	if len(fields) == 0 {
+		return HoldState{}, true
+	}
+	level, err1 := parseOptionalInt64(fields["level"])
+	since, err2 := parseOptionalInt64(fields["since"])
+	below, err3 := parseOptionalInt64(fields["below"])
+	last, err4 := parseOptionalInt64(fields["last"])
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
+		return HoldState{}, false
+	}
+	s := HoldState{
+		Level: int(level),
+		Since: since,
+		Below: below,
+		Last:  last,
+	}
+	if !s.valid() {
+		return HoldState{}, false
+	}
+	return s, true
+}
+
+func (s HoldState) valid() bool {
+	if s.Level < 0 || s.Level > 3 || s.Since < 0 || s.Below < 0 || s.Last < 0 {
+		return false
+	}
+	if s.Level > 0 && (s.Since <= 0 || s.Since > s.Last || s.Below > s.Last) {
+		return false
+	}
+	return true
+}
+
+// AdvanceHysteresisHold transitions a hysteresis hold state given netRisk (on the 0..100 scale)
+// at now using params.HoldEntryThresholds, params.HoldExitThresholds, and params.HoldCooldown.
+// Returns (zero, false) if the prior state is malformed or has Last > now.
+// Its logic matches store/redis ledger_commit.lua.
+func AdvanceHysteresisHold(state HoldState, netRisk float64, now time.Time, params PolicyParams) (HoldState, bool) {
+	cfg := params.Normalized()
+	nowSec := now.UTC().Unix()
+	if !state.valid() || state.Last > nowSec {
+		return HoldState{}, false
+	}
+
+	net := toHundredths(netRisk)
+	entry := [3]int64{
+		toHundredths(cfg.HoldEntryThresholds[0]),
+		toHundredths(cfg.HoldEntryThresholds[1]),
+		toHundredths(cfg.HoldEntryThresholds[2]),
+	}
+	exit := [3]int64{
+		toHundredths(cfg.HoldExitThresholds[0]),
+		toHundredths(cfg.HoldExitThresholds[1]),
+		toHundredths(cfg.HoldExitThresholds[2]),
+	}
+	cooldownSec := int64(cfg.HoldCooldown / time.Second)
+
+	wanted := 0
+	for j := range 3 {
+		if net >= entry[j] {
+			wanted = j + 1
+		}
+	}
+
+	level, since, below := state.Level, state.Since, state.Below
+	switch {
+	case wanted > level:
+		level, since, below = wanted, nowSec, 0
+	case level > 0 && net < exit[level-1]:
+		if below == 0 {
+			below = nowSec
+		}
+		if nowSec-below >= cooldownSec {
+			level, since, below = level-1, nowSec, 0
+		}
+	default:
+		below = 0
+	}
+
+	if level == 0 {
+		return HoldState{}, true
+	}
+	return HoldState{
+		Level: level,
+		Since: since,
+		Below: below,
+		Last:  nowSec,
+	}, true
+}
+
+func parseOptionalInt64(raw string) (int64, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	return strconv.ParseInt(raw, 10, 64)
+}
+
+func toHundredths(v float64) int64 {
+	return int64(math.Round(v * 100))
+}
