@@ -39,6 +39,9 @@ type Config struct {
 	// BaseRisk optionally supplies an offline pre-trained baseline RiskScorer.
 	// Serves as both the initial incumbent and the L2 regularization anchor.
 	BaseRisk *infer.RiskScorer
+	// RiskFeatureSpace selects the RiskScorer feature space trained by Learner
+	// ("risk13.v1" or "risk20.v2"). Defaults to BaseRisk.FeatureSpace() or "risk13.v1".
+	RiskFeatureSpace string
 
 	// Three-horizon window durations:
 	// TrainWindow bounds active FingerEvent and mature DecisionEvent retention (default 24h).
@@ -191,6 +194,13 @@ func normalizeConfig(overrideProfile *fingerprint.Profile, cfg Config) normalize
 	if cfg.MinValRiskNegatives <= 0 {
 		cfg.MinValRiskNegatives = defaultMinRiskValNeg
 	}
+	if cfg.RiskFeatureSpace == "" {
+		if cfg.BaseRisk != nil {
+			cfg.RiskFeatureSpace = cfg.BaseRisk.FeatureSpace()
+		} else {
+			cfg.RiskFeatureSpace = infer.RiskFeatureSpaceV1
+		}
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -251,6 +261,9 @@ func New(cfg Config) (*Learner, error) {
 	if cfg.BaseMatcher != nil && cfg.BaseProfile != nil && !infer.SameBaseProfile(cfg.BaseProfile, cfg.BaseMatcher.Profile()) {
 		return nil, opentivec.ErrIncompatibleProfile
 	}
+	if cfg.RiskFeatureSpace != "" && cfg.RiskFeatureSpace != infer.RiskFeatureSpaceV1 && cfg.RiskFeatureSpace != infer.RiskFeatureSpaceV2 {
+		return nil, errors.New("adaptive: unsupported risk feature space")
+	}
 	nc := normalizeConfig(nil, cfg)
 
 	coldMatcher, err := infer.NewMatcher(infer.MatcherModel{
@@ -261,6 +274,9 @@ func New(cfg Config) (*Learner, error) {
 		return nil, err
 	}
 	coldRisk := infer.NewDefaultRiskScorer()
+	if nc.RiskFeatureSpace == infer.RiskFeatureSpaceV2 {
+		coldRisk = infer.NewDefaultRiskScorerV2()
+	}
 
 	initMatcher := nc.BaseMatcher
 	hasExplicitM := initMatcher != nil

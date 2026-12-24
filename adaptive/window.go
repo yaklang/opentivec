@@ -319,6 +319,10 @@ func cloneEventImmutable(ev telemetry.Event) telemetry.Event {
 		cp := *ev.Decision
 		cp.Identifiers = slices.Clone(ev.Decision.Identifiers)
 		cp.Signals = slices.Clone(ev.Decision.Signals)
+		if ev.Decision.RiskBehavior != nil {
+			beh := *ev.Decision.RiskBehavior
+			cp.RiskBehavior = &beh
+		}
 		out.Decision = &cp
 	}
 	if ev.Ban != nil {
@@ -333,6 +337,19 @@ func cloneEventImmutable(ev telemetry.Event) telemetry.Event {
 	if ev.Lift != nil {
 		cp := *ev.Lift
 		out.Lift = &cp
+	}
+	if ev.Feedback != nil {
+		cp := *ev.Feedback
+		cp.Identifiers = slices.Clone(ev.Feedback.Identifiers)
+		if ev.Feedback.Features != nil {
+			f := *ev.Feedback.Features
+			cp.Features = &f
+		}
+		if ev.Feedback.Behavior != nil {
+			b := *ev.Feedback.Behavior
+			cp.Behavior = &b
+		}
+		out.Feedback = &cp
 	}
 	return out
 }
@@ -591,25 +608,33 @@ func decisionTriggerRefs(dec *telemetry.DecisionEvent) []telemetry.DigestRef {
 }
 
 func banTriggerIndexKeys(ev telemetry.Event) []string {
-	if ev.Ban == nil || ev.Ban.Trigger != nil {
+	owner := ev.Owner
+	var ids []telemetry.DigestRef
+	switch {
+	case ev.Ban != nil && ev.Ban.Trigger == nil:
+		ids = ev.Ban.Identifiers
+	case ev.Feedback != nil && ev.Feedback.Features == nil:
+		owner = cmp.Or(ev.Owner, ev.Feedback.Scope)
+		ids = ev.Feedback.Identifiers
+	default:
 		return nil
 	}
 	hasStrong := false
-	for _, b := range ev.Ban.Identifiers {
+	for _, b := range ids {
 		if !b.Linked && b.Kind != "ip" && b.Kind != "" && b.Digest != "" {
 			hasStrong = true
 			break
 		}
 	}
 	var keys []string
-	for _, b := range ev.Ban.Identifiers {
+	for _, b := range ids {
 		if b.Linked || b.Kind == "" || b.Digest == "" {
 			continue
 		}
 		if hasStrong && b.Kind == "ip" {
 			continue
 		}
-		idKey := ev.Owner + "\x00" + b.Kind + "\x00" + b.Digest
+		idKey := owner + "\x00" + b.Kind + "\x00" + b.Digest
 		if !slices.Contains(keys, idKey) {
 			keys = append(keys, idKey)
 		}
@@ -686,6 +711,30 @@ func (w *rollingWindow) detachRiskEntry(entry *RiskFeedbackEntry, byOverflow boo
 					w.scopedTriggerLosses.record(idKey, span)
 				}
 			}
+		} else if fb := entry.Event.Feedback; fb != nil {
+			w.recordFeedbackOverflowLoss(entry.Event, indexedIDs, span)
+		}
+	}
+}
+
+func (w *rollingWindow) recordFeedbackOverflowLoss(ev telemetry.Event, indexedIDs []string, span telemetry.TimeRange) {
+	fb := ev.Feedback
+	owner := cmp.Or(ev.Owner, fb.Scope)
+	sup, ok := classifyFeedbackSupervision(fb, defaultFeedbackFalsePositiveWeight)
+	if ok && sup.label >= 0.5 {
+		for _, ref := range fb.Identifiers {
+			if ref.Kind != "" && ref.Digest != "" {
+				w.banLosses.record(owner+"\x00"+ref.Kind+"\x00"+ref.Digest, span)
+			}
+		}
+	}
+	if fb.Features == nil {
+		keys := indexedIDs
+		if len(keys) == 0 {
+			keys = banTriggerIndexKeys(ev)
+		}
+		for _, idKey := range keys {
+			w.scopedTriggerLosses.record(idKey, span)
 		}
 	}
 }
@@ -697,7 +746,8 @@ func (w *rollingWindow) pushRiskEntry(entry *RiskFeedbackEntry) {
 	}
 	w.nextRiskID++
 	entry.id = w.nextRiskID
-	if entry.Event.Kind == telemetry.KindBan {
+	if entry.Event.Kind == telemetry.KindBan ||
+		(entry.Event.Kind == telemetry.KindFeedback && entry.Event.Feedback != nil && entry.Event.Feedback.Features == nil) {
 		w.attachBanIndex(entry)
 	}
 	if w.riskCount < len(w.riskRing) {
@@ -782,22 +832,30 @@ func (w *rollingWindow) visitMatchingBans(ev telemetry.Event, visit func(*RiskFe
 
 func (w *rollingWindow) collectBanTriggerCandidates(entry *RiskFeedbackEntry) {
 	ev := entry.Event
-	if ev.Ban == nil || ev.Ban.Trigger != nil {
+	owner := ev.Owner
+	var ids []telemetry.DigestRef
+	switch {
+	case ev.Ban != nil && ev.Ban.Trigger == nil:
+		ids = ev.Ban.Identifiers
+	case ev.Feedback != nil && ev.Feedback.Features == nil:
+		owner = cmp.Or(ev.Owner, ev.Feedback.Scope)
+		ids = ev.Feedback.Identifiers
+	default:
 		return
 	}
 	candCap := w.candidateCap()
-	if candCap <= 0 {
+	if candCap <= 0 || len(ids) == 0 {
 		return
 	}
 	winStart := ev.Time.Add(-w.triggerWindow)
 	tryBind := func(dKey string, dev telemetry.Event) {
-		if dev.Decision == nil || dev.Owner != ev.Owner {
+		if dev.Decision == nil || dev.Owner != owner {
 			return
 		}
 		if dev.Time.After(ev.Time) || dev.Time.Before(winStart) {
 			return
 		}
-		if matchesTriggerIdentifiers(ev.Ban.Identifiers, decisionTriggerRefs(dev.Decision)) {
+		if matchesTriggerIdentifiers(ids, decisionTriggerRefs(dev.Decision)) {
 			w.bindCandidateToEntry(entry, dKey, dev, candCap, false)
 		}
 	}
@@ -817,11 +875,13 @@ func validWindowEvent(ev telemetry.Event) bool {
 	case telemetry.KindFinger:
 		return ev.Finger != nil && ev.Finger.DeviceDigest != "" && len(ev.Finger.Features) > 0
 	case telemetry.KindDecision:
-		return ev.Decision != nil
+		return validDecisionEvent(ev.Decision)
 	case telemetry.KindBan:
 		return ev.Ban != nil && ev.Ban.EntityID != ""
 	case telemetry.KindLift:
 		return ev.Lift != nil && ev.Lift.EntityID != ""
+	case telemetry.KindFeedback:
+		return validFeedbackEvent(ev.Feedback)
 	}
 	return false
 }
@@ -882,6 +942,9 @@ func (w *rollingWindow) admitRiskEvent(ev telemetry.Event) bool {
 		}
 	case telemetry.KindLift:
 		return w.trackRiskNamespace(ev.Lift.Scope, ev.Time)
+	case telemetry.KindFeedback:
+		owner := cmp.Or(ev.Owner, ev.Feedback.Scope)
+		return w.trackRiskNamespace(owner, ev.Time)
 	}
 	return true
 }
@@ -944,6 +1007,15 @@ func (w *rollingWindow) ingest(ev telemetry.Event, key string) {
 
 	case telemetry.KindLift:
 		w.pushRiskEntry(&RiskFeedbackEntry{Event: ev})
+
+	case telemetry.KindFeedback:
+		owner := cmp.Or(ev.Owner, ev.Feedback.Scope)
+		if len(ev.Feedback.Identifiers) > 0 {
+			w.entityLinks.observe(owner, "", ev.Feedback.Identifiers, ev.Time)
+		}
+		entry := &RiskFeedbackEntry{Event: ev}
+		w.collectBanTriggerCandidates(entry)
+		w.pushRiskEntry(entry)
 	}
 }
 
@@ -1273,6 +1345,9 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 			if legacyLinks && clonedEv.Ban != nil {
 				w.entityLinks.observe(clonedEv.Owner, "", clonedEv.Ban.Identifiers, clonedEv.Time)
 			}
+			if legacyLinks && clonedEv.Feedback != nil && len(clonedEv.Feedback.Identifiers) > 0 {
+				w.entityLinks.observe(cmp.Or(clonedEv.Owner, clonedEv.Feedback.Scope), "", clonedEv.Feedback.Identifiers, clonedEv.Time)
+			}
 			entry := &RiskFeedbackEntry{Event: clonedEv}
 			for _, c := range re.Candidates {
 				ck := telemetry.EventKey(c)
@@ -1291,6 +1366,9 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 			clonedEv := cloneEventImmutable(ev)
 			if legacyLinks && clonedEv.Ban != nil {
 				w.entityLinks.observe(clonedEv.Owner, "", clonedEv.Ban.Identifiers, clonedEv.Time)
+			}
+			if legacyLinks && clonedEv.Feedback != nil && len(clonedEv.Feedback.Identifiers) > 0 {
+				w.entityLinks.observe(cmp.Or(clonedEv.Owner, clonedEv.Feedback.Scope), "", clonedEv.Feedback.Identifiers, clonedEv.Time)
 			}
 			w.pushRiskEntry(&RiskFeedbackEntry{Event: clonedEv})
 		}

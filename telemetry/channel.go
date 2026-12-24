@@ -84,7 +84,7 @@ type ChannelStats struct {
 	ObservationLosses   []TimeRange          `json:"observation_losses,omitempty"`
 }
 
-var channelKinds = [...]EventKind{KindFinger, KindRecover, KindTwinSplit, KindDecision, KindBan, KindLift}
+var channelKinds = [...]EventKind{KindFinger, KindRecover, KindTwinSplit, KindDecision, KindBan, KindLift, KindFeedback}
 
 type kindCounters [len(channelKinds)]atomic.Uint64
 

@@ -324,3 +324,94 @@ func TestChannelConcurrentDropCountersAndRanges(t *testing.T) {
 		t.Fatalf("bounded tail forgot a loss: %v", spans)
 	}
 }
+
+func makeFeedbackFixtures(ts time.Time) []Event {
+	specs := []struct {
+		label   FeedbackLabel
+		outcome string
+	}{
+		{FeedbackFalsePositive, ""},
+		{FeedbackFalseNegative, ""},
+		{FeedbackAPIHarm, ""},
+		{FeedbackAttackerVerdict, "malicious"},
+		{FeedbackChallengeOutcome, string(ChallengePassed)},
+		{FeedbackManualLift, "false_positive"},
+	}
+	out := make([]Event, 0, len(specs))
+	for i, item := range specs {
+		out = append(out, Event{
+			ID:    "ext-fb-" + string(rune('a'+i)),
+			Kind:  KindFeedback,
+			Time:  ts.Add(time.Duration(i) * time.Second),
+			Owner: "example.com",
+			Feedback: &FeedbackEvent{
+				Scope:       "example.com",
+				EntityID:    "ent-fb",
+				Label:       item.label,
+				Outcome:     item.outcome,
+				Confidence:  0.9,
+				Source:      "operator",
+				Identifiers: []DigestRef{{Kind: "subject", Digest: "sub-1"}},
+				Features:    &RiskFeatures{HeaderMismatch: true},
+				Behavior:    &RiskBehaviorFeatures{ActiveDays: 10, OKCount: 80, DriftSeverity: 0.5},
+			},
+		})
+	}
+	return out
+}
+
+func TestFeedbackEventJSONLRoundTrip(t *testing.T) {
+	if !IsFeedbackKind(KindFeedback) {
+		t.Fatal("expected IsFeedbackKind(KindFeedback) == true")
+	}
+	ts := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
+	fixtures := makeFeedbackFixtures(ts)
+
+	var buf bytes.Buffer
+	jw := NewJSONLWriter(&buf)
+	for _, ev := range fixtures {
+		jw.Emit(context.Background(), ev)
+	}
+	if err := jw.Err(); err != nil {
+		t.Fatalf("JSONLWriter error: %v", err)
+	}
+	events, err := ReadJSONL(&buf)
+	if err != nil {
+		t.Fatalf("ReadJSONL: %v", err)
+	}
+	if len(events) != len(fixtures) {
+		t.Fatalf("expected %d events, got %d", len(fixtures), len(events))
+	}
+	for i, ev := range events {
+		if ev.Kind != KindFeedback || ev.Feedback == nil || ev.Feedback.Label != fixtures[i].Feedback.Label {
+			t.Fatalf("event %d mismatch: %+v", i, ev)
+		}
+		if ev.Feedback.Behavior == nil || ev.Feedback.Behavior.ActiveDays != 10 {
+			t.Fatalf("event %d missing behavior features: %+v", i, ev.Feedback)
+		}
+	}
+}
+
+func TestFeedbackEventChannelPriority(t *testing.T) {
+	fixtures := makeFeedbackFixtures(time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC))
+	var delivered int
+	cs := NewChannelSink(ChannelConfig{
+		Target: SinkFunc(func(_ context.Context, ev Event) {
+			if ev.Kind == KindFeedback {
+				delivered++
+			}
+		}),
+		BufferSize:         4,
+		FeedbackBufferSize: 8,
+	})
+	for _, ev := range fixtures {
+		cs.Emit(context.Background(), ev)
+	}
+	if err := cs.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	stats := cs.Stats()
+	if delivered != len(fixtures) || stats.EmittedByKind[KindFeedback] != uint64(len(fixtures)) {
+		t.Fatalf("unexpected KindFeedback channel stats: delivered=%d stats=%+v", delivered, stats)
+	}
+}

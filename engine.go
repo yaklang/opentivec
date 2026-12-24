@@ -114,7 +114,10 @@ type Config struct {
 	// are rejected so Engine maintains a single authoritative executing Matcher identity.
 	FingerprintMatcher fingerprint.Matcher
 	// RiskScorer optionally attaches an immutable advisory infer.RiskScorer to Evaluate.
-	// Risk scores are strictly advisory and never auto-ban or grant trust.
+	// Evaluate only holds the 13 client risk signals (it does not own external entity ledger
+	// state) and therefore invokes RiskScorer.Score. Upper-layer ledger callers should call
+	// Engine.ScoreRiskV2(client, behavior) for 20-dimensional risk20.v2 inference and pair it
+	// with infer.ModulateDeduction. Risk scores are strictly advisory and never auto-ban or grant trust.
 	RiskScorer *infer.RiskScorer
 	// Classifier optionally attaches an immutable read-only infer.Classifier to Engine.Models().
 	Classifier *infer.Classifier
@@ -628,6 +631,43 @@ func (e *Engine) ListBans(ctx context.Context, scope string) ([]BanRecord, error
 	return e.store.ListBans(ctx, scope, e.now())
 }
 
+// EmitFeedback publishes an external operational or verification feedback event to all
+// attached telemetry sinks (including any attached adaptive.Learner).
+func (e *Engine) EmitFeedback(ctx context.Context, owner string, fb telemetry.FeedbackEvent) {
+	if e == nil || fb.Label == "" {
+		return
+	}
+	cp := fb
+	cp.Identifiers = slices.Clone(fb.Identifiers)
+	cp.Features = cloneRiskFeatures(fb.Features)
+	if fb.Behavior != nil {
+		b := *fb.Behavior
+		cp.Behavior = &b
+	}
+	e.emitTelemetry(ctx, e.now(), owner, telemetry.KindFeedback, func(ev *telemetry.Event) {
+		ev.Feedback = &cp
+	})
+}
+
+var defaultRiskScorerV2 = infer.NewDefaultRiskScorerV2()
+
+// ScoreRiskV2 evaluates the currently serving RiskScorer using all 20 risk20.v2 dimensions
+// (13 client signals + 7 external entity behavior profile signals) with zero heap allocations.
+// Engine.Evaluate intentionally remains 13-dimensional because it does not own external ledger
+// state; callers integrating a reputation/risk ledger should invoke ScoreRiskV2 explicitly and
+// apply infer.ModulateDeduction to the returned probability. If a risk13.v1 model is serving,
+// ScoreV2 transparently falls back to 13-dimensional inference; if no RiskScorer is configured,
+// built-in risk20.v2 heuristic priors are used with learned=false.
+func (e *Engine) ScoreRiskV2(client infer.RiskInput, behavior infer.RiskBehaviorInput) (prob float64, learned bool) {
+	in := infer.RiskFeaturesV2{RiskInput: client, RiskBehaviorInput: behavior}
+	if e != nil {
+		if snap := e.models.Load(); snap != nil && snap.RiskScorer != nil {
+			return snap.RiskScorer.ScoreV2(in)
+		}
+	}
+	return defaultRiskScorerV2.ScoreV2(in)
+}
+
 // EnsureDevice guarantees the browser has a valid device identity cookie and returns (token, deviceID).
 // Priority: valid cookie -> valid restoreToken -> unique fingerprint recovery -> fresh random device ID.
 func (e *Engine) EnsureDevice(w http.ResponseWriter, r *http.Request, restoreToken string, features fingerprint.Features) (token, deviceID string) {
@@ -1116,6 +1156,9 @@ func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner str
 		return
 	}
 	riskIn, riskFeats := buildDecisionRisk(dec, risk.Churn, e.featureMissingRate(risk))
+	// Engine.Evaluate does not hold external entity ledger state (active days, decayed risk,
+	// slow ledger, 24h shapes), so it always scores the 13 client primitives here. Callers
+	// that maintain a ledger should invoke Engine.ScoreRiskV2(client, behavior) explicitly.
 	if riskScorer != nil {
 		dec.RiskScore, dec.RiskLearned = riskScorer.Score(riskIn)
 	}

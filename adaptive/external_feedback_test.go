@@ -1,0 +1,340 @@
+package adaptive_test
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/adaptive"
+	"github.com/yaklang/opentivec/infer"
+	"github.com/yaklang/opentivec/store/memory"
+	"github.com/yaklang/opentivec/telemetry"
+)
+
+func emitMixedV1ExternalFeedback(eng *opentivec.Engine, learner *adaptive.Learner, t0 time.Time, setNow func(time.Time)) {
+	ctx := context.Background()
+	for i := range 24 {
+		now := t0.Add(time.Duration(i) * time.Minute)
+		setNow(now)
+		emitV1PositiveFeedback(ctx, eng, i)
+		emitV1NegativeFeedback(ctx, eng, learner, now, i)
+	}
+}
+
+func emitV1PositiveFeedback(ctx context.Context, eng *opentivec.Engine, i int) {
+	label, outcome := telemetry.FeedbackAttackerVerdict, "malicious"
+	if i%3 == 1 {
+		label, outcome = telemetry.FeedbackFalseNegative, ""
+	} else if i%3 == 2 {
+		label, outcome = telemetry.FeedbackChallengeOutcome, string(telemetry.ChallengeFailed)
+	}
+	eng.EmitFeedback(ctx, "app.example", telemetry.FeedbackEvent{
+		Scope:       "app.example",
+		EntityID:    fmt.Sprintf("atk-ent-%02d", i),
+		Label:       label,
+		Outcome:     outcome,
+		Source:      "retrospective",
+		Identifiers: []telemetry.DigestRef{{Kind: "subject", Digest: fmt.Sprintf("atk-%02d", i)}},
+		Features: &telemetry.RiskFeatures{
+			ChurnCount: 4, ProtoTamper: true, HeaderMismatch: true, BotCadence: true, PriorBans: 2,
+		},
+	})
+}
+
+func emitV1NegativeFeedback(ctx context.Context, eng *opentivec.Engine, learner *adaptive.Learner, now time.Time, i int) {
+	idNeg := []telemetry.DigestRef{{Kind: "subject", Digest: fmt.Sprintf("usr-%02d", i)}}
+	label, outcome := telemetry.FeedbackFalsePositive, ""
+	switch i % 4 {
+	case 1:
+		label, outcome = telemetry.FeedbackManualLift, "false_positive"
+	case 2:
+		label = telemetry.FeedbackAPIHarm
+	case 3:
+		label, outcome = telemetry.FeedbackChallengeOutcome, string(telemetry.ChallengePassed)
+	}
+	if i%4 == 0 {
+		learner.Ingest(telemetry.Event{
+			ID: fmt.Sprintf("dec-fp-%02d", i), Kind: telemetry.KindDecision, Time: now.Add(-30 * time.Second), Owner: "app.example",
+			Decision: &telemetry.DecisionEvent{Identifiers: idNeg, Allowed: false, Risk: telemetry.RiskFeatures{TLSMismatch: true}},
+		}, "")
+		eng.EmitFeedback(ctx, "app.example", telemetry.FeedbackEvent{
+			Scope: "app.example", EntityID: fmt.Sprintf("usr-ent-%02d", i),
+			Label: label, Outcome: outcome, Source: "operator", Identifiers: idNeg,
+		})
+		return
+	}
+	eng.EmitFeedback(ctx, "app.example", telemetry.FeedbackEvent{
+		Scope: "app.example", EntityID: fmt.Sprintf("usr-ent-%02d", i),
+		Label: label, Outcome: outcome, Source: "operator", Identifiers: idNeg,
+		Features: &telemetry.RiskFeatures{TLSMismatch: true},
+	})
+}
+
+func TestExternalFeedbackEndToEndV1GateAndRollbackBlocklist(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	now := t0
+
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "test-secret-ext-fb-v1",
+		Store:  memory.New(),
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	learner, err := adaptive.Attach(eng, adaptive.Config{
+		Now:                   func() time.Time { return now },
+		MinTrainRiskPositives: 8, MinTrainRiskNegatives: 8,
+		MinValRiskPositives: 3, MinValRiskNegatives: 3,
+	})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	defer learner.Close()
+
+	emitMixedV1ExternalFeedback(eng, learner, t0, func(ts time.Time) { now = ts })
+	if err := learner.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	stepTime := t0.Add(2 * time.Hour)
+	rep := learner.Step(stepTime)
+	if !rep.Risk.Published || !rep.Risk.Gate.Admitted {
+		t.Fatalf("expected external-feedback v1 RiskScorer to publish, got %+v", rep.Risk)
+	}
+	if rep.Risk.ExternalFeedbackPositives < 20 || rep.Risk.ExternalFeedbackNegatives < 20 || rep.Risk.ChallengeCalibrations < 10 {
+		t.Fatalf("expected external feedback counters populated, got %+v", rep.Risk)
+	}
+
+	pAtk, _ := eng.Models().RiskScorer.Score(infer.RiskInput{
+		ChurnCount: 4, ProtoTamper: true, HeaderMismatch: true, BotCadence: true, PriorBans: 2,
+	})
+	pFP, _ := eng.Models().RiskScorer.Score(infer.RiskInput{TLSMismatch: true})
+	if !(pAtk > 0.8 && pFP < 0.35 && pAtk-pFP > 0.5) {
+		t.Fatalf("unexpected score separation: atk=%.4f fp=%.4f", pAtk, pFP)
+	}
+
+	publishedDigest := eng.Models().RiskDigest
+	if _, err := eng.RollbackModels(); err != nil {
+		t.Fatalf("RollbackModels: %v", err)
+	}
+	if !eng.IsModelBlocked(publishedDigest) {
+		t.Fatalf("expected rolled-back digest %q blocklisted", publishedDigest)
+	}
+	repAfter := learner.Step(stepTime.Add(time.Minute))
+	if repAfter.Risk.Published || repAfter.Risk.Gate.Reason != "blocked_after_rollback" {
+		t.Fatalf("expected blocklisted digest rejected after rollback, got %+v", repAfter.Risk)
+	}
+}
+
+func emitRisk20FeedbackBatch(eng *opentivec.Engine, t0 time.Time, setNow func(time.Time)) {
+	ctx := context.Background()
+	for i := range 28 {
+		setNow(t0.Add(time.Duration(i) * time.Minute))
+		eng.EmitFeedback(ctx, "site.example", telemetry.FeedbackEvent{
+			Scope: "site.example", EntityID: fmt.Sprintf("v2-atk-%02d", i),
+			Label: telemetry.FeedbackAttackerVerdict, Outcome: "malicious",
+			Identifiers: []telemetry.DigestRef{{Kind: "subject", Digest: fmt.Sprintf("v2-atk-%02d", i)}},
+			Features:    &telemetry.RiskFeatures{HeaderMismatch: true, ProtoTamper: i%2 == 0},
+			Behavior: &telemetry.RiskBehaviorFeatures{
+				ActiveDays: 1, OKCount: 2, DecayedR: 75, Slow7d: 12, Slow7dCap: 15,
+				E2Shapes24h: 3, E2ShapeQuota24h: 3, DriftSeverity: infer.DriftSeverityStrict,
+			},
+		})
+		label, outcome := telemetry.FeedbackFalsePositive, ""
+		if i%3 == 1 {
+			label, outcome = telemetry.FeedbackChallengeOutcome, string(telemetry.ChallengePassed)
+		} else if i%3 == 2 {
+			label, outcome = telemetry.FeedbackManualLift, "mistaken_ban"
+		}
+		eng.EmitFeedback(ctx, "site.example", telemetry.FeedbackEvent{
+			Scope: "site.example", EntityID: fmt.Sprintf("v2-usr-%02d", i),
+			Label: label, Outcome: outcome,
+			Identifiers: []telemetry.DigestRef{{Kind: "subject", Digest: fmt.Sprintf("v2-usr-%02d", i)}},
+			Features:    &telemetry.RiskFeatures{TLSMismatch: true},
+			Behavior: &telemetry.RiskBehaviorFeatures{
+				ActiveDays: 14, OKCount: 100, DecayedR: 5, Slow7dCap: 15, E2ShapeQuota24h: 3,
+				DriftSeverity: infer.DriftSeverityNone, SharedEgressFlag: i%2 == 0,
+			},
+		})
+	}
+}
+
+func TestExternalFeedbackEndToEndRisk20V2GateAndRollbackBlocklist(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	now := t0
+
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "test-secret-ext-fb-v2", Store: memory.New(),
+		RiskScorer: infer.NewDefaultRiskScorerV2(), Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	learner, err := adaptive.Attach(eng, adaptive.Config{
+		RiskFeatureSpace: infer.RiskFeatureSpaceV2, Now: func() time.Time { return now },
+		MinTrainRiskPositives: 8, MinTrainRiskNegatives: 8,
+		MinValRiskPositives: 3, MinValRiskNegatives: 3,
+	})
+	if err != nil {
+		t.Fatalf("Attach v2: %v", err)
+	}
+	defer learner.Close()
+
+	emitRisk20FeedbackBatch(eng, t0, func(ts time.Time) { now = ts })
+	if err := learner.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	stepTime := t0.Add(2 * time.Hour)
+	rep := learner.Step(stepTime)
+	if !rep.Risk.Published || !rep.Risk.Gate.Admitted {
+		t.Fatalf("expected risk20.v2 model to publish, got %+v", rep.Risk)
+	}
+	scorer := eng.Models().RiskScorer
+	if scorer == nil || scorer.FeatureSpace() != infer.RiskFeatureSpaceV2 || !scorer.Learned() {
+		t.Fatalf("expected learned risk20.v2 RiskScorer on Engine, got %+v", scorer)
+	}
+
+	// Explicit Engine.ScoreRiskV2 + ModulateDeduction closed-loop check.
+	pMature, learnedM := eng.ScoreRiskV2(
+		infer.RiskInput{TLSMismatch: true},
+		infer.RiskBehaviorInput{ActiveDays: 14, OKCount: 100, DecayedR: 5},
+	)
+	pAttacker, learnedA := eng.ScoreRiskV2(
+		infer.RiskInput{HeaderMismatch: true, ProtoTamper: true},
+		infer.RiskBehaviorInput{DecayedR: 80, Slow7d: 14, E2Shapes24h: 3, DriftSeverity: infer.DriftSeverityStrict},
+	)
+	if !learnedM || !learnedA {
+		t.Fatalf("expected Engine.ScoreRiskV2 learned=true, got (%v,%v)", learnedM, learnedA)
+	}
+	if dMature, dAtk := infer.ModulateDeduction(30, pMature, 0, 0), infer.ModulateDeduction(30, pAttacker, 0, 0); !(dMature > 20 && dAtk == 0) {
+		t.Fatalf("unexpected deduction modulation: mature=%.2f (p=%.4f) atk=%.2f (p=%.4f)", dMature, pMature, dAtk, pAttacker)
+	}
+
+	if _, err := eng.RollbackModels(); err != nil {
+		t.Fatalf("RollbackModels: %v", err)
+	}
+	repBlocked := learner.Step(stepTime.Add(time.Minute))
+	if repBlocked.Risk.Published || repBlocked.Risk.Gate.Reason != "blocked_after_rollback" {
+		t.Fatalf("expected rolled-back risk20.v2 digest blocked, got %+v", repBlocked.Risk)
+	}
+}
+
+func TestV1IncumbentUpgradeToRisk20V2AcrossCheckpointReload(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	now := t0
+
+	v1Incumbent, err := infer.NewRiskScorer(infer.RiskModel{
+		Version:      infer.CurrentRiskModelVersion,
+		FeatureSpace: infer.RiskFeatureSpaceV1,
+		Weights:      [infer.RiskDim]float64{1.0, 1.0, 1.0, 0.5, 0.2, 0.2, 0.5, 1.5, 1.0, 1.0, 1.0, 1.0, 0.8},
+		Bias:         -2.0,
+		Learned:      true,
+	})
+	if err != nil {
+		t.Fatalf("NewRiskScorer v1: %v", err)
+	}
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "test-v1-to-v2-upgrade", Store: memory.New(),
+		RiskScorer: v1Incumbent, Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	learner, err := adaptive.Attach(eng, adaptive.Config{
+		RiskFeatureSpace: infer.RiskFeatureSpaceV2, Now: func() time.Time { return now },
+		MinTrainRiskPositives: 8, MinTrainRiskNegatives: 8,
+		MinValRiskPositives: 3, MinValRiskNegatives: 3,
+	})
+	if err != nil {
+		t.Fatalf("Attach heterogeneous v1->v2: %v", err)
+	}
+
+	// Save checkpoint BEFORE v2 upgrade completes while v1 incumbent is still serving.
+	rawCP, err := learner.MarshalCheckpoint()
+	if err != nil {
+		t.Fatalf("MarshalCheckpoint: %v", err)
+	}
+	_ = learner.Close()
+
+	// Reload checkpoint WITHOUT specifying RiskFeatureSpace; target must remain risk20.v2.
+	restored, err := adaptive.UnmarshalCheckpoint(rawCP, adaptive.Config{
+		Now:                   func() time.Time { return now },
+		MinTrainRiskPositives: 8, MinTrainRiskNegatives: 8,
+		MinValRiskPositives: 3, MinValRiskNegatives: 3,
+	})
+	if err != nil {
+		t.Fatalf("UnmarshalCheckpoint: %v", err)
+	}
+	defer restored.Close()
+	if err := restored.AttachEngine(eng); err != nil {
+		t.Fatalf("AttachEngine: %v", err)
+	}
+
+	emitRisk20FeedbackBatch(eng, t0, func(ts time.Time) { now = ts })
+	if err := restored.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	rep := restored.Step(t0.Add(2 * time.Hour))
+	if !rep.Risk.Published || eng.Models().RiskScorer.FeatureSpace() != infer.RiskFeatureSpaceV2 {
+		t.Fatalf("expected checkpoint-reloaded learner to upgrade v1 incumbent to risk20.v2, got rep=%+v fs=%q",
+			rep.Risk, eng.Models().RiskScorer.FeatureSpace())
+	}
+}
+
+func TestExternalFeedbackRejectsNonFiniteAndNonWhitelistManualLift(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	l, err := adaptive.New(adaptive.Config{Now: func() time.Time { return t0.Add(time.Hour) }})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer l.Close()
+
+	badEvents := []telemetry.Event{
+		{
+			ID: "nan-conf", Kind: telemetry.KindFeedback, Time: t0, Owner: "app.example",
+			Feedback: &telemetry.FeedbackEvent{Label: telemetry.FeedbackFalsePositive, Confidence: math.NaN(), Features: &telemetry.RiskFeatures{}},
+		},
+		{
+			ID: "inf-miss", Kind: telemetry.KindFeedback, Time: t0, Owner: "app.example",
+			Feedback: &telemetry.FeedbackEvent{Label: telemetry.FeedbackFalsePositive, Features: &telemetry.RiskFeatures{FeatureMissingRate: math.Inf(1)}},
+		},
+		{
+			ID: "nan-beh", Kind: telemetry.KindFeedback, Time: t0, Owner: "app.example",
+			Feedback: &telemetry.FeedbackEvent{Label: telemetry.FeedbackFalsePositive, Features: &telemetry.RiskFeatures{}, Behavior: &telemetry.RiskBehaviorFeatures{DriftSeverity: math.NaN()}},
+		},
+		{
+			ID: "inf-dec", Kind: telemetry.KindDecision, Time: t0, Owner: "app.example",
+			Decision: &telemetry.DecisionEvent{Allowed: true, RiskScore: math.Inf(-1)},
+		},
+	}
+	for _, ev := range badEvents {
+		l.Ingest(ev, "")
+	}
+	if st := l.Stats(); st.IngestedEvents != 0 {
+		t.Fatalf("expected all non-finite events rejected at ingest, got stats=%+v", st)
+	}
+	if _, err := l.MarshalCheckpoint(); err != nil {
+		t.Fatalf("MarshalCheckpoint must succeed after rejecting non-finite events: %v", err)
+	}
+
+	// Verify manual_lift strict allowlist: only false_positive / mistaken_ban / operator_override produce negatives.
+	for i, outcome := range []string{"", "neutral", "policy", "expired", "unknown_reason", "false_positive", "mistaken_ban", "operator_override"} {
+		l.Ingest(telemetry.Event{
+			ID: fmt.Sprintf("ml-%d", i), Kind: telemetry.KindFeedback, Time: t0.Add(time.Duration(i) * time.Minute), Owner: "app.example",
+			Feedback: &telemetry.FeedbackEvent{
+				Scope: "app.example", Label: telemetry.FeedbackManualLift, Outcome: outcome,
+				Identifiers: []telemetry.DigestRef{{Kind: "subject", Digest: fmt.Sprintf("ml-%d", i)}},
+				Features:    &telemetry.RiskFeatures{TLSMismatch: true},
+			},
+		}, "")
+	}
+	rep := l.Step(t0.Add(time.Hour))
+	if rep.Risk.ExternalFeedbackNegatives != 3 {
+		t.Fatalf("expected exactly 3 allowlisted manual_lift negatives, got %+v", rep.Risk)
+	}
+}
