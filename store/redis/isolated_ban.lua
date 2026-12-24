@@ -5,20 +5,38 @@ local function nextArg()
   return v
 end
 
+local function isFinite(x)
+  return x ~= nil and x == x and x ~= math.huge and x ~= -math.huge
+end
+
+local function keyTypeOK(key, expected)
+  local actual = redis.call('TYPE', key).ok
+  return actual == 'none' or actual == expected
+end
+
 local function checkPreConditions(n)
   for j = 1, n do
     local op = nextArg()
     local field = nextArg()
     local expected = nextArg()
     if op == 'hexists_zero' then
+      if not keyTypeOK(KEYS[j], 'hash') then
+        return 'WRONGTYPE'
+      end
       if redis.call('HEXISTS', KEYS[j], field) == 1 then
         return false
       end
     elseif op == 'get_eq' then
+      if not keyTypeOK(KEYS[j], 'string') then
+        return 'WRONGTYPE'
+      end
       if redis.call('GET', KEYS[j]) ~= expected then
         return false
       end
     elseif op == 'get_prefix' then
+      if not keyTypeOK(KEYS[j], 'string') then
+        return 'WRONGTYPE'
+      end
       local val = redis.call('GET', KEYS[j])
       if not val or string.sub(val, 1, #expected) ~= expected or #val <= #expected then
         return false
@@ -36,27 +54,37 @@ local preOK = checkPreConditions(numPre)
 if preOK == nil then
   return redis.error_reply('ERR unknown precheck op')
 end
+if preOK == 'WRONGTYPE' then
+  return redis.error_reply('WRONGTYPE precheck key')
+end
 if not preOK then
   return { 'PRECHECK_FAILED' }
 end
 
 local b = numPre
 local epochKey = KEYS[b + 1]
-local pKey = KEYS[b + 2]
-local scoredKey = KEYS[b + 3]
-local scoredLiftKey = KEYS[b + 4]
-local releaseKey = KEYS[b + 5]
-local holdKey = KEYS[b + 6]
-local indexKey = KEYS[b + 7]
-local newEntityKey = KEYS[b + 8]
+local epochHashKey = KEYS[b + 2]
+local pKey = KEYS[b + 3]
+local scoredKey = KEYS[b + 4]
+local scoredLiftKey = KEYS[b + 5]
+local releaseKey = KEYS[b + 6]
+local holdKey = KEYS[b + 7]
+local indexKey = KEYS[b + 8]
+local newEntityKey = KEYS[b + 9]
 
 local entityPrefix = nextArg()
 local entitySuffix = nextArg()
 local useHold = tonumber(nextArg())
 
 if mode == 'lift' then
-  local nowMsStr = nextArg()
+  local liftVal = nextArg()
   local liftTTLMs = tonumber(nextArg())
+  if not keyTypeOK(scoredKey, 'hash') then
+    return redis.error_reply('WRONGTYPE isolated ban state')
+  end
+  if not keyTypeOK(indexKey, 'zset') then
+    return redis.error_reply('WRONGTYPE isolated ban index')
+  end
   local oldID = redis.call('HGET', scoredKey, 'id')
   if oldID and oldID ~= '' then
     redis.call('DEL', entityPrefix .. oldID .. entitySuffix)
@@ -65,8 +93,8 @@ if mode == 'lift' then
   if useHold == 1 then
     redis.call('DEL', holdKey)
   end
-  if liftTTLMs > 0 then
-    redis.call('SET', scoredLiftKey, nowMsStr, 'PX', liftTTLMs)
+  if liftTTLMs and liftTTLMs > 0 then
+    redis.call('SET', scoredLiftKey, liftVal, 'PX', math.max(1, math.floor(liftTTLMs)))
   end
   return { 'LIFTED', oldID or '' }
 end
@@ -81,6 +109,25 @@ local createdAfter = tonumber(nextArg())
 local useEpochKey = tonumber(nextArg())
 local epochPrefix = nextArg()
 local epochStaticOrSuffix = nextArg()
+local useEpochHash = tonumber(nextArg())
+local epochHashField = nextArg()
+local epochSep = nextArg()
+
+if not keyTypeOK(scoredKey, 'hash') then
+  return redis.error_reply('WRONGTYPE isolated ban state')
+end
+if not keyTypeOK(pKey, 'hash') then
+  return redis.error_reply('WRONGTYPE entity profile ledger')
+end
+if useHold == 1 and not keyTypeOK(holdKey, 'hash') then
+  return redis.error_reply('WRONGTYPE entity hold ledger')
+end
+if useEpochKey == 1 and not keyTypeOK(epochKey, 'string') then
+  return redis.error_reply('WRONGTYPE isolated ban epoch')
+end
+if useEpochHash == 1 and not keyTypeOK(epochHashKey, 'hash') then
+  return redis.error_reply('WRONGTYPE isolated ban epoch hash')
+end
 
 local epoch = epochStaticOrSuffix
 if useEpochKey == 1 then
@@ -91,6 +138,10 @@ if useEpochKey == 1 then
     end
   end
   epoch = (epVal or '') .. epochStaticOrSuffix
+end
+if useEpochHash == 1 then
+  local hv = redis.call('HGET', epochHashKey, epochHashField) or ''
+  epoch = epoch .. epochSep .. hv
 end
 
 if redis.call('EXISTS', scoredLiftKey, releaseKey) > 0 then
@@ -107,6 +158,7 @@ if old[1] and old[1] ~= '' then
   local left = redis.call('PTTL', ledger)
   local oldCreated = tonumber(old[3]) or 0
   if left > 0 and old[2] == epoch and oldCreated > createdAfter and
+     keyTypeOK(ledger, 'hash') and
      redis.call('HGET', ledger, 'source') == source and
      redis.call('HGET', ledger, 'host') == host and
      redis.call('HGET', ledger, 'tenant') == tenant then
@@ -124,16 +176,29 @@ end
 local minRisk = tonumber(nextArg())
 local reqHoldLevel = tonumber(nextArg())
 local newEntityID = nextArg()
-local ttlMs = tonumber(nextArg())
+local ttlMs = math.max(1, math.floor(tonumber(nextArg()) or 0))
 local idsJSON = nextArg()
-local profileTTLSec = tonumber(nextArg())
+local profileTTLSec = math.max(1, math.floor(tonumber(nextArg()) or 1))
+
+if not isFinite(minRisk) then
+  return redis.error_reply('ERR non-finite minRisk')
+end
+if not keyTypeOK(indexKey, 'zset') then
+  return redis.error_reply('WRONGTYPE isolated ban index')
+end
+if not keyTypeOK(newEntityKey, 'hash') then
+  return redis.error_reply('WRONGTYPE isolated ban entity')
+end
 
 local curRev = (redis.call('HGET', pKey, 'risk_ts') or '0') .. ':' .. (redis.call('HGET', pKey, 'risk_hits') or '0')
 if curRev ~= revision then
   return { 'STALE_REVISION' }
 end
-if minRisk > 0 and (tonumber(redis.call('HGET', pKey, 'risk')) or 0) < minRisk then
-  return { 'GATE_FAILED' }
+if minRisk > 0 then
+  local curRisk = tonumber(redis.call('HGET', pKey, 'risk') or 0)
+  if not isFinite(curRisk) or curRisk < minRisk then
+    return { 'GATE_FAILED' }
+  end
 end
 if reqHoldLevel > 0 and useHold == 1 then
   if (tonumber(redis.call('HGET', holdKey, 'level')) or 0) ~= reqHoldLevel then

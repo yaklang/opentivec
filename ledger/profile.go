@@ -5,7 +5,6 @@
 package ledger
 
 import (
-	"math"
 	"math/bits"
 	"slices"
 	"strconv"
@@ -87,6 +86,11 @@ func ParseProfile(fields map[string]string) *Profile {
 }
 
 // MarshalFields encodes a Profile into its Redis hash field map. Returns nil if p is nil.
+//
+// Zero-value semantics: "v" is always emitted (defaulting to "1"); zero-valued optional
+// integer, slice, and boolean fields (e.g. Vouched=false, DayOK=0, empty RiskKeys) are
+// omitted so sparse hashes remain compatible with partial writers. "risk" is emitted
+// whenever Risk > 0, RiskTS > 0, or RiskHits > 0 (non-finite or negative risk is clamped to 0).
 func (p *Profile) MarshalFields() map[string]string {
 	if p == nil {
 		return nil
@@ -110,7 +114,11 @@ func (p *Profile) MarshalFields() map[string]string {
 	setInt64(out, "chal_at", p.ChalAt)
 	setInt64(out, "zeroed_at", p.ZeroedAt)
 	if p.Risk > 0 || p.RiskTS > 0 || p.RiskHits > 0 {
-		out["risk"] = strconv.FormatFloat(clampRisk(p.Risk, 100), 'f', 2, 64)
+		r := p.Risk
+		if r < 0 || !IsFinite(r) {
+			r = 0
+		}
+		out["risk"] = strconv.FormatFloat(r, 'f', 2, 64)
 	}
 	setInt64(out, "risk_ts", p.RiskTS)
 	setInt64(out, "risk_fz", p.RiskFreezeUntil)
@@ -126,9 +134,16 @@ func (p *Profile) MarshalFields() map[string]string {
 	return out
 }
 
-// ValidProfileFields rejects malformed persisted field values before scoring or commit.
+// ValidProfileFields rejects malformed persisted field values under the default MaxRisk (100).
 // Absent fields are permitted because risk, challenge, and profile writers update subsets independently.
 func ValidProfileFields(fields map[string]string) bool {
+	return ValidProfileFieldsForPolicy(fields, DefaultPolicyParams())
+}
+
+// ValidProfileFieldsForPolicy validates persisted profile hash fields using params.Normalized().MaxRisk
+// as the upper bound for the "risk" field.
+func ValidProfileFieldsForPolicy(fields map[string]string, params PolicyParams) bool {
+	maxRisk := params.Normalized().MaxRisk
 	for k, v := range fields {
 		switch k {
 		case "first_day", "last_day", "ok_cnt", "day_ok", "chal_at", "zeroed_at",
@@ -139,7 +154,7 @@ func ValidProfileFields(fields map[string]string) bool {
 			}
 		case "risk":
 			n, err := strconv.ParseFloat(v, 64)
-			if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > 100 {
+			if err != nil || !IsFinite(n) || n < 0 || n > maxRisk {
 				return false
 			}
 		case "v":
@@ -204,7 +219,7 @@ func (p *Profile) NextRiskKeys(now time.Time, dedupKey string, maxKeys int, wind
 		stored = p.RiskKeys
 	}
 	nowSec := now.UTC().Unix()
-	winSec := int64(window / time.Second)
+	winSec := CeilSeconds(window)
 	startRaw, list, _ := strings.Cut(stored, ":")
 	start, err := strconv.ParseInt(startRaw, 10, 64)
 	if err != nil || start > nowSec || (winSec > 0 && nowSec-start >= winSec) {

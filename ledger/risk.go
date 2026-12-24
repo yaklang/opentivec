@@ -29,6 +29,12 @@ func EvaluateRiskUpdate(profile *Profile, ev EvidenceSignal, trustScore, deducti
 		now = time.Now().UTC()
 	}
 	nowSec := now.UTC().Unix()
+	if !IsFinite(trustScore) {
+		trustScore = 0
+	}
+	if !IsFinite(deduction) {
+		deduction = 0
+	}
 
 	var prevR float64
 	var prevTS, prevFZ int64
@@ -57,7 +63,7 @@ func EvaluateRiskUpdate(profile *Profile, ev EvidenceSignal, trustScore, deducti
 		newR = cfg.MaxRisk
 		accumulated = true
 		newFZ = extendFreeze(prevFZ, nowSec, cfg.FreezeWindow)
-	case ev.AccumulateRisk && ev.RiskScore > 0:
+	case ev.AccumulateRisk && IsFinite(ev.RiskScore) && ev.RiskScore > 0:
 		candKeys, repeat := profile.NextRiskKeys(now, ev.RiskDedupKey, cfg.MaxRiskKeys, cfg.RiskKeyWindow)
 		if repeat {
 			deduplicated = true
@@ -122,17 +128,17 @@ func selectAlpha(trustScore float64, cfg PolicyParams) float64 {
 }
 
 func computeResidual(riskScore, deduction float64, cfg PolicyParams) float64 {
-	if riskScore <= 0 || math.IsNaN(riskScore) || math.IsInf(riskScore, 0) {
+	if riskScore <= 0 || !IsFinite(riskScore) {
 		return 0
 	}
-	if !cfg.UseNetResidual {
+	if cfg.DisableNetResidual {
 		return riskScore
 	}
 	return math.Max(0, riskScore-deduction)
 }
 
 func extendFreeze(prevFZ, nowSec int64, window time.Duration) int64 {
-	winSec := int64(window / time.Second)
+	winSec := CeilSeconds(window)
 	if winSec <= 0 {
 		return prevFZ
 	}
@@ -144,7 +150,7 @@ func extendFreeze(prevFZ, nowSec int64, window time.Duration) int64 {
 }
 
 func clampRisk(v, maxRisk float64) float64 {
-	if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+	if v <= 0 || !IsFinite(v) {
 		return 0
 	}
 	if v > maxRisk {

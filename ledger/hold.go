@@ -51,9 +51,12 @@ func (s HoldState) valid() bool {
 
 // AdvanceHysteresisHold transitions a hysteresis hold state given netRisk (on the 0..100 scale)
 // at now using params.HoldEntryThresholds, params.HoldExitThresholds, and params.HoldCooldown.
-// Returns (zero, false) if the prior state is malformed or has Last > now.
+// Returns (zero, false) if netRisk is non-finite or the prior state is malformed or has Last > now.
 // Its logic matches store/redis ledger_commit.lua.
 func AdvanceHysteresisHold(state HoldState, netRisk float64, now time.Time, params PolicyParams) (HoldState, bool) {
+	if !IsFinite(netRisk) {
+		return HoldState{}, false
+	}
 	cfg := params.Normalized()
 	nowSec := now.UTC().Unix()
 	if !state.valid() || state.Last > nowSec {
@@ -71,7 +74,7 @@ func AdvanceHysteresisHold(state HoldState, netRisk float64, now time.Time, para
 		toHundredths(cfg.HoldExitThresholds[1]),
 		toHundredths(cfg.HoldExitThresholds[2]),
 	}
-	cooldownSec := int64(cfg.HoldCooldown / time.Second)
+	cooldownSec := CeilSeconds(cfg.HoldCooldown)
 
 	wanted := 0
 	for j := range 3 {

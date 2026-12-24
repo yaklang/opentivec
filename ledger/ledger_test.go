@@ -254,4 +254,55 @@ func TestAdvanceHysteresisHoldParameterized(t *testing.T) {
 	if _, ok := AdvanceHysteresisHold(st, 49, start.Add(129*time.Second), custom); ok {
 		t.Fatal("clock regression must return ok=false")
 	}
+
+	// Non-finite netRisk and negative timestamps at level=0 are rejected.
+	if _, ok := AdvanceHysteresisHold(HoldState{}, math.NaN(), start, custom); ok {
+		t.Fatal("NaN netRisk must return ok=false")
+	}
+	if _, ok := AdvanceHysteresisHold(HoldState{}, math.Inf(1), start, custom); ok {
+		t.Fatal("+Inf netRisk must return ok=false")
+	}
+	if _, ok := AdvanceHysteresisHold(HoldState{Level: 0, Since: -1}, 10, start, custom); ok {
+		t.Fatal("negative Since at level=0 must return ok=false")
+	}
+}
+
+func TestPolicyZeroValueSafetyMaxRiskAndCeilSeconds(t *testing.T) {
+	// Partial PolicyParams (e.g. changing only ProfileTTL) keeps net-residual enabled by default.
+	partial := PolicyParams{ProfileTTL: 7 * 24 * time.Hour}.Normalized()
+	if partial.DisableNetResidual {
+		t.Fatal("partial PolicyParams must keep net residual enabled by default")
+	}
+	if partial.ProfileTTL != 7*24*time.Hour || partial.HalfLifeLowRisk != 1800*time.Second {
+		t.Fatalf("unexpected normalized partial params: %+v", partial)
+	}
+
+	// Custom MaxRisk is honored by ValidProfileFieldsForPolicy and MarshalFields.
+	customMax := PolicyParams{MaxRisk: 200}
+	if !ValidProfileFieldsForPolicy(map[string]string{"v": "1", "risk": "150.00"}, customMax) {
+		t.Fatal("risk=150 should be valid when MaxRisk=200")
+	}
+	if ValidProfileFieldsForPolicy(map[string]string{"v": "1", "risk": "200.01"}, customMax) {
+		t.Fatal("risk=200.01 should be rejected when MaxRisk=200")
+	}
+	if got := (&Profile{Risk: 150}).MarshalFields()["risk"]; got != "150.00" {
+		t.Fatalf("MarshalFields should not clamp custom risk=150: got %q", got)
+	}
+
+	// Sub-second positive durations round up to 1s (never truncate to 0).
+	if got := CeilSeconds(500 * time.Millisecond); got != 1 {
+		t.Fatalf("CeilSeconds(500ms) = %d, want 1", got)
+	}
+	if got := CeilSeconds(1500 * time.Millisecond); got != 2 {
+		t.Fatalf("CeilSeconds(1500ms) = %d, want 2", got)
+	}
+	if got := CeilSeconds(0); got != 0 {
+		t.Fatalf("CeilSeconds(0) = %d, want 0", got)
+	}
+
+	badParams := DefaultPolicyParams()
+	badParams.NetResidualMin = math.NaN()
+	if badParams.ValidateFinite() {
+		t.Fatal("NaN in PolicyParams must fail ValidateFinite")
+	}
 }

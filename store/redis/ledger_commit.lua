@@ -5,6 +5,10 @@ local function nextArg()
   return v
 end
 
+local function isFinite(x)
+  return x ~= nil and x == x and x ~= math.huge and x ~= -math.huge
+end
+
 local function roundInt(x)
   if x >= 0 then
     return math.floor(x + 0.5)
@@ -16,20 +20,34 @@ local function round2(x)
   return roundInt(x * 100) / 100
 end
 
+local function keyTypeOK(key, expected)
+  local actual = redis.call('TYPE', key).ok
+  return actual == 'none' or actual == expected
+end
+
 local function checkPreConditions(n)
   for j = 1, n do
     local op = nextArg()
     local field = nextArg()
     local expected = nextArg()
     if op == 'hexists_zero' then
+      if not keyTypeOK(KEYS[j], 'hash') then
+        return 'WRONGTYPE'
+      end
       if redis.call('HEXISTS', KEYS[j], field) == 1 then
         return false
       end
     elseif op == 'get_eq' then
+      if not keyTypeOK(KEYS[j], 'string') then
+        return 'WRONGTYPE'
+      end
       if redis.call('GET', KEYS[j]) ~= expected then
         return false
       end
     elseif op == 'get_prefix' then
+      if not keyTypeOK(KEYS[j], 'string') then
+        return 'WRONGTYPE'
+      end
       local val = redis.call('GET', KEYS[j])
       if not val or string.sub(val, 1, #expected) ~= expected or #val <= #expected then
         return false
@@ -39,6 +57,42 @@ local function checkPreConditions(n)
     end
   end
   return true
+end
+
+local function readPairs(n)
+  local pairsList = {}
+  for j = 1, n do
+    local k = nextArg()
+    local v = nextArg()
+    table.insert(pairsList, { k, v })
+  end
+  return pairsList
+end
+
+local function matchHashPairs(key, pairsList)
+  if redis.call('HLEN', key) ~= #pairsList then
+    return false
+  end
+  for j = 1, #pairsList do
+    if redis.call('HGET', key, pairsList[j][1]) ~= pairsList[j][2] then
+      return false
+    end
+  end
+  return true
+end
+
+local function parseRiskHitsForIncrement(raw)
+  if raw == false or raw == nil or raw == '' then
+    return true, 0
+  end
+  local digits = string.match(raw, '^0*(%d+)$')
+  if not digits then
+    return false, 0
+  end
+  if #digits > 19 or (#digits == 19 and digits >= '9223372036854775807') then
+    return false, 0
+  end
+  return true, tonumber(digits)
 end
 
 local function nextRiskKeys(stored, dedupKey, nowSec, maxKeys, winSec)
@@ -75,7 +129,7 @@ local function chargeQuota(q24, q10, qs, nowSec, cfg, q24CSV, q10CSV, recSlow, s
         card = card + redis.call('SADD', q24, item)
       end
     end
-    redis.call('EXPIRE', q24, cfg.q24TTL)
+    redis.call('EXPIRE', q24, math.max(1, cfg.q24TTL))
   end
   if q10CSV ~= '' then
     local hlen = redis.call('HLEN', q10)
@@ -84,25 +138,18 @@ local function chargeQuota(q24, q10, qs, nowSec, cfg, q24CSV, q10CSV, recSlow, s
         hlen = hlen + redis.call('HSETNX', q10, item, '1')
       end
     end
-    redis.call('EXPIRE', q10, cfg.q10TTL)
+    redis.call('EXPIRE', q10, math.max(1, cfg.q10TTL))
   end
   if recSlow == 1 then
     redis.call('ZREMRANGEBYSCORE', qs, '-inf', nowSec - cfg.qsTTL)
     redis.call('ZADD', qs, nowSec, slowMem)
     redis.call('ZREMRANGEBYRANK', qs, 0, -cfg.maxQuotaMem - 1)
-    redis.call('EXPIRE', qs, cfg.qsTTL)
+    redis.call('EXPIRE', qs, math.max(1, cfg.qsTTL))
   end
 end
 
 local function checkQuotaTypes(q24, q10, qs)
-  local checks = { { q24, 'set' }, { q10, 'hash' }, { qs, 'zset' } }
-  for j = 1, 3 do
-    local actual = redis.call('TYPE', checks[j][1]).ok
-    if actual ~= 'none' and actual ~= checks[j][2] then
-      return false
-    end
-  end
-  return true
+  return keyTypeOK(q24, 'set') and keyTypeOK(q10, 'hash') and keyTypeOK(qs, 'zset')
 end
 
 local function advanceHold(holdKey, netHundredths, nowSec, cfg)
@@ -112,10 +159,19 @@ local function advanceHold(holdKey, netHundredths, nowSec, cfg)
   local since = tonumber(state[2] or 0)
   local below = tonumber(state[3] or 0)
   local last = tonumber(state[4] or 0)
-  if not level or not since or not below or not last or last > nowSec or level < 0 or level > 3 or level % 1 ~= 0 then
+  if not isFinite(level) or not isFinite(since) or not isFinite(below) or not isFinite(last) then
     return nil
   end
-  if level > 0 and (since <= 0 or since > last or below < 0 or below > last) then
+  if level < 0 or level > 3 or level % 1 ~= 0 then
+    return nil
+  end
+  if since < 0 or below < 0 or last < 0 or since % 1 ~= 0 or below % 1 ~= 0 or last % 1 ~= 0 then
+    return nil
+  end
+  if last > nowSec then
+    return nil
+  end
+  if level > 0 and (since <= 0 or since > last or below > last) then
     return nil
   end
   local wanted = 0
@@ -144,10 +200,15 @@ end
 
 local function computeRisk(pKey, inp, nowSec, cfg)
   local prof = redis.call('HMGET', pKey, 'risk', 'risk_ts', 'risk_fz', 'risk_hits', 'risk_keys')
-  local prevR = tonumber(prof[1]) or 0
+  local prevR = 0
+  if prof[1] ~= false and prof[1] ~= '' then
+    prevR = tonumber(prof[1])
+    if not isFinite(prevR) then
+      return nil, 'ERR non-finite persisted risk'
+    end
+  end
   local prevTS = tonumber(prof[2]) or 0
   local prevFZ = tonumber(prof[3]) or 0
-  local prevHits = tonumber(prof[4]) or 0
   local prevKeys = prof[5] or ''
   if prevR < 0 then prevR = 0 end
   if prevR > cfg.maxRisk then prevR = cfg.maxRisk end
@@ -199,14 +260,20 @@ local function computeRisk(pKey, inp, nowSec, cfg)
     end
   end
 
+  local prevHits = tonumber(prof[4]) or 0
+  local finalHits, finalTS = prevHits, prevTS
+  if acc == 1 then
+    local hitsOK, parsedHits = parseRiskHitsForIncrement(prof[4])
+    if not hitsOK then
+      return nil, 'ERR risk_hits integer overflow or invalid'
+    end
+    finalHits = parsedHits + 1
+    finalTS = nowSec
+  end
+
   local decayedR = round2(decayed)
   local newRRounded = round2(newR)
   local netRisk = round2(newRRounded - inp.deduction)
-  local finalHits, finalTS = prevHits, prevTS
-  if acc == 1 then
-    finalHits = prevHits + 1
-    finalTS = nowSec
-  end
   return {
     decayedR = decayedR,
     newR = newRRounded,
@@ -219,13 +286,16 @@ local function computeRisk(pKey, inp, nowSec, cfg)
     finalKeys = finalKeys,
     finalHits = finalHits,
     finalTS = finalTS,
-  }
+  }, nil
 end
 
 local numPre = tonumber(nextArg())
 local preOK = checkPreConditions(numPre)
 if preOK == nil then
   return redis.error_reply('ERR unknown precheck op')
+end
+if preOK == 'WRONGTYPE' then
+  return redis.error_reply('WRONGTYPE precheck key')
 end
 if not preOK then
   return { 'PRECHECK_FAILED' }
@@ -247,17 +317,24 @@ local cfg = {
   netResMin = tonumber(nextArg()),
   keyWin = tonumber(nextArg()),
   maxRiskKeys = tonumber(nextArg()),
-  profileTTL = tonumber(nextArg()),
-  q24TTL = tonumber(nextArg()),
-  q10TTL = tonumber(nextArg()),
-  qsTTL = tonumber(nextArg()),
+  profileTTL = math.max(1, tonumber(nextArg()) or 1),
+  q24TTL = math.max(1, tonumber(nextArg()) or 1),
+  q10TTL = math.max(1, tonumber(nextArg()) or 1),
+  qsTTL = math.max(1, tonumber(nextArg()) or 1),
   maxQuotaMem = tonumber(nextArg()),
   entry = { tonumber(nextArg()), tonumber(nextArg()), tonumber(nextArg()) },
   exit = { tonumber(nextArg()), tonumber(nextArg()), tonumber(nextArg()) },
   holdCooldown = tonumber(nextArg()),
 }
 
+if not isFinite(cfg.hlLow) or not isFinite(cfg.hlHigh) or not isFinite(cfg.rHighSplit) or
+   not isFinite(cfg.freezeMinE) or not isFinite(cfg.maxRisk) or not isFinite(cfg.alphaLow) or
+   not isFinite(cfg.alphaHigh) or not isFinite(cfg.alphaSplit) or not isFinite(cfg.netResMin) then
+  return redis.error_reply('ERR non-finite policy parameter')
+end
+
 local numTargets = tonumber(nextArg())
+local seenProfiles = {}
 local plan = {}
 for t = 0, numTargets - 1 do
   local base = numPre + t * 5
@@ -266,6 +343,11 @@ for t = 0, numTargets - 1 do
   local q10Key = KEYS[base + 3]
   local qsKey = KEYS[base + 4]
   local holdKey = KEYS[base + 5]
+  if seenProfiles[pKey] then
+    return { 'DUPLICATE_TARGET' }
+  end
+  seenProfiles[pKey] = true
+
   local inp = {
     trust = tonumber(nextArg()),
     deduction = tonumber(nextArg()),
@@ -279,10 +361,55 @@ for t = 0, numTargets - 1 do
     recSlow = tonumber(nextArg()),
     slowMem = nextArg(),
   }
-  if inp.hasQuota == 1 and not checkQuotaTypes(q24Key, q10Key, qsKey) then
+  if not isFinite(inp.trust) or not isFinite(inp.deduction) or not isFinite(inp.riskScore) then
+    return redis.error_reply('ERR non-finite target input')
+  end
+
+  local hasExpProf = tonumber(nextArg())
+  local expProfPairs = nil
+  if hasExpProf == 1 then
+    expProfPairs = readPairs(tonumber(nextArg()))
+  end
+  local hasExpQuota = tonumber(nextArg())
+  local hasExpQ10, expQ10Pairs, expQ24, expS24, expS7d = 0, nil, 0, 0, 0
+  if hasExpQuota == 1 then
+    hasExpQ10 = tonumber(nextArg())
+    if hasExpQ10 == 1 then
+      expQ10Pairs = readPairs(tonumber(nextArg()))
+    end
+    expQ24 = tonumber(nextArg())
+    expS24 = tonumber(nextArg())
+    expS7d = tonumber(nextArg())
+  end
+
+  if not keyTypeOK(pKey, 'hash') then
+    return redis.error_reply('WRONGTYPE entity profile ledger')
+  end
+  if useHold == 1 and not keyTypeOK(holdKey, 'hash') then
+    return redis.error_reply('WRONGTYPE entity hold ledger')
+  end
+  if (inp.hasQuota == 1 or hasExpQuota == 1) and not checkQuotaTypes(q24Key, q10Key, qsKey) then
     return redis.error_reply('WRONGTYPE entity quota ledger')
   end
-  local rk = computeRisk(pKey, inp, nowSec, cfg)
+
+  if hasExpProf == 1 and not matchHashPairs(pKey, expProfPairs) then
+    return { 'CONFLICT' }
+  end
+  if hasExpQuota == 1 then
+    if hasExpQ10 == 1 and not matchHashPairs(q10Key, expQ10Pairs) then
+      return { 'CONFLICT' }
+    end
+    if redis.call('SCARD', q24Key) ~= expQ24 or
+       redis.call('ZCOUNT', qsKey, nowSec - cfg.q24TTL, '+inf') ~= expS24 or
+       redis.call('ZCOUNT', qsKey, nowSec - cfg.qsTTL, '+inf') ~= expS7d then
+      return { 'CONFLICT' }
+    end
+  end
+
+  local rk, rkErr = computeRisk(pKey, inp, nowSec, cfg)
+  if rkErr then
+    return redis.error_reply(rkErr)
+  end
   local hd = { level = 0, since = 0, below = 0, had = false }
   if useHold == 1 then
     hd = advanceHold(holdKey, rk.netHundredths, nowSec, cfg)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,8 +37,8 @@ const (
 
 var (
 	// ErrScoringRead reports that one or more optional ledger reads (profile, probation,
-	// hold, or quota) failed in EvalLookupLedgerPipeline. Core ban Hits, ReleasedMs,
-	// and LinksOK remain valid; partial ledger snapshots are cleared.
+	// hold, or quota) failed or contained malformed entries in EvalLookupLedgerPipeline.
+	// Core ban Hits, ReleasedMs, and LinksOK remain valid; partial ledger maps are cleared.
 	ErrScoringRead = errors.New("opentivec/redis: incomplete ledger read")
 	// ErrPreCheckFailed reports that an atomic PreCheckKey guard failed before commit.
 	ErrPreCheckFailed = errors.New("opentivec/redis: precheck failed")
@@ -45,6 +46,12 @@ var (
 	ErrHoldStateInvalid = errors.New("opentivec/redis: invalid hold state")
 	// ErrIsolatedBanRejected reports that an isolated ban failed epoch, revision, or threshold gates.
 	ErrIsolatedBanRejected = errors.New("opentivec/redis: isolated ban gate rejected")
+	// ErrDuplicateTarget reports duplicate entity identifiers within one CommitRiskAndHold call.
+	ErrDuplicateTarget = errors.New("opentivec/redis: duplicate commit target")
+	// ErrCrossSlot reports that a multi-key Lua command spans multiple Redis Cluster hash slots.
+	ErrCrossSlot = errors.New("opentivec/redis: cross-slot keys not allowed in cluster mode")
+	// ErrInvalidInput reports non-finite numeric parameters or malformed inputs.
+	ErrInvalidInput = errors.New("opentivec/redis: invalid non-finite input")
 )
 
 // ProfileKey returns the Redis key for an entity reputation/risk profile hash.
@@ -112,13 +119,29 @@ type PreCheckKey struct {
 	Expected string
 }
 
-// LedgerCommitTarget describes risk, quota, and hold inputs for one entity identifier.
+// ExpectedQuotaCounts defines optional optimistic CAS expectations for an entity's
+// sliding-window quota keys checked atomically before CommitRiskAndHold writes.
+type ExpectedQuotaCounts struct {
+	// Q10Fields, when non-nil, requires exact HLEN and field-value match on the q10 hash.
+	Q10Fields map[string]string
+	Shapes24h int
+	Slow24h   int
+	Slow7d    int
+}
+
+// LedgerCommitTarget describes risk, quota, optional CAS snapshot, and hold inputs
+// for one entity identifier.
 type LedgerCommitTarget struct {
 	ID         opentivec.Identifier
 	TrustScore float64
 	Deduction  float64
 	Signal     ledger.EvidenceSignal
 	Quota      *ledger.QuotaUpdate
+	// ExpectedProfileFields, when non-nil, requires exact HLEN and field-value match on
+	// the persisted profile hash before committing (empty non-nil map expects absent hash).
+	ExpectedProfileFields map[string]string
+	// ExpectedQuotaCounts, when non-nil, requires Q24/Q10/QS snapshot parity before committing.
+	ExpectedQuotaCounts *ExpectedQuotaCounts
 }
 
 // LedgerCommitRequest configures an atomic CommitRiskAndHold execution.
@@ -148,32 +171,69 @@ type LedgerCommitTargetResult struct {
 	HoldBelow      int64
 }
 
-// CommitRiskAndHold atomically validates PreCheckKeys, evolves each target's profile risk
-// (dual-half-life lazy decay, freeze window, 24h DedupKey check, net residual accumulation),
-// writes Q24/Q10/QS sliding quotas, and advances HysteresisHold in a single Lua script call.
-func (s *Store) CommitRiskAndHold(ctx context.Context, req LedgerCommitRequest) ([]LedgerCommitTargetResult, error) {
+// LedgerCommitResult reports the outcome of CommitRiskAndHold.
+// When Conflict is true, an optional CAS expectation failed and zero writes were performed.
+type LedgerCommitResult struct {
+	Conflict bool
+	Targets  []LedgerCommitTargetResult
+}
+
+// CommitRiskAndHold atomically validates PreCheckKeys, optional CAS snapshots, key types,
+// and target uniqueness, then evolves each target's profile risk, writes Q24/Q10/QS quotas,
+// and advances HysteresisHold in a single Lua script call.
+//
+// Cluster constraint: all entity keys for one Owner share the {<owner>} hash tag when
+// WithClusterHashTags(true) is set. Supplying cross-slot PreCheckKeys requires a standalone
+// Redis server; when strict cluster slot checks are active (ClusterClient or
+// WithStrictClusterSlots(true)), cross-slot calls are rejected with ErrCrossSlot before execution.
+func (s *Store) CommitRiskAndHold(ctx context.Context, req LedgerCommitRequest) (LedgerCommitResult, error) {
 	if s.client == nil {
-		return nil, opentivec.ErrStoreUnavailable
+		return LedgerCommitResult{}, opentivec.ErrStoreUnavailable
 	}
 	if req.Owner == "" || len(req.Targets) == 0 {
-		return nil, nil
+		return LedgerCommitResult{}, nil
+	}
+	if err := validateCommitInputs(req); err != nil {
+		return LedgerCommitResult{}, err
 	}
 	now := normalizeNow(req.Now)
 	cfg := req.Params.Normalized()
 	keys, args := s.buildLedgerCommitArgs(req, now, cfg)
+	if err := s.checkSingleSlot(keys); err != nil {
+		return LedgerCommitResult{}, err
+	}
 
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 	raw, err := ledgerCommitScript.Run(ctx, s.client, keys, args...).StringSlice()
 	if err != nil {
-		return nil, err
+		return LedgerCommitResult{}, err
 	}
 	return parseLedgerCommitResult(raw, req.Targets)
 }
 
+func validateCommitInputs(req LedgerCommitRequest) error {
+	if !req.Params.ValidateFinite() {
+		return ErrInvalidInput
+	}
+	seen := make(map[string]struct{}, len(req.Targets))
+	for _, t := range req.Targets {
+		if !ledger.IsFinite(t.TrustScore) || !ledger.IsFinite(t.Deduction) ||
+			!ledger.IsFinite(t.Signal.RiskScore) || !ledger.IsFinite(t.Signal.RequestScore) {
+			return ErrInvalidInput
+		}
+		key := t.ID.Kind + ":" + t.ID.Digest
+		if _, dup := seen[key]; dup {
+			return ErrDuplicateTarget
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
 func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cfg ledger.PolicyParams) ([]string, []any) {
 	keys := make([]string, 0, len(req.PreCheckKeys)+len(req.Targets)*5)
-	args := make([]any, 0, 32+len(req.PreCheckKeys)*3+len(req.Targets)*11)
+	args := make([]any, 0, 36+len(req.PreCheckKeys)*3+len(req.Targets)*14)
 
 	args = append(args, len(req.PreCheckKeys))
 	for _, pc := range req.PreCheckKeys {
@@ -181,30 +241,27 @@ func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cf
 		args = append(args, string(pc.Op), pc.Field, pc.Expected)
 	}
 
-	useHold := 0
-	if req.SiteScope != "" {
-		useHold = 1
-	}
+	useHold := boolToInt(req.SiteScope != "")
 	args = append(args,
 		now.Unix(),
 		useHold,
-		strconv.FormatFloat(cfg.HalfLifeLowRisk.Seconds(), 'f', 2, 64),
-		strconv.FormatFloat(cfg.HalfLifeHighRisk.Seconds(), 'f', 2, 64),
-		strconv.FormatFloat(cfg.RiskHighSplit, 'f', 2, 64),
-		int64(cfg.FreezeWindow/time.Second),
-		strconv.FormatFloat(cfg.FreezeMinRiskScore, 'f', 2, 64),
-		strconv.FormatFloat(cfg.MaxRisk, 'f', 2, 64),
-		strconv.FormatFloat(cfg.AlphaLowTrust, 'f', 4, 64),
-		strconv.FormatFloat(cfg.AlphaHighTrust, 'f', 4, 64),
-		strconv.FormatFloat(cfg.AlphaTrustSplit, 'f', 2, 64),
-		boolToInt(cfg.UseNetResidual),
-		strconv.FormatFloat(cfg.NetResidualMin, 'f', 2, 64),
-		int64(cfg.RiskKeyWindow/time.Second),
+		formatExactFloat(cfg.HalfLifeLowRisk.Seconds()),
+		formatExactFloat(cfg.HalfLifeHighRisk.Seconds()),
+		formatExactFloat(cfg.RiskHighSplit),
+		ledger.CeilSeconds(cfg.FreezeWindow),
+		formatExactFloat(cfg.FreezeMinRiskScore),
+		formatExactFloat(cfg.MaxRisk),
+		formatExactFloat(cfg.AlphaLowTrust),
+		formatExactFloat(cfg.AlphaHighTrust),
+		formatExactFloat(cfg.AlphaTrustSplit),
+		boolToInt(!cfg.DisableNetResidual),
+		formatExactFloat(cfg.NetResidualMin),
+		ledger.CeilSeconds(cfg.RiskKeyWindow),
 		cfg.MaxRiskKeys,
-		int64(cfg.ProfileTTL/time.Second),
-		int64(cfg.ShapeQuota24hTTL/time.Second),
-		int64(cfg.ScopedValueQuota10mTTL/time.Second),
-		int64(cfg.SlowLedger7dTTL/time.Second),
+		ledger.CeilSeconds(cfg.ProfileTTL),
+		ledger.CeilSeconds(cfg.ShapeQuota24hTTL),
+		ledger.CeilSeconds(cfg.ScopedValueQuota10mTTL),
+		ledger.CeilSeconds(cfg.SlowLedger7dTTL),
 		cfg.MaxQuotaMembers,
 		toHundredthsInt(cfg.HoldEntryThresholds[0]),
 		toHundredthsInt(cfg.HoldEntryThresholds[1]),
@@ -212,11 +269,11 @@ func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cf
 		toHundredthsInt(cfg.HoldExitThresholds[0]),
 		toHundredthsInt(cfg.HoldExitThresholds[1]),
 		toHundredthsInt(cfg.HoldExitThresholds[2]),
-		int64(cfg.HoldCooldown/time.Second),
+		ledger.CeilSeconds(cfg.HoldCooldown),
 		len(req.Targets),
 	)
 
-	for i, t := range req.Targets {
+	for _, t := range req.Targets {
 		pKey := s.ProfileKey(req.Owner, t.ID.Kind, t.ID.Digest)
 		holdKey := pKey
 		if useHold == 1 {
@@ -229,54 +286,82 @@ func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cf
 			s.SlowLedgerKey(req.Owner, t.ID.Kind, t.ID.Digest),
 			holdKey,
 		)
-		args = append(args, buildTargetCommitArgs(t, now, i)...)
+		args = append(args, buildTargetCommitArgs(t, now)...)
 	}
 	return keys, args
 }
 
-func buildTargetCommitArgs(t LedgerCommitTarget, now time.Time, ordinal int) []any {
+func buildTargetCommitArgs(t LedgerCommitTarget, now time.Time) []any {
 	quota := ledger.QuotaUpdateFromSignal(t.Signal)
 	if t.Quota != nil {
 		quota = *t.Quota
 	}
-	hasQuota := boolToInt(quota.HasWrites())
-	q24CSV := ledger.SanitizeQuotaCSV(quota.ShapeKeys)
-	q10CSV := encodeScopedValuesCSV(quota.ScopedValueDigests)
 	slowMem := quota.SlowDedupMember
 	if quota.RecordSlow && slowMem == "" {
-		slowMem = strconv.FormatInt(now.UnixNano(), 10) + ":" + strconv.Itoa(ordinal)
+		slowMem = strconv.FormatInt(now.UnixNano(), 10)
 	}
-	return []any{
-		strconv.FormatFloat(t.TrustScore, 'f', 4, 64),
-		strconv.FormatFloat(t.Deduction, 'f', 4, 64),
-		strconv.FormatFloat(t.Signal.RiskScore, 'f', 4, 64),
+	args := []any{
+		formatExactFloat(t.TrustScore),
+		formatExactFloat(t.Deduction),
+		formatExactFloat(t.Signal.RiskScore),
 		boolToInt(t.Signal.HardBlock),
 		boolToInt(t.Signal.AccumulateRisk),
 		t.Signal.RiskDedupKey,
-		hasQuota,
-		q24CSV,
-		q10CSV,
+		boolToInt(quota.HasWrites()),
+		ledger.SanitizeQuotaCSV(quota.ShapeKeys),
+		encodeScopedValuesCSV(quota.ScopedValueDigests),
 		boolToInt(quota.RecordSlow),
 		slowMem,
 	}
+	args = appendHashExpectation(args, t.ExpectedProfileFields)
+	if t.ExpectedQuotaCounts == nil {
+		return append(args, 0)
+	}
+	args = append(args, 1)
+	args = appendHashExpectation(args, t.ExpectedQuotaCounts.Q10Fields)
+	return append(args,
+		t.ExpectedQuotaCounts.Shapes24h,
+		t.ExpectedQuotaCounts.Slow24h,
+		t.ExpectedQuotaCounts.Slow7d,
+	)
 }
 
-func parseLedgerCommitResult(raw []string, targets []LedgerCommitTarget) ([]LedgerCommitTargetResult, error) {
+func appendHashExpectation(args []any, fields map[string]string) []any {
+	if fields == nil {
+		return append(args, 0)
+	}
+	args = append(args, 1, len(fields))
+	names := make([]string, 0, len(fields))
+	for k := range fields {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	for _, k := range names {
+		args = append(args, k, fields[k])
+	}
+	return args
+}
+
+func parseLedgerCommitResult(raw []string, targets []LedgerCommitTarget) (LedgerCommitResult, error) {
 	if len(raw) == 0 {
-		return nil, ErrPreCheckFailed
+		return LedgerCommitResult{}, ErrPreCheckFailed
 	}
 	switch raw[0] {
 	case "PRECHECK_FAILED":
-		return nil, ErrPreCheckFailed
+		return LedgerCommitResult{}, ErrPreCheckFailed
 	case "HOLD_INVALID":
-		return nil, ErrHoldStateInvalid
+		return LedgerCommitResult{}, ErrHoldStateInvalid
+	case "DUPLICATE_TARGET":
+		return LedgerCommitResult{}, ErrDuplicateTarget
+	case "CONFLICT":
+		return LedgerCommitResult{Conflict: true}, nil
 	case "OK":
 	default:
-		return nil, fmt.Errorf("opentivec/redis: unexpected ledger commit status %q", raw[0])
+		return LedgerCommitResult{}, fmt.Errorf("opentivec/redis: unexpected ledger commit status %q", raw[0])
 	}
 	const stride = 12
 	if len(raw) != 1+len(targets)*stride {
-		return nil, fmt.Errorf("opentivec/redis: unexpected ledger commit length %d", len(raw))
+		return LedgerCommitResult{}, fmt.Errorf("opentivec/redis: unexpected ledger commit length %d", len(raw))
 	}
 	out := make([]LedgerCommitTargetResult, len(targets))
 	for i, t := range targets {
@@ -306,11 +391,16 @@ func parseLedgerCommitResult(raw []string, targets []LedgerCommitTarget) ([]Ledg
 			HoldBelow:      hBelow,
 		}
 	}
-	return out, nil
+	return LedgerCommitResult{Targets: out}, nil
 }
 
 // IsolatedBanRequest creates or checks an isolated scoring ban that never writes
 // generic ban:id pointers and never spreads along co-occurrence edges.
+//
+// When EpochHashKey and EpochHashField are configured, isolated_ban.lua atomically
+// executes HGET EpochHashKey EpochHashField and appends EpochSeparator (default ":")
+// plus that hash value (empty string when absent) to the resolved epoch, matching
+// "<epoch>:<retired>" layouts byte-for-byte.
 type IsolatedBanRequest struct {
 	Host             string
 	Tenant           string
@@ -326,6 +416,9 @@ type IsolatedBanRequest struct {
 	UseEpochKey      bool
 	EpochPrefix      string
 	EpochSuffix      string
+	EpochHashKey     string
+	EpochHashField   string
+	EpochSeparator   string
 	MinRisk          float64
 	RequireHoldLevel int
 	CreatedAfterMs   int64
@@ -345,6 +438,9 @@ type IsolatedBanQuery struct {
 	UseEpochKey    bool
 	EpochPrefix    string
 	EpochSuffix    string
+	EpochHashKey   string
+	EpochHashField string
+	EpochSeparator string
 	CreatedAfterMs int64
 	PreCheckKeys   []PreCheckKey
 	Now            time.Time
@@ -359,14 +455,24 @@ type IsolatedBanLiftRequest struct {
 	SiteScope string
 	ID        opentivec.Identifier
 	LiftTTL   time.Duration
+	// LiftValue sets the value stored in the lift marker key (e.g. lifted entity ID).
+	// When empty, defaults to Now in Unix milliseconds.
+	LiftValue string
 	Now       time.Time
 }
 
 // PutIsolatedBan atomically checks for an existing active isolated ban or creates one
 // for the exact committed risk revision without spreading along co-occurrence links.
+//
+// Cluster constraint: isolated bans touch epoch, owner profile/hold, host scored/index,
+// and entity keys which typically hash to distinct Cluster slots. Use on standalone Redis;
+// under ClusterClient or WithStrictClusterSlots(true), cross-slot calls return ErrCrossSlot.
 func (s *Store) PutIsolatedBan(ctx context.Context, req IsolatedBanRequest) (opentivec.Hit, error) {
 	if s.client == nil {
 		return opentivec.Hit{}, opentivec.ErrStoreUnavailable
+	}
+	if !ledger.IsFinite(req.MinRisk) {
+		return opentivec.Hit{}, ErrInvalidInput
 	}
 	if req.Host == "" || req.ID.Kind == "" || req.ID.Digest == "" || req.ID.Linked {
 		return opentivec.Hit{}, nil
@@ -384,26 +490,26 @@ func (s *Store) PutIsolatedBan(ctx context.Context, req IsolatedBanRequest) (ope
 	if profTTL <= 0 {
 		profTTL = ledger.DefaultProfileTTL
 	}
+	ttlMs := ceilMillis(ttl)
 	entityID := s.genID()
 	idEntry := req.ID
-	idEntry.TTLMs = ttl.Milliseconds()
+	idEntry.TTLMs = ttlMs
 	if idEntry.Label == "" {
 		idEntry.Label = idEntry.Digest[:min(8, len(idEntry.Digest))]
 	}
 	encodedIDs, _ := json.Marshal([]opentivec.Identifier{idEntry})
 
-	keys, args := s.buildIsolatedBanBase("put", host, req.Tenant, owner, req.SiteScope, req.ID, req.PreCheckKeys, s.entityKey(entityID))
-	epochArg := req.Epoch
-	if req.UseEpochKey {
-		epochArg = req.EpochSuffix
+	keys, args := s.buildIsolatedBanBase("put", host, req.Tenant, owner, req.SiteScope, req.ID, req.PreCheckKeys, req.EpochHashKey, s.entityKey(entityID))
+	if err := s.checkSingleSlot(keys); err != nil {
+		return opentivec.Hit{}, err
 	}
+	args = appendIsolatedEpochArgs(args, host, req.Tenant, source, reason, now.UnixMilli(), req.CreatedAfterMs,
+		req.UseEpochKey, req.EpochPrefix, req.Epoch, req.EpochSuffix, req.EpochHashKey, req.EpochHashField, req.EpochSeparator)
 	args = append(args,
-		host, req.Tenant, source, reason, now.UnixMilli(), req.CreatedAfterMs,
-		boolToInt(req.UseEpochKey), req.EpochPrefix, epochArg,
 		req.Revision,
-		strconv.FormatFloat(req.MinRisk, 'f', 2, 64),
+		formatExactFloat(req.MinRisk),
 		req.RequireHoldLevel,
-		entityID, ttl.Milliseconds(), string(encodedIDs), int64(profTTL/time.Second),
+		entityID, ttlMs, string(encodedIDs), ledger.CeilSeconds(profTTL),
 	)
 
 	ctx, cancel := s.withTimeout(ctx)
@@ -416,6 +522,7 @@ func (s *Store) PutIsolatedBan(ctx context.Context, req IsolatedBanRequest) (ope
 }
 
 // IsIsolatedBanned checks whether an entity currently has an active isolated ban.
+// Subject to the same standalone / single-slot Cluster constraint as PutIsolatedBan.
 func (s *Store) IsIsolatedBanned(ctx context.Context, req IsolatedBanQuery) (opentivec.Hit, error) {
 	if s.client == nil {
 		return opentivec.Hit{}, opentivec.ErrStoreUnavailable
@@ -429,16 +536,13 @@ func (s *Store) IsIsolatedBanned(ctx context.Context, req IsolatedBanQuery) (ope
 	source := defaultString(req.Source, defaultIsolatedBanSource)
 	scoredKey := s.IsolatedBanKey(host, req.Tenant, req.SiteScope, req.ID.Kind, req.ID.Digest)
 
-	keys, args := s.buildIsolatedBanBase("check", host, req.Tenant, owner, req.SiteScope, req.ID, req.PreCheckKeys, scoredKey)
-	epochArg := req.Epoch
-	if req.UseEpochKey {
-		epochArg = req.EpochSuffix
+	keys, args := s.buildIsolatedBanBase("check", host, req.Tenant, owner, req.SiteScope, req.ID, req.PreCheckKeys, req.EpochHashKey, scoredKey)
+	if err := s.checkSingleSlot(keys); err != nil {
+		return opentivec.Hit{}, err
 	}
-	args = append(args,
-		host, req.Tenant, source, "", now.UnixMilli(), req.CreatedAfterMs,
-		boolToInt(req.UseEpochKey), req.EpochPrefix, epochArg,
-		"",
-	)
+	args = appendIsolatedEpochArgs(args, host, req.Tenant, source, "", now.UnixMilli(), req.CreatedAfterMs,
+		req.UseEpochKey, req.EpochPrefix, req.Epoch, req.EpochSuffix, req.EpochHashKey, req.EpochHashField, req.EpochSeparator)
+	args = append(args, "")
 
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
@@ -451,6 +555,7 @@ func (s *Store) IsIsolatedBanned(ctx context.Context, req IsolatedBanQuery) (ope
 
 // LiftIsolatedBan removes an active isolated ban and writes a lift grace marker while
 // retaining the consumed revision hash so the lifted revision cannot re-ban the entity.
+// Subject to the same standalone / single-slot Cluster constraint as PutIsolatedBan.
 func (s *Store) LiftIsolatedBan(ctx context.Context, req IsolatedBanLiftRequest) error {
 	if s.client == nil {
 		return opentivec.ErrStoreUnavailable
@@ -465,9 +570,16 @@ func (s *Store) LiftIsolatedBan(ctx context.Context, req IsolatedBanLiftRequest)
 	if liftTTL <= 0 {
 		liftTTL = releaseTTL
 	}
+	liftVal := req.LiftValue
+	if liftVal == "" {
+		liftVal = strconv.FormatInt(now.UnixMilli(), 10)
+	}
 	scoredKey := s.IsolatedBanKey(host, req.Tenant, req.SiteScope, req.ID.Kind, req.ID.Digest)
-	keys, args := s.buildIsolatedBanBase("lift", host, req.Tenant, owner, req.SiteScope, req.ID, nil, scoredKey)
-	args = append(args, strconv.FormatInt(now.UnixMilli(), 10), liftTTL.Milliseconds())
+	keys, args := s.buildIsolatedBanBase("lift", host, req.Tenant, owner, req.SiteScope, req.ID, nil, "", scoredKey)
+	if err := s.checkSingleSlot(keys); err != nil {
+		return err
+	}
+	args = append(args, liftVal, ceilMillis(liftTTL))
 
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
@@ -475,25 +587,30 @@ func (s *Store) LiftIsolatedBan(ctx context.Context, req IsolatedBanLiftRequest)
 	return err
 }
 
-func (s *Store) buildIsolatedBanBase(mode, host, tenant, owner, siteScope string, id opentivec.Identifier, preChecks []PreCheckKey, newEntityKey string) ([]string, []any) {
-	keys := make([]string, 0, len(preChecks)+8)
-	args := make([]any, 0, 24+len(preChecks)*3)
+func (s *Store) buildIsolatedBanBase(mode, host, tenant, owner, siteScope string, id opentivec.Identifier, preChecks []PreCheckKey, epochHashKey, newEntityKey string) ([]string, []any) {
+	keys := make([]string, 0, len(preChecks)+9)
+	args := make([]any, 0, 28+len(preChecks)*3)
 	args = append(args, mode, len(preChecks))
 	for _, pc := range preChecks {
 		keys = append(keys, pc.Key)
 		args = append(args, string(pc.Op), pc.Field, pc.Expected)
 	}
+	scoredKey := s.IsolatedBanKey(host, tenant, siteScope, id.Kind, id.Digest)
 	pKey := s.ProfileKey(owner, id.Kind, id.Digest)
-	useHold := 0
+	useHold := boolToInt(siteScope != "")
 	holdKey := pKey
-	if siteScope != "" {
-		useHold = 1
+	if useHold == 1 {
 		holdKey = s.HoldKey(owner, siteScope, id.Kind, id.Digest)
+	}
+	ehKey := scoredKey
+	if epochHashKey != "" {
+		ehKey = epochHashKey
 	}
 	keys = append(keys,
 		s.BanEpochKey(),
+		ehKey,
 		pKey,
-		s.IsolatedBanKey(host, tenant, siteScope, id.Kind, id.Digest),
+		scoredKey,
 		s.IsolatedBanLiftKey(host, tenant, siteScope, id.Kind, id.Digest),
 		s.releaseKey(host, id),
 		holdKey,
@@ -503,6 +620,23 @@ func (s *Store) buildIsolatedBanBase(mode, host, tenant, owner, siteScope string
 	ePrefix, eSuffix := s.entityKeyParts()
 	args = append(args, ePrefix, eSuffix, useHold)
 	return keys, args
+}
+
+func appendIsolatedEpochArgs(args []any, host, tenant, source, reason string, nowMs, createdAfter int64, useEpochKey bool, epochPrefix, staticEpoch, epochSuffix, epochHashKey, epochHashField, epochSep string) []any {
+	epochArg := staticEpoch
+	if useEpochKey {
+		epochArg = epochSuffix
+	}
+	useHash := epochHashKey != "" && epochHashField != ""
+	sep := epochSep
+	if useHash && sep == "" {
+		sep = ":"
+	}
+	return append(args,
+		host, tenant, source, reason, nowMs, createdAfter,
+		boolToInt(useEpochKey), epochPrefix, epochArg,
+		boolToInt(useHash), epochHashField, sep,
+	)
 }
 
 func (s *Store) entityKeyParts() (prefix, suffix string) {
@@ -553,7 +687,8 @@ type LinkWrite struct {
 	BothWays bool
 }
 
-// LedgerPipelineRequest bundles single-RTT link writes, ban lookups, and optional ledger reads.
+// LedgerPipelineRequest bundles link writes, ban lookups, and optional ledger reads
+// into a single initial Redis pipeline with zero extra RTT for scoring/ledger reads.
 type LedgerPipelineRequest struct {
 	Host          string
 	Tenant        string
@@ -573,15 +708,16 @@ type LedgerPipelineRequest struct {
 
 // LedgerPipelineResult holds the combined ban lookup and ledger state from EvalLookupLedgerPipeline.
 type LedgerPipelineResult struct {
-	Hits        []opentivec.Hit
-	ReleasedMs  int64
-	LinksOK     bool
-	RawProfiles map[string]map[string]string
-	Profiles    map[string]*ledger.Profile
-	Probations  map[string]map[string]string
-	Holds       map[string]ledger.HoldState
-	Quotas      map[string]ledger.QuotaSnapshot
-	ScoringErr  error
+	Hits         []opentivec.Hit
+	ReleasedMs   int64
+	LinksOK      bool
+	RawProfiles  map[string]map[string]string
+	Profiles     map[string]*ledger.Profile
+	Probations   map[string]map[string]string
+	Holds        map[string]ledger.HoldState
+	Quotas       map[string]ledger.QuotaSnapshot
+	ScoringErr   error
+	ExtraHookErr error
 }
 
 type pipelineQuotaCmds struct {
@@ -603,9 +739,13 @@ type ledgerPipelineCmds struct {
 }
 
 // EvalLookupLedgerPipeline executes link writes, ban pointer + release reads, and optional
-// profile, probation, hold, and quota reads in a single Redis pipeline round trip.
-// Any error reading optional scoring/ledger keys returns ErrScoringRead while preserving
-// complete ban Hits, ReleasedMs, and LinksOK.
+// profile, probation, hold, and quota reads in one initial Redis pipeline round trip,
+// adding zero extra RTT for scoring reads (1 RTT on pointer miss; 2 RTT on pointer hit to
+// fetch entity metadata, matching legacy banstore).
+//
+// Any error or malformed persisted entry on optional ledger keys (profile, probation, hold,
+// or quota) returns ErrScoringRead while preserving complete ban Hits, ReleasedMs, and LinksOK.
+// Non-Nil errors from ExtraHook commands are recorded in ExtraHookErr and returned (never dropped).
 func (s *Store) EvalLookupLedgerPipeline(ctx context.Context, req LedgerPipelineRequest) (LedgerPipelineResult, error) {
 	if s.client == nil {
 		return LedgerPipelineResult{}, opentivec.ErrStoreUnavailable
@@ -620,10 +760,11 @@ func (s *Store) EvalLookupLedgerPipeline(ctx context.Context, req LedgerPipeline
 	pipe := s.client.Pipeline()
 	ordered := orderByStrength(req.IDs)
 	cmds := s.queueLedgerPipeline(ctx, pipe, req, owner, ordered, now, cfg)
+	extraStart := pipe.Len()
 	if req.ExtraHook != nil {
 		req.ExtraHook(ctx, pipe)
 	}
-	_, execErr := pipe.Exec(ctx)
+	allCmds, execErr := pipe.Exec(ctx)
 
 	if err := checkCorePipelineErrs(cmds); err != nil {
 		return LedgerPipelineResult{}, err
@@ -635,9 +776,12 @@ func (s *Store) EvalLookupLedgerPipeline(ctx context.Context, req LedgerPipeline
 	if hasScoringPipelineErr(cmds) {
 		res.ScoringErr = ErrScoringRead
 	} else {
-		populateLedgerResults(&res, cmds)
+		populateLedgerResults(&res, cmds, cfg)
 	}
-	if res.ScoringErr == nil && execErr != nil && !errors.Is(execErr, goredis.Nil) && req.ExtraHook == nil {
+	if extraStart < len(allCmds) {
+		res.ExtraHookErr = firstNonNilCmdErr(allCmds[extraStart:])
+	}
+	if res.ScoringErr == nil && res.ExtraHookErr == nil && isNonNilErr(execErr) {
 		return LedgerPipelineResult{}, execErr
 	}
 	if len(entities) > 0 {
@@ -647,7 +791,7 @@ func (s *Store) EvalLookupLedgerPipeline(ctx context.Context, req LedgerPipeline
 		}
 		res.Hits = hits
 	}
-	return res, res.ScoringErr
+	return res, errors.Join(res.ScoringErr, res.ExtraHookErr)
 }
 
 func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner, req LedgerPipelineRequest, owner string, ordered []opentivec.Identifier, now time.Time, cfg ledger.PolicyParams) ledgerPipelineCmds {
@@ -702,8 +846,8 @@ func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner,
 	}
 	if req.ReadQuotas && owner != "" && len(targets) > 0 {
 		nowSec := now.Unix()
-		min24 := strconv.FormatInt(nowSec-int64(cfg.ShapeQuota24hTTL/time.Second), 10)
-		min7d := strconv.FormatInt(nowSec-int64(cfg.SlowLedger7dTTL/time.Second), 10)
+		min24 := strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.ShapeQuota24hTTL), 10)
+		min7d := strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.SlowLedger7dTTL), 10)
 		c.quotas = make(map[string]pipelineQuotaCmds, len(targets))
 		for _, t := range targets {
 			qsKey := s.SlowLedgerKey(owner, t.Kind, t.Digest)
@@ -731,19 +875,26 @@ func (s *Store) queueLinkEdge(ctx context.Context, pipe goredis.Pipeliner, owner
 }
 
 func checkCorePipelineErrs(c ledgerPipelineCmds) error {
-	for _, cmd := range c.links {
-		if err := cmd.Err(); err != nil && !errors.Is(err, goredis.Nil) {
-			return err
-		}
+	if err := firstNonNilCmdErr(c.links); err != nil {
+		return err
 	}
 	for _, cmd := range c.pointers {
-		if err := cmd.Err(); err != nil && !errors.Is(err, goredis.Nil) {
-			return err
+		if isNonNilErr(cmd.Err()) {
+			return cmd.Err()
 		}
 	}
 	for _, cmd := range c.releases {
-		if err := cmd.Err(); err != nil && !errors.Is(err, goredis.Nil) {
-			return err
+		if isNonNilErr(cmd.Err()) {
+			return cmd.Err()
+		}
+	}
+	return nil
+}
+
+func firstNonNilCmdErr(cmds []goredis.Cmder) error {
+	for _, cmd := range cmds {
+		if isNonNilErr(cmd.Err()) {
+			return cmd.Err()
 		}
 	}
 	return nil
@@ -800,80 +951,135 @@ func decodeBanPointers(c ledgerPipelineCmds) ([]string, map[string]string, int64
 	return entities, matchedKind, releasedMs
 }
 
-func populateLedgerResults(res *LedgerPipelineResult, c ledgerPipelineCmds) {
-	if len(c.profiles) > 0 {
-		rawProfs := make(map[string]map[string]string, len(c.profiles))
-		profs := make(map[string]*ledger.Profile, len(c.profiles))
-		for k, cmd := range c.profiles {
-			fields := cmd.Val()
-			if len(fields) == 0 {
-				continue
-			}
-			if !ledger.ValidProfileFields(fields) {
-				markIncompleteLedger(res)
-				return
-			}
-			rawProfs[k] = fields
-			profs[k] = ledger.ParseProfile(fields)
+func populateLedgerResults(res *LedgerPipelineResult, c ledgerPipelineCmds, cfg ledger.PolicyParams) {
+	if !decodePipelineProfiles(res, c.profiles, cfg) ||
+		!decodePipelineProbations(res, c.probations) ||
+		!decodePipelineHolds(res, c.holds) ||
+		!decodePipelineQuotas(res, c.quotas) {
+		markIncompleteLedger(res)
+	}
+}
+
+func decodePipelineProfiles(res *LedgerPipelineResult, cmds map[string]*goredis.MapStringStringCmd, cfg ledger.PolicyParams) bool {
+	if len(cmds) == 0 {
+		return true
+	}
+	rawProfs := make(map[string]map[string]string, len(cmds))
+	profs := make(map[string]*ledger.Profile, len(cmds))
+	for k, cmd := range cmds {
+		fields := cmd.Val()
+		if len(fields) == 0 {
+			continue
 		}
-		if len(rawProfs) > 0 {
-			res.RawProfiles = rawProfs
-			res.Profiles = profs
+		if !ledger.ValidProfileFieldsForPolicy(fields, cfg) {
+			return false
+		}
+		rawProfs[k] = fields
+		profs[k] = ledger.ParseProfile(fields)
+	}
+	if len(rawProfs) > 0 {
+		res.RawProfiles = rawProfs
+		res.Profiles = profs
+	}
+	return true
+}
+
+func decodePipelineProbations(res *LedgerPipelineResult, cmds map[string]*goredis.MapStringStringCmd) bool {
+	if len(cmds) == 0 {
+		return true
+	}
+	probs := make(map[string]map[string]string, len(cmds))
+	for digest, cmd := range cmds {
+		fields := cmd.Val()
+		if len(fields) == 0 {
+			continue
+		}
+		for _, raw := range fields {
+			if !validProbationEntry(raw) {
+				return false
+			}
+		}
+		probs[digest] = fields
+	}
+	if len(probs) > 0 {
+		res.Probations = probs
+	}
+	return true
+}
+
+func decodePipelineHolds(res *LedgerPipelineResult, cmds map[string]*goredis.MapStringStringCmd) bool {
+	if len(cmds) == 0 {
+		return true
+	}
+	holds := make(map[string]ledger.HoldState, len(cmds))
+	for k, cmd := range cmds {
+		fields := cmd.Val()
+		if len(fields) == 0 {
+			continue
+		}
+		hs, ok := ledger.ParseHoldState(fields)
+		if !ok {
+			return false
+		}
+		if hs.Level > 0 {
+			holds[k] = hs
 		}
 	}
-	if len(c.probations) > 0 {
-		probs := make(map[string]map[string]string, len(c.probations))
-		for digest, cmd := range c.probations {
-			if fields := cmd.Val(); len(fields) > 0 {
-				probs[digest] = fields
-			}
+	if len(holds) > 0 {
+		res.Holds = holds
+	}
+	return true
+}
+
+func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuotaCmds) bool {
+	if len(cmds) == 0 {
+		return true
+	}
+	quotas := make(map[string]ledger.QuotaSnapshot, len(cmds))
+	for k, grp := range cmds {
+		q24 := int(grp.q24.Val())
+		q10Raw := grp.q10.Val()
+		s24 := int(grp.slow24.Val())
+		s7d := int(grp.slow7d.Val())
+		if !validScopedValues10m(q10Raw) {
+			return false
 		}
-		if len(probs) > 0 {
-			res.Probations = probs
+		if q24 <= 0 && len(q10Raw) == 0 && s24 <= 0 && s7d <= 0 {
+			continue
+		}
+		quotas[k] = ledger.QuotaSnapshot{
+			ShapeFields:     q10Raw,
+			Shapes24h:       q24,
+			ScopedValues10m: ledger.ParseScopedValues10m(q10Raw),
+			Slow24h:         s24,
+			Slow7d:          s7d,
 		}
 	}
-	if len(c.holds) > 0 {
-		holds := make(map[string]ledger.HoldState, len(c.holds))
-		for k, cmd := range c.holds {
-			fields := cmd.Val()
-			if len(fields) == 0 {
-				continue
-			}
-			hs, ok := ledger.ParseHoldState(fields)
-			if !ok {
-				markIncompleteLedger(res)
-				return
-			}
-			if hs.Level > 0 {
-				holds[k] = hs
-			}
-		}
-		if len(holds) > 0 {
-			res.Holds = holds
+	if len(quotas) > 0 {
+		res.Quotas = quotas
+	}
+	return true
+}
+
+func validProbationEntry(raw string) bool {
+	parts := strings.Split(raw, "|")
+	if len(parts) != 4 || (parts[3] != "0" && parts[3] != "1") {
+		return false
+	}
+	seq, err1 := strconv.ParseInt(parts[0], 10, 64)
+	_, err2 := strconv.ParseInt(parts[1], 10, 64)
+	_, err3 := strconv.ParseInt(parts[2], 10, 64)
+	return err1 == nil && err2 == nil && err3 == nil && seq >= 0
+}
+
+func validScopedValues10m(raw map[string]string) bool {
+	for k := range raw {
+		idx := strings.LastIndexByte(k, '|')
+		if idx <= 0 || idx >= len(k)-1 {
+			return false
 		}
 	}
-	if len(c.quotas) > 0 {
-		quotas := make(map[string]ledger.QuotaSnapshot, len(c.quotas))
-		for k, grp := range c.quotas {
-			q24 := int(grp.q24.Val())
-			q10Raw := grp.q10.Val()
-			s24 := int(grp.slow24.Val())
-			s7d := int(grp.slow7d.Val())
-			if q24 <= 0 && len(q10Raw) == 0 && s24 <= 0 && s7d <= 0 {
-				continue
-			}
-			quotas[k] = ledger.QuotaSnapshot{
-				ShapeFields:     q10Raw,
-				Shapes24h:       q24,
-				ScopedValues10m: ledger.ParseScopedValues10m(q10Raw),
-				Slow24h:         s24,
-				Slow7d:          s7d,
-			}
-		}
-		if len(quotas) > 0 {
-			res.Quotas = quotas
-		}
-	}
+	return true
 }
 
 func markIncompleteLedger(res *LedgerPipelineResult) {
@@ -916,6 +1122,41 @@ func (s *Store) fetchEntityHits(ctx context.Context, entities []string, matchedK
 		})
 	}
 	return hits, nil
+}
+
+func (s *Store) checkSingleSlot(keys []string) error {
+	_, isCluster := s.client.(*goredis.ClusterClient)
+	if (!s.strictClusterSlots && !isCluster) || len(keys) <= 1 {
+		return nil
+	}
+	slot := redisHashSlot(keys[0])
+	for _, k := range keys[1:] {
+		if redisHashSlot(k) != slot {
+			return ErrCrossSlot
+		}
+	}
+	return nil
+}
+
+func redisHashSlot(key string) uint16 {
+	sub := key
+	if start := strings.IndexByte(key, '{'); start >= 0 {
+		if end := strings.IndexByte(key[start+1:], '}'); end > 0 {
+			sub = key[start+1 : start+1+end]
+		}
+	}
+	var crc uint16
+	for i := range len(sub) {
+		crc ^= uint16(sub[i]) << 8
+		for range 8 {
+			if crc&0x8000 != 0 {
+				crc = (crc << 1) ^ 0x1021
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	return crc & 0x3FFF
 }
 
 func filterLedgerTargets(ids []opentivec.Identifier, sharedIP bool) []opentivec.Identifier {
@@ -988,6 +1229,21 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func formatExactFloat(v float64) string {
+	return strconv.FormatFloat(v, 'g', 17, 64)
+}
+
+func ceilMillis(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	ms := int64(d / time.Millisecond)
+	if d%time.Millisecond != 0 {
+		ms++
+	}
+	return max(ms, 1)
 }
 
 func toHundredthsInt(v float64) int64 {

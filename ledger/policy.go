@@ -7,6 +7,8 @@ import (
 
 // PolicyParams parameterizes entity risk decay, freeze windows, learning rates,
 // sliding quotas, and hysteresis hold thresholds.
+// Its zero value is safe: Normalized fills every unset parameter with production
+// defaults while keeping net-residual accumulation enabled (DisableNetResidual=false).
 type PolicyParams struct {
 	HalfLifeLowRisk    time.Duration
 	HalfLifeHighRisk   time.Duration
@@ -15,11 +17,11 @@ type PolicyParams struct {
 	FreezeMinRiskScore float64
 	MaxRisk            float64
 
-	AlphaLowTrust   float64
-	AlphaHighTrust  float64
-	AlphaTrustSplit float64
-	UseNetResidual  bool
-	NetResidualMin  float64
+	AlphaLowTrust      float64
+	AlphaHighTrust     float64
+	AlphaTrustSplit    float64
+	DisableNetResidual bool
+	NetResidualMin     float64
 
 	RiskKeyWindow time.Duration
 	MaxRiskKeys   int
@@ -52,7 +54,7 @@ func DefaultPolicyParams() PolicyParams {
 		AlphaLowTrust:          0.8,
 		AlphaHighTrust:         0.5,
 		AlphaTrustSplit:        30.0,
-		UseNetResidual:         true,
+		DisableNetResidual:     false,
 		NetResidualMin:         20.0,
 		RiskKeyWindow:          DefaultRiskKeyWindow,
 		MaxRiskKeys:            DefaultMaxRiskKeys,
@@ -75,9 +77,6 @@ func DefaultPolicyParams() PolicyParams {
 // Normalized returns a copy of p with any zero or non-finite parameters filled from defaults.
 func (p PolicyParams) Normalized() PolicyParams {
 	def := DefaultPolicyParams()
-	if p == (PolicyParams{}) {
-		return def
-	}
 	p.HalfLifeLowRisk = posDur(p.HalfLifeLowRisk, def.HalfLifeLowRisk)
 	p.HalfLifeHighRisk = posDur(p.HalfLifeHighRisk, def.HalfLifeHighRisk)
 	p.RiskHighSplit = posFloat(p.RiskHighSplit, def.RiskHighSplit)
@@ -114,6 +113,41 @@ func (p PolicyParams) Normalized() PolicyParams {
 	return p
 }
 
+// ValidateFinite reports whether all configured floating-point policy values are finite.
+func (p PolicyParams) ValidateFinite() bool {
+	vals := []float64{
+		p.RiskHighSplit, p.FreezeMinRiskScore, p.MaxRisk,
+		p.AlphaLowTrust, p.AlphaHighTrust, p.AlphaTrustSplit,
+		p.NetResidualMin, p.SlowLedgerMinRiskScore,
+		p.HoldEntryThresholds[0], p.HoldEntryThresholds[1], p.HoldEntryThresholds[2],
+		p.HoldExitThresholds[0], p.HoldExitThresholds[1], p.HoldExitThresholds[2],
+	}
+	for _, v := range vals {
+		if !IsFinite(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsFinite reports whether v is neither NaN nor infinite.
+func IsFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// CeilSeconds rounds a positive duration up to whole seconds (minimum 1s),
+// preventing sub-second durations (e.g. 500ms) from truncating to 0.
+func CeilSeconds(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	sec := int64(d / time.Second)
+	if d%time.Second != 0 {
+		sec++
+	}
+	return max(sec, 1)
+}
+
 func posDur(v, def time.Duration) time.Duration {
 	if v <= 0 {
 		return def
@@ -129,7 +163,7 @@ func posInt(v, def int) int {
 }
 
 func posFloat(v, def float64) float64 {
-	if v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+	if v <= 0 || !IsFinite(v) {
 		return def
 	}
 	return v

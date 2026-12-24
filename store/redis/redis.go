@@ -1,14 +1,17 @@
 // Package redis provides a Redis-backed implementation of opentivec.Store using go-redis/v9.
 //
-// Scope boundary: this package manages entity bans, co-occurrence edges, repeat-ban history,
-// lift release marks (release / lift-behavior), device fingerprints, twin probation, and
-// busy-egress tracking. Static IP-rule and platform allowlist exception keys (such as
-// ban:lift-rule:{host}:<id> and ban:lift-platform-ip:{host}:<id>:<ip>) are outside the
-// opentivec entity model and must be managed by the caller or integration adapter.
+// Scope boundary: this package manages a single Redis key layout for entity bans,
+// co-occurrence edges, repeat-ban history, lift release marks, device fingerprints,
+// twin probation, busy-egress tracking, and the entity risk/quota/hold/isolated-ban
+// ledger. Legacy dual-layout rolling migrations and static IP-rule/platform allowlist
+// exception keys are outside opentivec and must be managed by the caller or integration
+// adapter. Production deployments sharing legacy behavior-lift release keys should
+// configure WithReleaseSegment("lift-behavior").
 //
 // PutBan, InheritBan and LiftEntity can return redis.TxFailedErr if a concurrent
 // update invalidates the entity's membership. With cluster hash tags, the entity
-// and its cross-slot references commit separately.
+// and its cross-slot references commit separately. Multi-key ledger Lua operations
+// require either a standalone Redis instance or all keys in a single Cluster hash slot.
 package redis
 
 import (
@@ -81,6 +84,16 @@ func WithClusterHashTags(enabled bool) Option {
 	}
 }
 
+// WithStrictClusterSlots enforces single-slot validation before executing multi-key
+// ledger Lua scripts (CommitRiskAndHold, PutIsolatedBan, IsIsolatedBanned, LiftIsolatedBan),
+// returning ErrCrossSlot if keys span multiple Redis Cluster hash slots.
+// This check is always active automatically when the underlying client is a *goredis.ClusterClient.
+func WithStrictClusterSlots(enabled bool) Option {
+	return func(s *Store) {
+		s.strictClusterSlots = enabled
+	}
+}
+
 // WithReleaseSegment sets the key segment used for release mark keys (default "release").
 func WithReleaseSegment(segment string) Option {
 	return func(s *Store) {
@@ -101,12 +114,13 @@ func WithIDGenerator(fn func() string) Option {
 
 // Store is a Redis-backed opentivec.Store.
 type Store struct {
-	client          goredis.UniversalClient
-	prefix          string
-	timeout         time.Duration
-	clusterHashTags bool
-	releaseSegment  string
-	newIDFn         func() string
+	client             goredis.UniversalClient
+	prefix             string
+	timeout            time.Duration
+	clusterHashTags    bool
+	strictClusterSlots bool
+	releaseSegment     string
+	newIDFn            func() string
 }
 
 // New creates a Redis-backed Store with the given client and options.
