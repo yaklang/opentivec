@@ -178,7 +178,7 @@ func unpackRiskWeights(out *RiskModel, weights, behavior []float64) error {
 			copy(out.Weights[:], weights)
 			copy(out.BehaviorWeights[:], behavior)
 			return nil
-		case len(weights) == 0 && len(behavior) == 0:
+		case !out.Learned && len(weights) == 0 && len(behavior) == 0:
 			return nil
 		default:
 			return fmt.Errorf("infer: %s model requires %d weights (got %d + %d)",
@@ -468,37 +468,65 @@ func (r *RiskScorer) ScoreV2(in RiskFeaturesV2) (prob float64, learned bool) {
 	return sigmoid(z), r.learned
 }
 
-// ModulateDeduction applies continuous risk-aware attenuation to a base trust deduction:
-// returns 0 when maliciousProb >= hardSuppressThreshold (default 0.85) or on invalid/non-finite
-// inputs (fail-closed); otherwise returns round2(baseD * (1 - gamma * p)) with gamma defaulting to 0.85.
+// ModulateDeduction applies fail-closed continuous risk-aware attenuation to a base trust deduction:
+//   - gamma == 0 uses DefaultModulateGamma (0.85); hardSuppressThreshold == 0 uses DefaultHardSuppressThreshold (0.85).
+//   - Any invalid or non-finite input (NaN, ±Inf, baseD <= 0, maliciousProb outside [0, 1],
+//     gamma or hardSuppressThreshold outside [0, 1]) returns 0.
+//   - Returns 0 when maliciousProb >= hardSuppressThreshold; otherwise returns round2(baseD * (1 - gamma * p))
+//     strictly clamped to finite [0, baseD].
 func ModulateDeduction(baseD, maliciousProb, gamma, hardSuppressThreshold float64) float64 {
-	if math.IsNaN(baseD) || math.IsInf(baseD, 0) || baseD <= 0 {
+	if !isFiniteFloat(baseD) || baseD <= 0 {
 		return 0
 	}
-	if math.IsNaN(maliciousProb) || math.IsInf(maliciousProb, 0) {
+	if !isFiniteFloat(maliciousProb) || maliciousProb < 0 || maliciousProb > 1 {
 		return 0
 	}
-	p := clamp01Float(maliciousProb)
-	g := DefaultModulateGamma
-	if !math.IsNaN(gamma) && !math.IsInf(gamma, 0) && gamma > 0 {
-		g = clamp01Float(gamma)
-	}
-	thresh := DefaultHardSuppressThreshold
-	if !math.IsNaN(hardSuppressThreshold) && !math.IsInf(hardSuppressThreshold, 0) && hardSuppressThreshold > 0 {
-		thresh = clamp01Float(hardSuppressThreshold)
-	}
-	if p >= thresh {
+	g, ok := normalizeModulateParam(gamma, DefaultModulateGamma)
+	if !ok {
 		return 0
 	}
-	factor := 1.0 - g*p
+	thresh, ok := normalizeModulateParam(hardSuppressThreshold, DefaultHardSuppressThreshold)
+	if !ok {
+		return 0
+	}
+	if maliciousProb >= thresh {
+		return 0
+	}
+	factor := 1.0 - g*maliciousProb
 	if factor <= 0 {
 		return 0
 	}
-	out := math.Round(baseD*factor*100.0) / 100.0
-	if out <= 0 {
+	raw := baseD * factor
+	if !isFiniteFloat(raw) || raw <= 0 {
 		return 0
 	}
+	var out float64
+	if raw >= math.MaxFloat64/100.0 {
+		out = raw
+	} else {
+		out = math.Round(raw*100.0) / 100.0
+	}
+	if !isFiniteFloat(out) || out <= 0 {
+		return 0
+	}
+	if out > baseD {
+		return baseD
+	}
 	return out
+}
+
+func normalizeModulateParam(v, def float64) (float64, bool) {
+	if !isFiniteFloat(v) || v < 0 || v > 1 {
+		return 0, false
+	}
+	if v == 0 {
+		return def, true
+	}
+	return v, true
+}
+
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 // EncodeRiskVector normalizes RiskInput into the 13-dimensional [0, 1] feature vector with zero heap allocations.

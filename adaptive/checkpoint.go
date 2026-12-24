@@ -21,18 +21,19 @@ const CurrentCheckpointVersion = 2
 // Checkpoint persists resumable online continuous learning state separately from read-only
 // infer.MatcherModel and infer.RiskModel serving artifacts.
 type Checkpoint struct {
-	Version        int                   `json:"version"`
-	SavedAt        time.Time             `json:"saved_at"`
-	Cursor         string                `json:"cursor,omitempty"`
-	BaseProfile    fingerprint.Profile   `json:"base_profile"`
-	AnchorMatcher  *infer.MatcherModel   `json:"anchor_matcher,omitempty"`
-	AnchorRisk     *infer.RiskModel      `json:"anchor_risk,omitempty"`
-	ActiveMatcher  *infer.MatcherModel   `json:"active_matcher,omitempty"`
-	ActiveRisk     *infer.RiskModel      `json:"active_risk,omitempty"`
-	BlockedDigests []string              `json:"blocked_digests,omitempty"`
-	FeedbackLosses []telemetry.TimeRange `json:"feedback_losses,omitempty"`
-	Window         WindowSnapshot        `json:"window"`
-	Stats          LearnerStats          `json:"stats"`
+	Version          int                   `json:"version"`
+	SavedAt          time.Time             `json:"saved_at"`
+	Cursor           string                `json:"cursor,omitempty"`
+	BaseProfile      fingerprint.Profile   `json:"base_profile"`
+	RiskFeatureSpace string                `json:"risk_feature_space,omitempty"`
+	AnchorMatcher    *infer.MatcherModel   `json:"anchor_matcher,omitempty"`
+	AnchorRisk       *infer.RiskModel      `json:"anchor_risk,omitempty"`
+	ActiveMatcher    *infer.MatcherModel   `json:"active_matcher,omitempty"`
+	ActiveRisk       *infer.RiskModel      `json:"active_risk,omitempty"`
+	BlockedDigests   []string              `json:"blocked_digests,omitempty"`
+	FeedbackLosses   []telemetry.TimeRange `json:"feedback_losses,omitempty"`
+	Window           WindowSnapshot        `json:"window"`
+	Stats            LearnerStats          `json:"stats"`
 }
 
 // Checkpoint exports a point-in-time resumable snapshot of the learner's state.
@@ -79,18 +80,19 @@ func (l *Learner) Checkpoint() Checkpoint {
 	l.stats.UntrackedRiskEvents += l.window.drainDecisionDrops()
 
 	return Checkpoint{
-		Version:        CurrentCheckpointVersion,
-		SavedAt:        l.cfg.Now(),
-		Cursor:         l.cursor,
-		BaseProfile:    bp,
-		AnchorMatcher:  anchorM,
-		AnchorRisk:     anchorR,
-		ActiveMatcher:  activeM,
-		ActiveRisk:     activeR,
-		BlockedDigests: blocked,
-		FeedbackLosses: losses,
-		Window:         l.window.snapshot(),
-		Stats:          l.stats,
+		Version:          CurrentCheckpointVersion,
+		SavedAt:          l.cfg.Now(),
+		Cursor:           l.cursor,
+		BaseProfile:      bp,
+		RiskFeatureSpace: l.cfg.RiskFeatureSpace,
+		AnchorMatcher:    anchorM,
+		AnchorRisk:       anchorR,
+		ActiveMatcher:    activeM,
+		ActiveRisk:       activeR,
+		BlockedDigests:   blocked,
+		FeedbackLosses:   losses,
+		Window:           l.window.snapshot(),
+		Stats:            l.stats,
 	}
 }
 
@@ -209,6 +211,9 @@ func FromCheckpoint(cp Checkpoint, cfg Config) (*Learner, error) {
 		if !blockedSet[m.Digest()] {
 			cfg.BaseMatcher = m
 		}
+	}
+	if cfg.RiskFeatureSpace == "" && cp.RiskFeatureSpace != "" {
+		cfg.RiskFeatureSpace = cp.RiskFeatureSpace
 	}
 	if cp.ActiveRisk != nil {
 		r, err := infer.NewRiskScorer(*cp.ActiveRisk)

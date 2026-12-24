@@ -875,13 +875,13 @@ func validWindowEvent(ev telemetry.Event) bool {
 	case telemetry.KindFinger:
 		return ev.Finger != nil && ev.Finger.DeviceDigest != "" && len(ev.Finger.Features) > 0
 	case telemetry.KindDecision:
-		return ev.Decision != nil
+		return validDecisionEvent(ev.Decision)
 	case telemetry.KindBan:
 		return ev.Ban != nil && ev.Ban.EntityID != ""
 	case telemetry.KindLift:
 		return ev.Lift != nil && ev.Lift.EntityID != ""
 	case telemetry.KindFeedback:
-		return ev.Feedback != nil && isValidFeedbackLabel(ev.Feedback.Label)
+		return validFeedbackEvent(ev.Feedback)
 	}
 	return false
 }

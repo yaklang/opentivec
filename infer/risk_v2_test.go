@@ -44,13 +44,12 @@ func TestEncodeRiskVectorV2FormulaAndBounds(t *testing.T) {
 		}
 	}
 
-	// Default caps and clamping on negative / overflow / non-finite values.
 	extreme := RiskBehaviorInput{
 		ActiveDays:       -3,
 		OKCount:          1000,
 		DecayedR:         math.NaN(),
-		Slow7d:           30, // default cap 15 -> 1.0
-		E2Shapes24h:      9,  // default cap 3 -> 1.0
+		Slow7d:           30,
+		E2Shapes24h:      9,
 		DriftSeverity:    math.Inf(1),
 		SharedEgressFlag: false,
 	}
@@ -63,8 +62,7 @@ func TestEncodeRiskVectorV2FormulaAndBounds(t *testing.T) {
 	}
 }
 
-func TestRiskScorerV2SaveLoadAndV1BackwardCompat(t *testing.T) {
-	// Legacy risk13.v1 JSON payload (13 weights, no behavior_weights).
+func TestRiskScorerV1BackwardCompat(t *testing.T) {
 	v1JSON := []byte(`{
 		"version": 1,
 		"feature_space": "risk13.v1",
@@ -96,13 +94,14 @@ func TestRiskScorerV2SaveLoadAndV1BackwardCompat(t *testing.T) {
 	if ok1 != ok1v2 || p1 != p1v2 {
 		t.Fatalf("v1 scorer must keep exact 13-dim parity in ScoreV2: (%v,%v) vs (%v,%v)", p1, ok1, p1v2, ok1v2)
 	}
+}
 
-	// risk20.v2 learned model save/load round-trip and JSON 20-weight serialization.
+func TestRiskScorerV2SaveLoadZeroAllocAndOrdering(t *testing.T) {
 	wV2, bV2 := DefaultRiskPriorsV2()
-	wV2[RiskDim+0] = -0.9 // ActiveDaysNorm
-	wV2[RiskDim+1] = -0.7 // CleanReqLogNorm
-	wV2[RiskDim+2] = 2.4  // DecayedRiskNorm
-	wV2[RiskDim+5] = 2.0  // DriftSeverity
+	wV2[RiskDim+0] = -0.9
+	wV2[RiskDim+1] = -0.7
+	wV2[RiskDim+2] = 2.4
+	wV2[RiskDim+5] = 2.0
 	modelV2 := NewRiskModelV2(wV2, bV2, true)
 
 	rawV2, err := json.Marshal(modelV2)
@@ -131,7 +130,7 @@ func TestRiskScorerV2SaveLoadAndV1BackwardCompat(t *testing.T) {
 	if loadedV2.FeatureSpace() != RiskFeatureSpaceV2 || !loadedV2.Learned() {
 		t.Fatalf("unexpected v2 scorer metadata: fs=%q learned=%v", loadedV2.FeatureSpace(), loadedV2.Learned())
 	}
-	if loadedV2.Digest() == "" || loadedV2.Digest() == sV1.Digest() || loadedV2.Digest() == NewDefaultRiskScorerV2().Digest() {
+	if loadedV2.Digest() == "" || loadedV2.Digest() == NewDefaultRiskScorer().Digest() || loadedV2.Digest() == NewDefaultRiskScorerV2().Digest() {
 		t.Fatalf("expected distinct non-empty v2 digest, got %q", loadedV2.Digest())
 	}
 
@@ -142,17 +141,12 @@ func TestRiskScorerV2SaveLoadAndV1BackwardCompat(t *testing.T) {
 	driftedRisky, okR := loadedV2.ScoreV2(RiskFeaturesV2{
 		RiskBehaviorInput: RiskBehaviorInput{DecayedR: 85, Slow7d: 12, E2Shapes24h: 3, DriftSeverity: DriftSeverityStrict},
 	})
-	if !okB || !okR {
-		t.Fatal("expected learned=true for loaded v2 scorer")
-	}
-	if !(matureBenign < freshEmpty && freshEmpty < driftedRisky && driftedRisky > 0.85) {
+	if !okB || !okR || !(matureBenign < freshEmpty && freshEmpty < driftedRisky && driftedRisky > 0.85) {
 		t.Fatalf("unexpected v2 ordering: mature=%.4f fresh=%.4f risky=%.4f", matureBenign, freshEmpty, driftedRisky)
 	}
 
-	allocs := testing.AllocsPerRun(100, func() {
-		_, _ = loadedV2.ScoreV2(inV2)
-	})
-	if allocs != 0 {
+	sampleIn := RiskFeaturesV2{RiskInput: RiskInput{HeaderMismatch: true}, RiskBehaviorInput: RiskBehaviorInput{DriftSeverity: 0.5}}
+	if allocs := testing.AllocsPerRun(100, func() { _, _ = loadedV2.ScoreV2(sampleIn) }); allocs != 0 {
 		t.Fatalf("expected 0 allocs on RiskScorer.ScoreV2, got %v", allocs)
 	}
 }
@@ -178,11 +172,18 @@ func TestRiskScorerV2Validation(t *testing.T) {
 		t.Fatal("expected risk13.v1 model with non-zero BehaviorWeights to be rejected")
 	}
 
-	if _, err := ParseRiskScorer([]byte(`{"version":1,"feature_space":"risk20.v2","weights":[1,2,3],"learned":true}`)); err == nil {
-		t.Fatal("expected risk20.v2 JSON with wrong weight count to be rejected")
+	badPayloads := []string{
+		`{"version":1,"feature_space":"risk20.v2","weights":[1,2,3],"learned":true}`,
+		`{"version":1,"feature_space":"risk20.v2","learned":true}`,
+		`{"version":1,"feature_space":"risk20.v2","weights":[],"behavior_weights":null,"learned":true}`,
+		`{"version":1,"feature_space":"risk20.v2","weights":[0,0,0,0,0,0,0,0,0,0,0,0,0],"behavior_weights":null,"learned":true}`,
+		`{"version":1,"feature_space":"risk20.v2","weights":[0,0,0,0,0,0,0,0,0,0,0,0,0],"behavior_weights":[],"learned":true}`,
+		`{"version":1,"feature_space":"risk13.v1","weights":[0,0,0,0,0,0,0,0,0,0,0,0,0,1],"learned":true}`,
 	}
-	if _, err := ParseRiskScorer([]byte(`{"version":1,"feature_space":"risk13.v1","weights":[0,0,0,0,0,0,0,0,0,0,0,0,0,1],"learned":true}`)); err == nil {
-		t.Fatal("expected risk13.v1 JSON with >13 weights to be rejected")
+	for _, raw := range badPayloads {
+		if _, err := ParseRiskScorer([]byte(raw)); err == nil {
+			t.Fatalf("expected invalid payload to be rejected: %s", raw)
+		}
 	}
 }
 
@@ -201,19 +202,33 @@ func TestModulateDeduction(t *testing.T) {
 		{name: "at_threshold_hard_suppress", baseD: 30, prob: 0.85, gamma: 0.85, threshold: 0.85, want: 0},
 		{name: "above_threshold_hard_suppress", baseD: 30, prob: 0.99, gamma: 0.85, threshold: 0.85, want: 0},
 		{name: "custom_gamma_and_threshold", baseD: 20, prob: 0.6, gamma: 0.5, threshold: 0.7, want: 14},
-		{name: "negative_prob_clamped_zero", baseD: 20, prob: -0.25, gamma: 0.85, threshold: 0.85, want: 20},
-		{name: "over_one_prob_clamped_suppress", baseD: 20, prob: 1.5, gamma: 0.85, threshold: 0.85, want: 0},
+		{name: "small_base_never_rounds_above_base", baseD: 0.006, prob: 0, gamma: 0.85, threshold: 0.85, want: 0.006},
+		{name: "max_float_finite_and_bounded", baseD: math.MaxFloat64, prob: 0, gamma: 0.85, threshold: 0.85, want: math.MaxFloat64},
+		{name: "negative_prob_fail_closed", baseD: 20, prob: -0.25, gamma: 0.85, threshold: 0.85, want: 0},
+		{name: "over_one_prob_fail_closed", baseD: 20, prob: 1.5, gamma: 0.85, threshold: 0.85, want: 0},
 		{name: "nan_prob_fail_closed", baseD: 20, prob: math.NaN(), gamma: 0.85, threshold: 0.85, want: 0},
 		{name: "pos_inf_prob_fail_closed", baseD: 20, prob: math.Inf(1), gamma: 0.85, threshold: 0.85, want: 0},
 		{name: "neg_inf_prob_fail_closed", baseD: 20, prob: math.Inf(-1), gamma: 0.85, threshold: 0.85, want: 0},
 		{name: "nan_baseD_fail_closed", baseD: math.NaN(), prob: 0.1, gamma: 0.85, threshold: 0.85, want: 0},
 		{name: "inf_baseD_fail_closed", baseD: math.Inf(1), prob: 0.1, gamma: 0.85, threshold: 0.85, want: 0},
 		{name: "negative_baseD", baseD: -10, prob: 0.1, gamma: 0.85, threshold: 0.85, want: 0},
-		{name: "nan_gamma_and_threshold_fallback", baseD: 30, prob: 0.5, gamma: math.NaN(), threshold: math.Inf(1), want: 17.25},
+		{name: "negative_gamma_fail_closed", baseD: 30, prob: 0.5, gamma: -0.1, threshold: 0.85, want: 0},
+		{name: "over_one_gamma_fail_closed", baseD: 30, prob: 0.5, gamma: 1.2, threshold: 0.85, want: 0},
+		{name: "nan_gamma_fail_closed", baseD: 30, prob: 0.5, gamma: math.NaN(), threshold: 0.85, want: 0},
+		{name: "inf_gamma_fail_closed", baseD: 30, prob: 0.5, gamma: math.Inf(1), threshold: 0.85, want: 0},
+		{name: "negative_threshold_fail_closed", baseD: 30, prob: 0.5, gamma: 0.85, threshold: -0.2, want: 0},
+		{name: "over_one_threshold_fail_closed", baseD: 30, prob: 0.5, gamma: 0.85, threshold: 1.5, want: 0},
+		{name: "inf_threshold_fail_closed", baseD: 30, prob: 0.5, gamma: 0.85, threshold: math.Inf(1), want: 0},
 	}
 
 	for _, tc := range cases {
 		got := ModulateDeduction(tc.baseD, tc.prob, tc.gamma, tc.threshold)
+		if math.IsNaN(got) || math.IsInf(got, 0) {
+			t.Fatalf("%s: non-finite result %v", tc.name, got)
+		}
+		if tc.baseD > 0 && !math.IsInf(tc.baseD, 0) && got > tc.baseD {
+			t.Fatalf("%s: result %v exceeded baseD %v", tc.name, got, tc.baseD)
+		}
 		if math.Abs(got-tc.want) > 1e-9 {
 			t.Errorf("%s: got %.6f, want %.6f", tc.name, got, tc.want)
 		}

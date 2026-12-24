@@ -2,7 +2,10 @@ package adaptive
 
 import (
 	"cmp"
+	"encoding/json"
+	"hash/fnv"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -63,12 +66,62 @@ func isValidFeedbackLabel(label telemetry.FeedbackLabel) bool {
 	}
 }
 
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func validFeedbackEvent(fb *telemetry.FeedbackEvent) bool {
+	if fb == nil || !isValidFeedbackLabel(fb.Label) {
+		return false
+	}
+	if !isFiniteFloat(fb.Confidence) || fb.Confidence < 0 {
+		return false
+	}
+	if fb.Features != nil && !isFiniteFloat(fb.Features.FeatureMissingRate) {
+		return false
+	}
+	if fb.Behavior != nil {
+		if !isFiniteFloat(fb.Behavior.DecayedR) || !isFiniteFloat(fb.Behavior.DriftSeverity) {
+			return false
+		}
+	}
+	return true
+}
+
+func validDecisionEvent(dec *telemetry.DecisionEvent) bool {
+	if dec == nil {
+		return false
+	}
+	if !isFiniteFloat(dec.RiskScore) || !isFiniteFloat(dec.Risk.FeatureMissingRate) {
+		return false
+	}
+	if dec.RiskBehavior != nil {
+		if !isFiniteFloat(dec.RiskBehavior.DecayedR) || !isFiniteFloat(dec.RiskBehavior.DriftSeverity) {
+			return false
+		}
+	}
+	return true
+}
+
+func isManualLiftCorrective(fb *telemetry.FeedbackEvent) bool {
+	token := strings.ToLower(strings.TrimSpace(fb.Outcome))
+	if token == "" {
+		token = strings.ToLower(strings.TrimSpace(fb.Reason))
+	}
+	switch token {
+	case "false_positive", "mistaken_ban", "operator_override":
+		return true
+	default:
+		return false
+	}
+}
+
 func classifyFeedbackSupervision(fb *telemetry.FeedbackEvent, fpLiftWeight float64) (feedbackSupervision, bool) {
-	if fb == nil {
+	if !validFeedbackEvent(fb) {
 		return feedbackSupervision{}, false
 	}
 	fpW := defaultFeedbackFalsePositiveWeight
-	if fpLiftWeight > 0 && !math.IsNaN(fpLiftWeight) && !math.IsInf(fpLiftWeight, 0) {
+	if fpLiftWeight > 0 && isFiniteFloat(fpLiftWeight) {
 		fpW = fpLiftWeight
 	}
 	outcome := strings.ToLower(strings.TrimSpace(fb.Outcome))
@@ -78,7 +131,7 @@ func classifyFeedbackSupervision(fb *telemetry.FeedbackEvent, fpLiftWeight float
 	case telemetry.FeedbackFalsePositive:
 		sup = feedbackSupervision{label: 0, weight: fpW, kind: RiskSampleExternalFalsePositive}
 	case telemetry.FeedbackManualLift:
-		if outcome == "policy" || outcome == "expiry" {
+		if !isManualLiftCorrective(fb) {
 			return feedbackSupervision{}, false
 		}
 		sup = feedbackSupervision{label: 0, weight: fpW, kind: RiskSampleExternalManualLift}
@@ -87,27 +140,30 @@ func classifyFeedbackSupervision(fb *telemetry.FeedbackEvent, fpLiftWeight float
 	case telemetry.FeedbackFalseNegative:
 		sup = feedbackSupervision{label: 1, weight: defaultFeedbackFalseNegativeWeight, kind: RiskSampleExternalFalseNegative}
 	case telemetry.FeedbackAttackerVerdict:
-		switch outcome {
-		case "", "malicious":
-			sup = feedbackSupervision{label: 1, weight: defaultFeedbackAttackerWeight, kind: RiskSampleExternalAttackerVerdict}
-		case "benign":
-			sup = feedbackSupervision{label: 0, weight: defaultFeedbackBenignVerdictWeight, kind: RiskSampleExternalAttackerVerdict}
-		default:
-			return feedbackSupervision{}, false
-		}
+		sup = classifyAttackerVerdict(outcome)
 	case telemetry.FeedbackChallengeOutcome:
 		sup = classifyChallengeSupervision(outcome)
-		if sup.weight <= 0 {
-			return feedbackSupervision{}, false
-		}
 	default:
 		return feedbackSupervision{}, false
 	}
-
-	if fb.Confidence > 0 && !math.IsNaN(fb.Confidence) && !math.IsInf(fb.Confidence, 0) {
+	if sup.weight <= 0 {
+		return feedbackSupervision{}, false
+	}
+	if fb.Confidence > 0 {
 		sup.weight *= min(fb.Confidence, 1.0)
 	}
 	return sup, sup.weight > 0
+}
+
+func classifyAttackerVerdict(outcome string) feedbackSupervision {
+	switch outcome {
+	case "", "malicious":
+		return feedbackSupervision{label: 1, weight: defaultFeedbackAttackerWeight, kind: RiskSampleExternalAttackerVerdict}
+	case "benign":
+		return feedbackSupervision{label: 0, weight: defaultFeedbackBenignVerdictWeight, kind: RiskSampleExternalAttackerVerdict}
+	default:
+		return feedbackSupervision{}
+	}
 }
 
 func classifyChallengeSupervision(outcome string) feedbackSupervision {
@@ -140,15 +196,89 @@ type fbDecisionRecord struct {
 	ev    *telemetry.DecisionEvent
 }
 
+func strongIDRank(kind string) int {
+	switch kind {
+	case "subject":
+		return 0
+	case "device":
+		return 1
+	case "session":
+		return 2
+	default:
+		return 3
+	}
+}
+
+type fbLinkLossEntry struct {
+	Index    int    `json:"i"`
+	Owner    string `json:"o"`
+	Hash     uint64 `json:"h,omitzero"`
+	Collided bool   `json:"c,omitzero"`
+	From     int64  `json:"f"`
+	Until    int64  `json:"u"`
+}
+
+type fbLinkLossIndex struct {
+	size  int
+	slots map[int][]fbLinkLossEntry
+}
+
+func decodeLinkLosses(losses train.RiskLinkLosses) *fbLinkLossIndex {
+	if !losses.HasActive() {
+		return nil
+	}
+	raw, err := json.Marshal(losses)
+	if err != nil {
+		return nil
+	}
+	var wire struct {
+		Size  int               `json:"n"`
+		Slots []fbLinkLossEntry `json:"s"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil || wire.Size <= 0 || len(wire.Slots) == 0 {
+		return nil
+	}
+	idx := &fbLinkLossIndex{
+		size:  wire.Size,
+		slots: make(map[int][]fbLinkLossEntry, len(wire.Slots)),
+	}
+	for _, e := range wire.Slots {
+		idx.slots[e.Index] = append(idx.slots[e.Index], e)
+	}
+	return idx
+}
+
+func (idx *fbLinkLossIndex) excludes(node string, now time.Time) bool {
+	if idx == nil || idx.size <= 0 {
+		return false
+	}
+	owner, _, _ := strings.Cut(node, "\x00")
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(node))
+	sum := h.Sum64()
+	for _, s := range idx.slots[int(sum%uint64(idx.size))] {
+		if s.Owner != owner || s.Until == 0 || (!s.Collided && s.Hash != sum) {
+			continue
+		}
+		if now.IsZero() || (s.From <= now.UnixNano() && now.UnixNano() <= s.Until) {
+			return true
+		}
+	}
+	return false
+}
+
 type fbEntityResolver struct {
-	parent map[string]string
-	best   map[string]string
+	parent     map[string]string
+	bestRank   map[string]int
+	bestLabel  map[string]string
+	incomplete map[string]bool
 }
 
 func newFBEntityResolver() *fbEntityResolver {
 	return &fbEntityResolver{
-		parent: make(map[string]string),
-		best:   make(map[string]string),
+		parent:    make(map[string]string),
+		bestRank:  make(map[string]int),
+		bestLabel: make(map[string]string),
 	}
 }
 
@@ -162,47 +292,77 @@ func (r *fbEntityResolver) find(k string) string {
 	return root
 }
 
-func (r *fbEntityResolver) observe(owner, deviceDigest string, refs []telemetry.DigestRef) {
-	primary := train.PrimaryRiskEntityKey(owner, deviceDigest, refs)
-	nodes := strongNodeKeys(owner, deviceDigest, refs)
-	if len(nodes) == 0 {
-		return
-	}
-	root := r.ensure(nodes[0], primary)
-	for _, n := range nodes[1:] {
-		other := r.ensure(n, primary)
-		if other == root {
-			continue
-		}
-		if r.best[other] < r.best[root] {
-			r.best[root] = r.best[other]
-		}
-		r.parent[other] = root
-	}
-}
-
-func (r *fbEntityResolver) ensure(node, label string) string {
+func (r *fbEntityResolver) ensure(node, label string, rank int) string {
 	if _, ok := r.parent[node]; !ok {
 		r.parent[node] = node
-		r.best[node] = label
+		r.bestRank[node] = rank
+		r.bestLabel[node] = label
 		return node
 	}
 	return r.find(node)
 }
 
-func (r *fbEntityResolver) resolve(owner string, refs []telemetry.DigestRef) string {
-	nodes := strongNodeKeys(owner, "", refs)
-	if len(nodes) > 0 {
-		root := r.find(nodes[0])
-		if best := r.best[root]; best != "" {
-			return best
-		}
+func (r *fbEntityResolver) observe(owner, deviceDigest string, refs []telemetry.DigestRef) {
+	labels, ranks := strongLabelsAndRanks(deviceDigest, refs)
+	if len(labels) == 0 {
+		return
 	}
-	return train.PrimaryRiskEntityKey(owner, "", refs)
+	root := r.ensure(owner+"\x00"+labels[0], labels[0], ranks[0])
+	for i := 1; i < len(labels); i++ {
+		other := r.ensure(owner+"\x00"+labels[i], labels[i], ranks[i])
+		if other == root {
+			continue
+		}
+		if r.bestRank[other] < r.bestRank[root] ||
+			(r.bestRank[other] == r.bestRank[root] && r.bestLabel[other] < r.bestLabel[root]) {
+			r.bestRank[root] = r.bestRank[other]
+			r.bestLabel[root] = r.bestLabel[other]
+		}
+		r.parent[other] = root
+	}
 }
 
-func strongNodeKeys(owner, deviceDigest string, refs []telemetry.DigestRef) []string {
-	out := make([]string, 0, len(refs)+1)
+func (r *fbEntityResolver) markIncomplete(losses train.RiskLinkLosses, now time.Time) {
+	idx := decodeLinkLosses(losses)
+	if idx == nil {
+		return
+	}
+	r.incomplete = make(map[string]bool)
+	for node := range r.parent {
+		if idx.excludes(node, now) {
+			r.incomplete[r.find(node)] = true
+		}
+	}
+}
+
+func (r *fbEntityResolver) resolve(owner, deviceDigest string, refs []telemetry.DigestRef) (string, bool) {
+	labels, _ := strongLabelsAndRanks(deviceDigest, refs)
+	if len(labels) > 0 {
+		root := r.find(owner + "\x00" + labels[0])
+		if best := r.bestLabel[root]; best != "" {
+			return owner + "\x00" + best, !r.incomplete[root]
+		}
+		return train.PrimaryRiskEntityKey(owner, deviceDigest, refs), true
+	}
+	return train.PrimaryRiskEntityKey(owner, deviceDigest, refs), true
+}
+
+func (r *fbEntityResolver) resolveNodeKey(existingKey string) (string, bool) {
+	if _, ok := r.parent[existingKey]; !ok {
+		return existingKey, true
+	}
+	owner, _, _ := strings.Cut(existingKey, "\x00")
+	root := r.find(existingKey)
+	best := r.bestLabel[root]
+	if best == "" {
+		return existingKey, !r.incomplete[root]
+	}
+	return owner + "\x00" + best, !r.incomplete[root]
+}
+
+func strongLabelsAndRanks(deviceDigest string, refs []telemetry.DigestRef) ([]string, []int) {
+	labels := make([]string, 0, len(refs)+1)
+	ranks := make([]int, 0, len(refs)+1)
 	seenDevice := false
 	for _, ref := range refs {
 		if ref.Kind == "" || ref.Digest == "" || ref.Kind == "ip" {
@@ -211,25 +371,31 @@ func strongNodeKeys(owner, deviceDigest string, refs []telemetry.DigestRef) []st
 		if ref.Kind == "device" && ref.Digest == deviceDigest {
 			seenDevice = true
 		}
-		out = append(out, owner+"\x00"+ref.Kind+":"+ref.Digest)
+		labels = append(labels, ref.Kind+":"+ref.Digest)
+		ranks = append(ranks, strongIDRank(ref.Kind))
 	}
 	if deviceDigest != "" && !seenDevice {
-		out = append(out, owner+"\x00device:"+deviceDigest)
+		labels = append(labels, "device:"+deviceDigest)
+		ranks = append(ranks, strongIDRank("device"))
 	}
-	return out
+	return labels, ranks
+}
+
+type feedbackContext struct {
+	resolver       *fbEntityResolver
+	decisions      []fbDecisionRecord
+	fbEvents       []telemetry.Event
+	refsByEventKey map[string][]telemetry.DigestRef
 }
 
 type feedbackMergeState struct {
-	ds            *train.RiskDataset
-	opts          train.RiskDatasetOptions
-	resolver      *fbEntityResolver
-	decisions     []fbDecisionRecord
-	triggerWin    time.Duration
-	posCutoff     time.Time
-	behaviors     map[string]infer.RiskBehaviorInput
-	posQuarantine map[string][]time.Time
-	entityCapIdxs map[string][]int
-	stats         externalFeedbackStats
+	ds         *train.RiskDataset
+	opts       train.RiskDatasetOptions
+	ctx        *feedbackContext
+	triggerWin time.Duration
+	posCutoff  time.Time
+	behaviors  map[string]infer.RiskBehaviorInput
+	stats      externalFeedbackStats
 }
 
 func mergeExternalFeedback(
@@ -253,28 +419,185 @@ func mergeExternalFeedback(
 		posCutoff = opts.ReferenceTime.Add(-opts.PositiveWindow)
 	}
 
-	resolver, decisions, fbEvents := indexFeedbackContext(events, opts)
-	st := &feedbackMergeState{
-		ds:            ds,
-		opts:          opts,
-		resolver:      resolver,
-		decisions:     decisions,
-		triggerWin:    triggerWin,
-		posCutoff:     posCutoff,
-		behaviors:     make(map[string]infer.RiskBehaviorInput),
-		posQuarantine: make(map[string][]time.Time),
-		entityCapIdxs: make(map[string][]int),
+	fbCtx := indexFeedbackContext(events, opts)
+	reconcileExistingSamples(ds, fbCtx)
+
+	posEntTimes, posIDTimes := collectPositiveFeedbackQuarantine(fbCtx, opts)
+	if len(posEntTimes) > 0 || len(posIDTimes) > 0 {
+		quarantineCleanSamples(ds, fbCtx.refsByEventKey, posEntTimes, posIDTimes, quarantineWin)
 	}
-	for _, ev := range fbEvents {
+
+	st := &feedbackMergeState{
+		ds:         ds,
+		opts:       opts,
+		ctx:        fbCtx,
+		triggerWin: triggerWin,
+		posCutoff:  posCutoff,
+		behaviors:  make(map[string]infer.RiskBehaviorInput),
+	}
+	for _, ev := range fbCtx.fbEvents {
 		st.appendEvent(ev)
 	}
-	if len(st.posQuarantine) > 0 {
-		quarantineCleanSamples(ds, st.posQuarantine, quarantineWin)
-	}
-	if opts.MaxEntityCleanWeight > 0 && len(st.entityCapIdxs) > 0 {
-		capExternalNegativeWeight(ds, st.entityCapIdxs, opts.MaxEntityCleanWeight)
+	if opts.MaxEntityCleanWeight > 0 {
+		capEntitySampleWeights(ds, opts.MaxEntityCleanWeight)
 	}
 	return st.stats, st.behaviors
+}
+
+func indexFeedbackContext(events []telemetry.Event, opts train.RiskDatasetOptions) *feedbackContext {
+	ordered := canonicalOrderEvents(events, opts.ReferenceTime)
+	var linkCutoff time.Time
+	if !opts.ReferenceTime.IsZero() && opts.EntityLinkWindow > 0 {
+		linkCutoff = opts.ReferenceTime.Add(-opts.EntityLinkWindow)
+	}
+	ctx := &feedbackContext{
+		resolver:       newFBEntityResolver(),
+		refsByEventKey: make(map[string][]telemetry.DigestRef),
+	}
+	for _, link := range opts.EntityLinks {
+		if !opts.ReferenceTime.IsZero() && !link.Time.IsZero() && link.Time.After(opts.ReferenceTime) {
+			continue
+		}
+		last := cmp.Or(link.LastSeen, link.Time)
+		if !linkCutoff.IsZero() && !last.IsZero() && last.Before(linkCutoff) {
+			continue
+		}
+		ctx.resolver.observe(link.Owner, "", link.Identifiers)
+	}
+	for _, item := range ordered {
+		observeFeedbackContextEvent(ctx, item.ev, item.key, linkCutoff)
+	}
+	ctx.resolver.markIncomplete(opts.LinkLosses, opts.ReferenceTime)
+	return ctx
+}
+
+type keyedTelemetryEvent struct {
+	ev  telemetry.Event
+	key string
+}
+
+func canonicalOrderEvents(events []telemetry.Event, refTime time.Time) []keyedTelemetryEvent {
+	seen := make(map[string]struct{}, len(events))
+	out := make([]keyedTelemetryEvent, 0, len(events))
+	for _, ev := range events {
+		if !refTime.IsZero() && !ev.Time.IsZero() && ev.Time.After(refTime) {
+			continue
+		}
+		key := telemetry.EventKey(ev)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, keyedTelemetryEvent{ev: ev, key: key})
+	}
+	slices.SortFunc(out, func(a, b keyedTelemetryEvent) int {
+		if c := a.ev.Time.Compare(b.ev.Time); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key, b.key)
+	})
+	return out
+}
+
+func observeFeedbackContextEvent(ctx *feedbackContext, ev telemetry.Event, key string, linkCutoff time.Time) {
+	inLinkWin := linkCutoff.IsZero() || ev.Time.IsZero() || !ev.Time.Before(linkCutoff)
+	switch ev.Kind {
+	case telemetry.KindDecision:
+		if !validDecisionEvent(ev.Decision) {
+			return
+		}
+		refs := decisionTriggerRefs(ev.Decision)
+		ctx.refsByEventKey[key] = refs
+		if inLinkWin {
+			ctx.resolver.observe(ev.Owner, ev.Decision.DeviceDigest, refs)
+		}
+		ctx.decisions = append(ctx.decisions, fbDecisionRecord{
+			owner: ev.Owner, key: key, ts: ev.Time, refs: refs, ev: ev.Decision,
+		})
+	case telemetry.KindBan:
+		if ev.Ban == nil {
+			return
+		}
+		ctx.refsByEventKey[key] = ev.Ban.Identifiers
+		if inLinkWin {
+			ctx.resolver.observe(ev.Owner, "", ev.Ban.Identifiers)
+		}
+	case telemetry.KindFeedback:
+		if !validFeedbackEvent(ev.Feedback) {
+			return
+		}
+		owner := cmp.Or(ev.Owner, ev.Feedback.Scope)
+		if inLinkWin && len(ev.Feedback.Identifiers) > 0 {
+			ctx.resolver.observe(owner, "", ev.Feedback.Identifiers)
+		}
+		ctx.fbEvents = append(ctx.fbEvents, ev)
+	}
+}
+
+func reconcileExistingSamples(ds *train.RiskDataset, ctx *feedbackContext) {
+	kept := ds.Samples[:0]
+	for _, s := range ds.Samples {
+		entKey, complete := resolveSampleEntity(ctx, s)
+		if !complete {
+			dropTaintedSample(ds, s)
+			continue
+		}
+		s.EntityKey = entKey
+		kept = append(kept, s)
+	}
+	ds.Samples = kept
+}
+
+func resolveSampleEntity(ctx *feedbackContext, s train.RiskSample) (string, bool) {
+	if refs := ctx.refsByEventKey[s.EventKey]; len(refs) > 0 {
+		return ctx.resolver.resolve(s.Owner, "", refs)
+	}
+	if s.TriggerEventKey != "" {
+		if refs := ctx.refsByEventKey[s.TriggerEventKey]; len(refs) > 0 {
+			return ctx.resolver.resolve(s.Owner, "", refs)
+		}
+	}
+	return ctx.resolver.resolveNodeKey(s.EntityKey)
+}
+
+func dropTaintedSample(ds *train.RiskDataset, s train.RiskSample) {
+	if s.Label >= 0.5 {
+		ds.Positives--
+		ds.LossTaintedBans++
+		return
+	}
+	ds.Negatives--
+	if s.Kind == train.RiskSampleCleanDecision {
+		ds.LossTaintedDecisions++
+	} else {
+		ds.LossTaintedBans++
+	}
+}
+
+func collectPositiveFeedbackQuarantine(
+	ctx *feedbackContext,
+	opts train.RiskDatasetOptions,
+) (map[string][]time.Time, map[string][]time.Time) {
+	byEntity := make(map[string][]time.Time)
+	byID := make(map[string][]time.Time)
+	for _, ev := range ctx.fbEvents {
+		fb := ev.Feedback
+		sup, ok := classifyFeedbackSupervision(fb, opts.FalsePositiveLiftWeight)
+		if !ok || sup.label < 0.5 {
+			continue
+		}
+		owner := cmp.Or(ev.Owner, fb.Scope)
+		entKey, _ := resolveFeedbackEntityKey(ctx.resolver, owner, fb.EntityID, fb.Identifiers)
+		byEntity[entKey] = append(byEntity[entKey], ev.Time)
+		for _, ref := range fb.Identifiers {
+			if ref.Kind == "" || ref.Digest == "" {
+				continue
+			}
+			idKey := owner + "\x00" + ref.Kind + "\x00" + ref.Digest
+			byID[idKey] = append(byID[idKey], ev.Time)
+		}
+	}
+	return byEntity, byID
 }
 
 func (st *feedbackMergeState) appendEvent(ev telemetry.Event) {
@@ -290,14 +613,21 @@ func (st *feedbackMergeState) appendEvent(ev telemetry.Event) {
 	if !ok {
 		return
 	}
-	feats, beh, trigKey, matchedRefs, paired := resolveFeedbackFeatures(owner, ev.Time, fb, st.decisions, st.triggerWin)
+	feats, beh, trigKey, matchedRefs, paired, tainted := resolveFeedbackFeatures(owner, ev.Time, fb, st.ctx.decisions, st.triggerWin, st.opts)
+	if tainted {
+		st.ds.LossTaintedBans++
+		return
+	}
 	if !paired {
 		st.stats.unpaired++
 		return
 	}
+	entKey, complete := resolveFeedbackEntityKey(st.ctx.resolver, owner, fb.EntityID, matchedRefs)
+	if !complete {
+		st.ds.LossTaintedBans++
+		return
+	}
 	evKey := telemetry.EventKey(ev)
-	entKey := resolveFeedbackEntityKey(st.resolver, owner, fb.EntityID, matchedRefs)
-	sampleIdx := len(st.ds.Samples)
 	st.ds.Samples = append(st.ds.Samples, train.RiskSample{
 		Owner:           owner,
 		EntityKey:       entKey,
@@ -318,58 +648,10 @@ func (st *feedbackMergeState) appendEvent(ev telemetry.Event) {
 	if sup.label >= 0.5 {
 		st.ds.Positives++
 		st.stats.positives++
-		st.posQuarantine[entKey] = append(st.posQuarantine[entKey], ev.Time)
 		return
 	}
 	st.ds.Negatives++
 	st.stats.negatives++
-	st.entityCapIdxs[entKey] = append(st.entityCapIdxs[entKey], sampleIdx)
-}
-
-func indexFeedbackContext(
-	events []telemetry.Event,
-	opts train.RiskDatasetOptions,
-) (*fbEntityResolver, []fbDecisionRecord, []telemetry.Event) {
-	resolver := newFBEntityResolver()
-	for _, link := range opts.EntityLinks {
-		resolver.observe(link.Owner, "", link.Identifiers)
-	}
-	seen := make(map[string]struct{}, len(events))
-	var decisions []fbDecisionRecord
-	var fbEvents []telemetry.Event
-	for _, ev := range events {
-		if !opts.ReferenceTime.IsZero() && !ev.Time.IsZero() && ev.Time.After(opts.ReferenceTime) {
-			continue
-		}
-		key := telemetry.EventKey(ev)
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		switch ev.Kind {
-		case telemetry.KindDecision:
-			if ev.Decision == nil {
-				continue
-			}
-			refs := decisionTriggerRefs(ev.Decision)
-			resolver.observe(ev.Owner, ev.Decision.DeviceDigest, refs)
-			decisions = append(decisions, fbDecisionRecord{
-				owner: ev.Owner, key: key, ts: ev.Time, refs: refs, ev: ev.Decision,
-			})
-		case telemetry.KindBan:
-			if ev.Ban != nil {
-				resolver.observe(ev.Owner, "", ev.Ban.Identifiers)
-			}
-		case telemetry.KindFeedback:
-			if ev.Feedback == nil {
-				continue
-			}
-			owner := cmp.Or(ev.Owner, ev.Feedback.Scope)
-			resolver.observe(owner, "", ev.Feedback.Identifiers)
-			fbEvents = append(fbEvents, ev)
-		}
-	}
-	return resolver, decisions, fbEvents
 }
 
 func resolveFeedbackFeatures(
@@ -378,12 +660,16 @@ func resolveFeedbackFeatures(
 	fb *telemetry.FeedbackEvent,
 	decisions []fbDecisionRecord,
 	triggerWin time.Duration,
-) (telemetry.RiskFeatures, *telemetry.RiskBehaviorFeatures, string, []telemetry.DigestRef, bool) {
+	opts train.RiskDatasetOptions,
+) (telemetry.RiskFeatures, *telemetry.RiskBehaviorFeatures, string, []telemetry.DigestRef, bool, bool) {
 	if fb.Features != nil {
-		return *fb.Features, fb.Behavior, "", fb.Identifiers, true
+		return *fb.Features, fb.Behavior, "", fb.Identifiers, true, false
 	}
 	if len(fb.Identifiers) == 0 {
-		return telemetry.RiskFeatures{}, nil, "", nil, false
+		return telemetry.RiskFeatures{}, nil, "", nil, false, false
+	}
+	if overlapsCandidateLoss(owner, fb.Identifiers, ts.Add(-triggerWin), ts, opts) {
+		return telemetry.RiskFeatures{}, nil, "", nil, false, true
 	}
 	bestIdx := -1
 	for i := range decisions {
@@ -399,30 +685,74 @@ func resolveFeedbackFeatures(
 		}
 	}
 	if bestIdx < 0 {
-		return telemetry.RiskFeatures{}, nil, "", nil, false
+		return telemetry.RiskFeatures{}, nil, "", nil, false, false
 	}
 	d := &decisions[bestIdx]
 	beh := fb.Behavior
 	if beh == nil {
 		beh = d.ev.RiskBehavior
 	}
-	return d.ev.Risk, beh, d.key, d.refs, true
+	return d.ev.Risk, beh, d.key, d.refs, true, false
 }
 
-func resolveFeedbackEntityKey(r *fbEntityResolver, owner, entityID string, refs []telemetry.DigestRef) string {
+func overlapsCandidateLoss(
+	owner string,
+	refs []telemetry.DigestRef,
+	start, end time.Time,
+	opts train.RiskDatasetOptions,
+) bool {
+	if start.IsZero() || end.IsZero() {
+		return false
+	}
+	if overlapsTimeRanges(start, end, opts.FeedbackLosses) || overlapsTimeRanges(start, end, opts.TriggerLosses) {
+		return true
+	}
+	if len(opts.ScopedCandidateLosses) == 0 {
+		return false
+	}
+	if overlapsTimeRanges(start, end, opts.ScopedCandidateLosses[owner+"\x00*\x00*"]) {
+		return true
+	}
+	for _, r := range refs {
+		if r.Linked || r.Kind == "" || r.Digest == "" {
+			continue
+		}
+		if overlapsTimeRanges(start, end, opts.ScopedCandidateLosses[owner+"\x00"+r.Kind+"\x00"+r.Digest]) {
+			return true
+		}
+	}
+	return false
+}
+
+func overlapsTimeRanges(start, end time.Time, spans []telemetry.TimeRange) bool {
+	for _, sp := range spans {
+		if sp.Overlaps(start, end) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveFeedbackEntityKey(r *fbEntityResolver, owner, entityID string, refs []telemetry.DigestRef) (string, bool) {
 	if len(refs) > 0 {
-		return r.resolve(owner, refs)
+		return r.resolve(owner, "", refs)
 	}
 	if entityID != "" {
-		return owner + "\x00entity:" + entityID
+		return owner + "\x00entity:" + entityID, true
 	}
-	return owner + "\x00anon"
+	return owner + "\x00anon", true
 }
 
-func quarantineCleanSamples(ds *train.RiskDataset, posTimes map[string][]time.Time, win time.Duration) {
+func quarantineCleanSamples(
+	ds *train.RiskDataset,
+	refsByEventKey map[string][]telemetry.DigestRef,
+	posEntTimes map[string][]time.Time,
+	posIDTimes map[string][]time.Time,
+	win time.Duration,
+) {
 	kept := ds.Samples[:0]
 	for _, s := range ds.Samples {
-		if s.Kind == train.RiskSampleCleanDecision && withinAnyWindow(s.Time, posTimes[s.EntityKey], win) {
+		if s.Kind == train.RiskSampleCleanDecision && isCleanSampleQuarantined(s, refsByEventKey[s.EventKey], posEntTimes, posIDTimes, win) {
 			ds.Negatives--
 			ds.QuarantinedDecisions++
 			continue
@@ -430,6 +760,27 @@ func quarantineCleanSamples(ds *train.RiskDataset, posTimes map[string][]time.Ti
 		kept = append(kept, s)
 	}
 	ds.Samples = kept
+}
+
+func isCleanSampleQuarantined(
+	s train.RiskSample,
+	refs []telemetry.DigestRef,
+	posEntTimes map[string][]time.Time,
+	posIDTimes map[string][]time.Time,
+	win time.Duration,
+) bool {
+	if withinAnyWindow(s.Time, posEntTimes[s.EntityKey], win) {
+		return true
+	}
+	for _, r := range refs {
+		if r.Kind == "" || r.Digest == "" {
+			continue
+		}
+		if withinAnyWindow(s.Time, posIDTimes[s.Owner+"\x00"+r.Kind+"\x00"+r.Digest], win) {
+			return true
+		}
+	}
+	return false
 }
 
 func withinAnyWindow(ts time.Time, times []time.Time, win time.Duration) bool {
@@ -445,22 +796,35 @@ func withinAnyWindow(ts time.Time, times []time.Time, win time.Duration) bool {
 	return false
 }
 
-func capExternalNegativeWeight(ds *train.RiskDataset, byEntity map[string][]int, maxW float64) {
-	for _, idxs := range byEntity {
+func capEntitySampleWeights(ds *train.RiskDataset, maxW float64) {
+	if ds == nil || maxW <= 0 || !isFiniteFloat(maxW) {
+		return
+	}
+	posByEnt := make(map[string][]int)
+	negByEnt := make(map[string][]int)
+	for i, s := range ds.Samples {
+		if s.Label >= 0.5 {
+			posByEnt[s.EntityKey] = append(posByEnt[s.EntityKey], i)
+		} else {
+			negByEnt[s.EntityKey] = append(negByEnt[s.EntityKey], i)
+		}
+	}
+	scaleEntityWeightGroups(ds, posByEnt, maxW)
+	scaleEntityWeightGroups(ds, negByEnt, maxW)
+}
+
+func scaleEntityWeightGroups(ds *train.RiskDataset, groups map[string][]int, maxW float64) {
+	for _, idxs := range groups {
 		var total float64
 		for _, idx := range idxs {
-			if idx < len(ds.Samples) {
-				total += ds.Samples[idx].Weight
-			}
+			total += ds.Samples[idx].Weight
 		}
 		if total <= maxW || total <= 0 {
 			continue
 		}
 		scale := maxW / total
 		for _, idx := range idxs {
-			if idx < len(ds.Samples) {
-				ds.Samples[idx].Weight *= scale
-			}
+			ds.Samples[idx].Weight *= scale
 		}
 	}
 }

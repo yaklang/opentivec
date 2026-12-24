@@ -264,9 +264,6 @@ func New(cfg Config) (*Learner, error) {
 	if cfg.RiskFeatureSpace != "" && cfg.RiskFeatureSpace != infer.RiskFeatureSpaceV1 && cfg.RiskFeatureSpace != infer.RiskFeatureSpaceV2 {
 		return nil, errors.New("adaptive: unsupported risk feature space")
 	}
-	if cfg.BaseRisk != nil && cfg.RiskFeatureSpace != "" && cfg.BaseRisk.FeatureSpace() != cfg.RiskFeatureSpace {
-		return nil, errors.New("adaptive: BaseRisk feature space conflicts with RiskFeatureSpace")
-	}
 	nc := normalizeConfig(nil, cfg)
 
 	coldMatcher, err := infer.NewMatcher(infer.MatcherModel{
@@ -342,9 +339,7 @@ func Attach(engine *opentivec.Engine, cfg Config) (*Learner, error) {
 		cfg.BaseMatcher = snap.Matcher
 	}
 	if cfg.BaseRisk == nil && snap.RiskScorer != nil && !blocked[snap.RiskDigest] {
-		if cfg.RiskFeatureSpace == "" || snap.RiskScorer.FeatureSpace() == cfg.RiskFeatureSpace {
-			cfg.BaseRisk = snap.RiskScorer
-		}
+		cfg.BaseRisk = snap.RiskScorer
 	}
 
 	l, err := New(cfg)
