@@ -2,6 +2,7 @@ package opentivec
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"maps"
 	"net/http"
@@ -454,7 +455,15 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	}
 	e.resolveRequestEntity(ctx, r, owner, tenant, deviceID, subject, ip, ids, sharedReason != "", now, &dec)
 
-	hits, releasedMs, err := e.store.LookupBans(ctx, r.Host, tenant, ids, now)
+	// An ordinary request can be the only evidence that the original
+	// credential is still in use. Observe it even when no ban matches.
+	twin := hasClaims && e.isTwinCopy(ctx, owner, claims, now)
+	lookupIDs := ids
+	if twin {
+		// The replacement's own bans also apply to the credential it replaces.
+		lookupIDs = append(slices.Clone(ids), e.deviceIdentifier(e.twinDeviceID(claims)))
+	}
+	hits, releasedMs, err := e.store.LookupBans(ctx, r.Host, tenant, lookupIDs, now)
 	if err != nil {
 		return dec, err
 	}
@@ -472,9 +481,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 			}
 		}
 	}
-	// An ordinary request can be the only evidence that the original
-	// credential is still in use. Observe it even when no ban matched.
-	if hasClaims && e.isTwinCopy(ctx, owner, claims, now) {
+	if twin {
 		if _, next := e.splitTwin(w, r, claims, now); next.DeviceID != "" {
 			dec.TwinSplit = true
 			dec.DeviceID = next.DeviceID
@@ -1123,13 +1130,24 @@ func (e *Engine) isTwinCopy(ctx context.Context, owner string, claims DeviceToke
 	return err == nil && twin
 }
 
+// twinDeviceID derives the device ID that replaces a twinned credential, so every use of
+// that credential, on any replica, resolves to the same replacement.
+func (e *Engine) twinDeviceID(claims DeviceTokenClaims) string {
+	return hex.EncodeToString(signTokenPayload(e.secret, "twin-split", claims.DeviceID+"|"+claims.TokenID))
+}
+
 func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldClaims DeviceTokenClaims, now time.Time) (string, DeviceTokenClaims) {
 	ctx := r.Context()
 	owner := Owner(r.Host, e.tenant(r))
-	nextID := NewDeviceID()
+	nextID := e.twinDeviceID(oldClaims)
 	from := e.deviceIdentifier(oldClaims.DeviceID)
 	to := e.deviceIdentifier(nextID)
-	if err := e.store.InheritBan(ctx, r.Host, e.tenant(r), from, to, now); err != nil {
+	// InheritBan would displace a ban the replacement already has.
+	hits, _, err := e.store.LookupBans(ctx, r.Host, e.tenant(r), []Identifier{to}, now)
+	if err == nil && len(hits) == 0 {
+		err = e.store.InheritBan(ctx, r.Host, e.tenant(r), from, to, now)
+	}
+	if err != nil {
 		// An unbanned replacement would let a banned twin escape; keep the old credential.
 		return "", DeviceTokenClaims{}
 	}
