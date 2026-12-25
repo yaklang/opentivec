@@ -1586,3 +1586,120 @@ func testDeviceRisk(t *testing.T, s opentivec.DeviceRiskStore, fp opentivec.Stor
 		t.Fatalf("unknown device: %+v, %v", got, err)
 	}
 }
+
+func TestConcurrentPutBanCreatesOneEntity(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			for range 30 {
+				testConcurrentCreate(t, tagged)
+			}
+		})
+	}
+}
+
+// readBarrier holds each client's first pipeline, the pointer lookup, until every client has
+// finished its own.
+type readBarrier struct {
+	once    sync.Once
+	pending *sync.WaitGroup
+}
+
+func (b *readBarrier) DialHook(next goredis.DialHook) goredis.DialHook          { return next }
+func (b *readBarrier) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook { return next }
+func (b *readBarrier) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		err := next(ctx, cmds)
+		if len(cmds) > 0 && cmds[0].Name() == "get" {
+			b.once.Do(func() {
+				b.pending.Done()
+				b.pending.Wait()
+			})
+		}
+		return err
+	}
+}
+
+func testConcurrentCreate(t *testing.T, tagged bool) {
+	t.Helper()
+	ctx := t.Context()
+	opts := []redis.Option{redis.WithClusterHashTags(tagged), redis.WithTimeout(10 * time.Second)}
+	s, mr := newTestStore(t, opts...)
+	now := time.Unix(1_800_000_000, 0)
+	ban := opentivec.Ban{Host: "example.com"}
+	shared := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "shared", TTLMs: 60_000}
+
+	const callers = 8
+	entities := make([]string, callers)
+	errs := make([]error, callers)
+	var wg, pending sync.WaitGroup
+	pending.Add(callers)
+	for i := range callers {
+		client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+		defer func() { _ = client.Close() }()
+		client.AddHook(&readBarrier{pending: &pending})
+		caller := redis.New(client, opts...)
+		wg.Go(func() {
+			own := opentivec.Identifier{Kind: opentivec.KindSession, Digest: fmt.Sprint(i), TTLMs: 60_000}
+			entities[i], errs[i] = caller.PutBan(ctx, ban, []opentivec.Identifier{own, shared}, now)
+		})
+	}
+	wg.Wait()
+
+	if err := errors.Join(errs...); err != nil {
+		t.Fatalf("PutBan: %v", err)
+	}
+	if got := slices.Compact(slices.Sorted(slices.Values(entities))); len(got) != 1 {
+		t.Fatalf("callers got different entities: %v", got)
+	}
+	recs, err := s.ListBans(ctx, ban.Scope(), now)
+	if err != nil || len(recs) != 1 || recs[0].Level != 1 || len(recs[0].Identifiers) != callers+1 {
+		t.Fatalf("expected one level-1 entity with every identifier, got %+v, err=%v", recs, err)
+	}
+	if count, err := mr.Get(s.HistoryKey(ban.Scope(), shared)); err != nil || count != "1" {
+		t.Fatalf("one ban counted %q times, err=%v", count, err)
+	}
+	stored := 0
+	for _, key := range mr.Keys() {
+		if strings.HasPrefix(key, "otv:ban:e:") {
+			stored++
+		}
+	}
+	if stored != 1 {
+		t.Fatalf("expected one stored entity, got %d", stored)
+	}
+}
+
+func TestLateGraceKeySuppressesNewEntity(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			opt := redis.WithClusterHashTags(tagged)
+			s, mr := newTestStore(t, opt)
+			now := time.Unix(1_800_000_000, 0)
+			ban := opentivec.Ban{Host: "example.com", GraceKey: "grace"}
+			dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+			// A pointer to a missing entity makes PutBan read it before creating a new one.
+			if err := mr.Set(s.IDKey(ban.Scope(), dev), "missing"); err != nil {
+				t.Fatal(err)
+			}
+			client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			other := redis.New(interleavedRead{client, func() { _ = mr.Set(ban.GraceKey, "1") }}, opt)
+			if id, err := other.PutBan(ctx, ban, []opentivec.Identifier{dev}, now); err != nil || id != "" {
+				t.Fatalf("late grace must suppress the ban: id=%q err=%v", id, err)
+			}
+			if mr.Exists(s.HistoryKey(ban.Scope(), dev)) || mr.Exists(s.IndexKey(ban.Scope())) {
+				t.Fatal("a suppressed ban left history or an index entry behind")
+			}
+
+			mr.Del(ban.GraceKey)
+			id, err := s.PutBan(ctx, ban, []opentivec.Identifier{dev}, now)
+			if err != nil || id == "" {
+				t.Fatalf("PutBan over a stale pointer: id=%q err=%v", id, err)
+			}
+			if hits, _, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{dev}, now); err != nil || len(hits) != 1 || hits[0].Entity != id {
+				t.Fatalf("expected the new entity, got %+v, err=%v", hits, err)
+			}
+		})
+	}
+}
