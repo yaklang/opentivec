@@ -225,3 +225,90 @@ func TestBannedSubjectHistoryVetoesTrust(t *testing.T) {
 		t.Fatalf("trust = %+v, want recent_ban_history veto for subject banned within 7 days", dec.Trust)
 	}
 }
+
+type recoveryFailStore struct {
+	*memory.Store
+	failing string
+}
+
+func (s *recoveryFailStore) fail(op string) error {
+	if s.failing == op {
+		return errors.New(op + " unavailable")
+	}
+	return nil
+}
+
+func (s *recoveryFailStore) Linked(ctx context.Context, owner string, ids []opentivec.Identifier, spreads map[string][]string, now time.Time) ([]opentivec.Identifier, error) {
+	if err := s.fail("Linked"); err != nil {
+		return nil, err
+	}
+	return s.Store.Linked(ctx, owner, ids, spreads, now)
+}
+
+func (s *recoveryFailStore) RecoverFingerprint(ctx context.Context, owner string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (opentivec.RecoverMatch, error) {
+	if err := s.fail("RecoverFingerprint"); err != nil {
+		return opentivec.RecoverMatch{}, err
+	}
+	return s.Store.RecoverFingerprint(ctx, owner, features, network, accountDevices, matcher, now)
+}
+
+func (s *recoveryFailStore) Flagged(ctx context.Context, host, tenant string, id opentivec.Identifier, now time.Time) (bool, error) {
+	if err := s.fail("Flagged"); err != nil {
+		return false, err
+	}
+	return s.Store.Flagged(ctx, host, tenant, id, now)
+}
+
+func TestRecoveryLookupErrorIssuesNoIdentity(t *testing.T) {
+	const otherNetwork = "198.51.100.7:1234"
+	for _, tc := range []struct{ failing, user, remoteAddr string }{
+		{"RecoverFingerprint", "", ""},
+		{"Flagged", "", ""},
+		{"Linked", "alice", otherNetwork},
+	} {
+		t.Run(tc.failing, func(t *testing.T) {
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			st := &recoveryFailStore{Store: memory.New()}
+			eng := newHardeningEngine(t, st, &now, nil)
+
+			req := hardeningRequest(tc.user, nil)
+			feats := reportFeatures(t, eng, req, "banned-machine", nil)
+			recA := httptest.NewRecorder()
+			_, claimsA, source, _, err := eng.ProcessFingerReport(recA, req, "", feats)
+			if err != nil || source != opentivec.SourceFresh {
+				t.Fatalf("initial report: source=%q err=%v", source, err)
+			}
+			// Evaluate links the device to the account when there is one.
+			if _, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest(tc.user, deviceCookie(recA))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := eng.BanVisitor(context.Background(), hardeningRequest(tc.user, deviceCookie(recA)), "test", "abuse", time.Hour); err != nil {
+				t.Fatal(err)
+			}
+
+			returning := func() *http.Request {
+				r := hardeningRequest(tc.user, nil)
+				if tc.remoteAddr != "" {
+					r.RemoteAddr = tc.remoteAddr
+				}
+				return r
+			}
+			now = now.Add(time.Second)
+			st.failing = tc.failing
+			rec := httptest.NewRecorder()
+			token, claims, source, _, err := eng.ProcessFingerReport(rec, returning(), "", feats)
+			if err != nil || source != opentivec.SourceRecoverDenied {
+				t.Fatalf("failed lookup: source=%q err=%v, want %q", source, err, opentivec.SourceRecoverDenied)
+			}
+			if token != "" || claims.DeviceID != "" || deviceCookie(rec) != nil {
+				t.Fatalf("failed lookup issued identity %q", claims.DeviceID)
+			}
+
+			st.failing = ""
+			_, claims, source, _, err = eng.ProcessFingerReport(httptest.NewRecorder(), returning(), "", feats)
+			if err != nil || source != opentivec.SourceRecover || claims.DeviceID != claimsA.DeviceID {
+				t.Fatalf("after store recovery: source=%q device=%q err=%v, want device %q recovered", source, claims.DeviceID, err, claimsA.DeviceID)
+			}
+		})
+	}
+}

@@ -26,7 +26,8 @@ const (
 	SourceFresh     = "fresh"
 	SourceTwinSplit = "twin_split"
 	// SourceRecoverDenied reports that a flagged device was matched but its recovery
-	// credential could not be registered; no identity is issued so the ban history holds.
+	// credential could not be registered, or that the recovery lookup itself failed;
+	// no identity is issued so the ban history holds.
 	SourceRecoverDenied = "recover_denied"
 )
 
@@ -718,7 +719,12 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 	}
 
 	fpMatcher := e.fpProfileMatcher(snap)
-	if match := e.recoverDeviceMatch(ctx, r, owner, features, fpMatcher, now); len(match.ID) == deviceIDHexLen {
+	match, err := e.recoverDeviceMatch(ctx, r, owner, features, fpMatcher, now)
+	if err != nil {
+		// A failed lookup cannot rule out a flagged device.
+		return "", DeviceTokenClaims{}, SourceRecoverDenied
+	}
+	if len(match.ID) == deviceIDHexLen {
 		// Seal first but do not expose the recovered credential until the
 		// store can isolate its observations from the confirmed baseline.
 		tok, sealed := e.issueDeviceClaims(nil, r, DeviceTokenClaims{
@@ -1360,18 +1366,21 @@ func (e *Engine) issueDeviceClaims(w http.ResponseWriter, r *http.Request, claim
 	return token, sealed
 }
 
-func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner string, features fingerprint.Features, fpMatcher fingerprint.Matcher, now time.Time) RecoverMatch {
+func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner string, features fingerprint.Features, fpMatcher fingerprint.Matcher, now time.Time) (RecoverMatch, error) {
 	if len(features) == 0 {
-		return RecoverMatch{}
+		return RecoverMatch{}, nil
 	}
-	var accountDevices []string
+	var (
+		accountDevices []string
+		linkErr        error
+	)
 	if subject := e.subject(r); subject != "" {
 		subjID := Identifier{Kind: KindSubject, Digest: IdentityDigest(e.secret, KindSubject, subject)}
-		if linked, err := e.store.Linked(ctx, owner, []Identifier{subjID}, e.spreadPolicy.Edges, now); err == nil {
-			for _, id := range linked {
-				if id.Kind == KindDevice {
-					accountDevices = append(accountDevices, id.Digest)
-				}
+		var linked []Identifier
+		linked, linkErr = e.store.Linked(ctx, owner, []Identifier{subjID}, e.spreadPolicy.Edges, now)
+		for _, id := range linked {
+			if id.Kind == KindDevice {
+				accountDevices = append(accountDevices, id.Digest)
 			}
 		}
 	}
@@ -1380,16 +1389,20 @@ func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner 
 		network = RecoveryNetwork(ip)
 	}
 	match, err := e.store.RecoverFingerprint(ctx, owner, features, network, accountDevices, fpMatcher, now)
-	if err != nil || len(match.ID) != deviceIDHexLen {
-		return RecoverMatch{}
+	if err != nil {
+		return RecoverMatch{}, err
+	}
+	if len(match.ID) != deviceIDHexLen {
+		// Without the account's devices, "no match" is inconclusive.
+		return RecoverMatch{}, linkErr
 	}
 	if !match.Account {
 		flagged, err := e.store.Flagged(ctx, r.Host, e.tenant(r), Identifier{Kind: KindDevice, Digest: match.Device}, now)
 		if err != nil || !flagged {
-			return RecoverMatch{}
+			return RecoverMatch{}, err
 		}
 	}
-	return match
+	return match, nil
 }
 
 func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Identifier, issued time.Time, sharedReason string, now time.Time) {
