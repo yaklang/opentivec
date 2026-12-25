@@ -106,6 +106,8 @@ store := redisstore.New(rdb)
 
 The Redis module requires Go 1.26. Credential registration and twin detection use a single-key Lua script. Allow `EVALSHA` and `EVAL` for the application's Redis account. New per-credential records use `dev:probation:` keys. Old device-only `dev:rec:` records expire under their existing TTL and do not carry over. Upgrade the engine and store together.
 
+The Redis store also shares the client stack baselines behind `identity_drift` under `ident:base:` keys, so every instance judges an account or device by the same baseline, including after a restart. They expire after `Config.Resolver.Window` (default 30 minutes) without requests. With a store that does not implement `IdentityBaselineStore`, or while Redis cannot serve a baseline, each engine uses the baselines in its own memory.
+
 ## Architecture & Security Model
 
 ### Identifier Hierarchy & Ban Lifecycle

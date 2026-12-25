@@ -968,7 +968,15 @@ func (e *Engine) resolveRequestEntity(ctx context.Context, r *http.Request, owne
 		}
 	}
 
-	res := e.resolver.Resolve(owner, ip, sharedIP, strongID, profile, now)
+	var res ResolvedEntity
+	err := errors.ErrUnsupported
+	if shared, ok := e.store.(IdentityBaselineStore); ok && strongID != "" {
+		res, err = e.resolver.resolveStrongShared(ctx, shared, owner, strongID, profile, now)
+	}
+	// Without a shared baseline, drift is judged by what this engine has seen.
+	if err != nil {
+		res = e.resolver.Resolve(owner, ip, sharedIP, strongID, profile, now)
+	}
 	dec.Entity = res
 	if res.DriftDetected {
 		dec.Signals = append(dec.Signals, SignalIdentityDrift)
