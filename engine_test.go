@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ type inheritCall struct {
 
 type stubStore struct {
 	hits       []Hit
+	hitDigest  string // when set, hits apply only to lookups of this digest
 	releasedMs int64
 	lookupErr  error
 
@@ -72,7 +74,10 @@ func (s *stubStore) PutBan(_ context.Context, ban Ban, ids []Identifier, _ time.
 	return "ent-1", nil
 }
 
-func (s *stubStore) LookupBans(_ context.Context, _, _ string, _ []Identifier, _ time.Time) ([]Hit, int64, error) {
+func (s *stubStore) LookupBans(_ context.Context, _, _ string, ids []Identifier, _ time.Time) ([]Hit, int64, error) {
+	if s.hitDigest != "" && !slices.ContainsFunc(ids, func(id Identifier) bool { return id.Digest == s.hitDigest }) {
+		return nil, s.releasedMs, s.lookupErr
+	}
 	return s.hits, s.releasedMs, s.lookupErr
 }
 
@@ -266,6 +271,7 @@ func TestEvaluateTwinSplitOnBan(t *testing.T) {
 	}
 
 	oldDev := NewDeviceID()
+	st.hitDigest = IdentityDigest("secret", KindDevice, oldDev)
 	tok := SealDeviceToken("secret", "example.com", oldDev, now.Add(-10*time.Minute).Add(DefaultDeviceLifetime))
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
 	req.AddCookie(&http.Cookie{Name: DefaultDeviceCookieName, Value: tok})

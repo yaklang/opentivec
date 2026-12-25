@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/yaklang/opentivec"
 	"github.com/yaklang/opentivec/collect"
@@ -60,7 +61,7 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 // and blocks disallowed requests via OnBlock (defaulting to HTTP 403 JSON).
 func (h *Handler) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == h.scriptPath() || r.URL.Path == h.reportPath() {
+		if h.servesCollector(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -149,6 +150,15 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	}
+}
+
+// servesCollector reports whether r addresses one of the handlers registered by Mount.
+// http.ServeMux splits the escaped path into segments, so an encoded slash routes differently
+// even though the decoded path is equal.
+func (h *Handler) servesCollector(r *http.Request) bool {
+	path := r.URL.Path
+	return (path == h.scriptPath() || path == h.reportPath()) &&
+		strings.Count(r.URL.EscapedPath(), "/") == strings.Count(path, "/")
 }
 
 func (h *Handler) scriptPath() string {
