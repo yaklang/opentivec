@@ -119,6 +119,36 @@ func TestMiddlewareAllowAndBlock(t *testing.T) {
 	}
 }
 
+func TestMiddlewareExemptsOnlyCollectorRoutes(t *testing.T) {
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret",
+		Store:  &testStore{hits: []opentivec.Hit{{Entity: "ent-1", Left: time.Hour, MatchedKind: opentivec.KindIP}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(eng)
+	h.ScriptPath = "/otv/my collector.js"
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /otv/my%20collector.js", h.ScriptHandler())
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	srv := h.Middleware(mux)
+
+	for path, want := range map[string]int{
+		"/":                        http.StatusForbidden,
+		"/otv/my%20collector.js":   http.StatusOK,
+		"/otv/m%79%20collector.js": http.StatusOK,
+		"/otv%2Fmy%20collector.js": http.StatusForbidden,
+		"/otv%2Freport":            http.StatusForbidden,
+	} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.com"+path, nil))
+		if rec.Code != want {
+			t.Errorf("GET %s = %d, want %d", path, rec.Code, want)
+		}
+	}
+}
+
 func TestMiddlewareEvaluationError(t *testing.T) {
 	storeErr := errors.New("store down")
 	for _, tc := range []struct {
