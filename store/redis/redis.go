@@ -1526,8 +1526,9 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 		}
 		if expires != 0 {
 			pfpk := s.probFPKey(owner, deviceDigest, tokenDigest)
-			// A conflict can isolate the credential through its last valid second.
-			ttl := time.Unix(expires+1, 0).Sub(now)
+			// A conflict can isolate the credential through its last valid second. Truncating now
+			// keeps the TTL at a whole millisecond or more, since PEXPIRE 0 deletes the key.
+			ttl := time.Unix(expires+1, 0).Sub(now.Truncate(time.Millisecond))
 			churn, err := s.replaceFeatures(ctx, pfpk, fpk, s.probChurnKey(owner, deviceDigest, tokenDigest), "", features, ttl, now, matcher)
 			if err != nil {
 				return 0, false, err

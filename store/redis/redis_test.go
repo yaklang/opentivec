@@ -3028,3 +3028,27 @@ func TestConflictedProbationKeepsFingerprintUntilExpiry(t *testing.T) {
 		}
 	}
 }
+
+func TestProbationFingerprintSurvivesLastMillisecond(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newTestStore(t)
+	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	expires := t0.Add(time.Hour)
+	now := expires.Add(time.Second - 500*time.Microsecond)
+	own := makeFeatures("own")
+	delete(own, "gl")
+
+	if _, _, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "old", makeFeatures("base"), "", nil, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkRecovered(ctx, "o", "dev", "tok", t0, expires); err != nil {
+		t.Fatal(err)
+	}
+	if _, isolated, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "tok", own, "", nil, now); err != nil || !isolated {
+		t.Fatalf("isolated=%v err=%v, want an active probation", isolated, err)
+	}
+	risk, err := s.DeviceRisk(ctx, "o", "dev", "tok", now)
+	if want := slices.Sorted(maps.Keys(own)); err != nil || !slices.Equal(risk.Features, want) {
+		t.Errorf("features = %v, %v; want the credential's own %v", risk.Features, err, want)
+	}
+}
