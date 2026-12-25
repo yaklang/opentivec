@@ -1336,6 +1336,24 @@ func TestClusterNoCrossSlotCommands(t *testing.T) {
 		t.Fatalf("ListBans site: recs=%+v err=%v", recs, err)
 	}
 
+	// PutBan and InheritBan that move identifiers out of another active entity
+	moved := []opentivec.Identifier{
+		{Kind: opentivec.KindDevice, Digest: "moved-1", TTLMs: 60_000},
+		{Kind: opentivec.KindDevice, Digest: "moved-2", TTLMs: 60_000},
+	}
+	if _, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com"}, moved, now); err != nil {
+		t.Fatalf("PutBan other entity: %v", err)
+	}
+	if id, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com"}, []opentivec.Identifier{dev1, moved[0]}, now); err != nil || id != siteEnt {
+		t.Fatalf("PutBan merge: id=%q err=%v", id, err)
+	}
+	if err := s.InheritBan(ctx, "example.com", "", dev1, moved[1], now); err != nil {
+		t.Fatalf("InheritBan merge: %v", err)
+	}
+	if recs, err := s.ListBans(ctx, opentivec.SiteScope("example.com"), now); err != nil || len(recs) != 1 {
+		t.Fatalf("ListBans after merge: recs=%+v err=%v", recs, err)
+	}
+
 	// Link & Linked
 	owner := opentivec.Owner("example.com", "7")
 	if err := s.Link(ctx, owner, dev1, subj, time.Hour, true, now); err != nil {
@@ -1987,5 +2005,237 @@ func testInheritBanMovesBannedTarget(t *testing.T, tagged bool) {
 	checkBans(t, s, host, map[string][]string{}, now)
 	if flagged, err := s.Flagged(ctx, host, "south", to, now); err != nil || flagged {
 		t.Errorf("lift kept the history of an absorbed entity: flagged=%t err=%v", flagged, err)
+	}
+}
+
+func TestPutBanMergesDuplicateIdentifiers(t *testing.T) {
+	ctx := t.Context()
+	const host = "example.com"
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	for _, tagged := range []bool{false, true} {
+		for _, existing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("cluster_tags=%t/existing=%t", tagged, existing), func(t *testing.T) {
+				s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+				now := time.Unix(1_800_000_000, 0)
+				put := func(ids ...opentivec.Identifier) string {
+					t.Helper()
+					entity, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return entity
+				}
+				advance := func(d time.Duration) {
+					now = now.Add(d)
+					mr.FastForward(d)
+				}
+				if existing {
+					put(device("d", 10*time.Minute))
+				}
+				entity := put(device("d", time.Hour), device("d", time.Minute))
+				advance(time.Hour - time.Second)
+				checkBans(t, s, host, map[string][]string{entity: {"d"}}, now)
+				advance(time.Second)
+				checkBans(t, s, host, map[string][]string{}, now)
+			})
+		}
+	}
+}
+
+func TestListBansOmitsEntityWithoutBannedIdentifiers(t *testing.T) {
+	ctx := t.Context()
+	const host = "example.com"
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+			now := time.Unix(1_800_000_000, 0)
+			put := func(ids ...opentivec.Identifier) string {
+				t.Helper()
+				entity, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return entity
+			}
+			left := put(device("c", time.Hour), device("d", 10*time.Minute))
+			joined := put(device("a", 10*time.Minute))
+			put(device("a", 10*time.Minute), device("c", time.Minute))
+			checkBans(t, s, host, map[string][]string{joined: {"a", "c"}, left: {"d"}}, now)
+
+			now = now.Add(30 * time.Minute)
+			mr.FastForward(30 * time.Minute)
+			recs, err := s.ListBans(ctx, opentivec.SiteScope(host), now)
+			if err != nil || len(recs) != 1 || recs[0].ID != joined {
+				t.Errorf("listed bans = %+v, err=%v, want only %s", recs, err, joined)
+			}
+		})
+	}
+}
+
+// beforeWatch runs action once, after a caller has read its snapshot and before it watches
+// the first key.
+type beforeWatch struct {
+	once   sync.Once
+	action func()
+}
+
+func (h *beforeWatch) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+func (h *beforeWatch) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		if cmd.Name() == "watch" {
+			h.once.Do(h.action)
+		}
+		return next(ctx, cmd)
+	}
+}
+func (h *beforeWatch) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
+}
+
+func TestMoveRejectsStaleSnapshot(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		for _, inherit := range []bool{false, true} {
+			for _, concurrent := range []string{"move", "extend"} {
+				// The other caller runs right after the entity of b is read or right before the commit.
+				for _, late := range []bool{false, true} {
+					name := fmt.Sprintf("cluster_tags=%t/inherit=%t/%s/late=%t", tagged, inherit, concurrent, late)
+					t.Run(name, func(t *testing.T) { testStaleMove(t, tagged, inherit, concurrent == "move", late) })
+				}
+			}
+		}
+	}
+}
+
+func testStaleMove(t *testing.T, tagged, inherit, move, late bool) {
+	ctx := t.Context()
+	opt := redis.WithClusterHashTags(tagged)
+	s, mr := newTestStore(t, opt)
+	now := time.Unix(1_800_000_000, 0)
+	const host = "example.com"
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	put := func(tenant string, ids ...opentivec.Identifier) string {
+		t.Helper()
+		entity, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant}, ids, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entity
+	}
+	first := put("north", device("a", 10*time.Minute))
+	second := put("north", device("b", 10*time.Minute))
+	third := put("north", device("c", 10*time.Minute))
+
+	action := func() {
+		if move {
+			put("south", device("c", time.Minute), device("b", time.Hour))
+		} else {
+			put("south", device("b", time.Hour))
+		}
+	}
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	stale := redis.New(client, opt)
+	if late {
+		client.AddHook(&beforeWatch{action: action})
+	} else {
+		reads := 0
+		stale = redis.New(interleavedRead{client, func() {
+			if reads++; reads == 2 {
+				action()
+			}
+		}}, opt)
+	}
+	run := func(s *redis.Store) error {
+		if inherit {
+			return s.InheritBan(ctx, host, "", device("a", 0), device("b", 0), now)
+		}
+		_, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: "north"}, []opentivec.Identifier{device("a", time.Minute), device("b", time.Minute)}, now)
+		return err
+	}
+
+	if err := run(stale); !errors.Is(err, goredis.TxFailedErr) {
+		t.Fatalf("stale snapshot: err=%v, want %v", err, goredis.TxFailedErr)
+	}
+	want := map[string][]string{first: {"a"}, second: {"b"}, third: {"c"}}
+	if move {
+		want = map[string][]string{first: {"a"}, third: {"b", "c"}}
+	}
+	checkBans(t, s, host, want, now)
+
+	if err := run(s); err != nil {
+		t.Fatal(err)
+	}
+	want = map[string][]string{first: {"a", "b"}, third: {"c"}}
+	checkBans(t, s, host, want, now)
+
+	now = now.Add(30 * time.Minute)
+	mr.FastForward(30 * time.Minute)
+	hits, _, err := s.LookupBans(ctx, host, "", []opentivec.Identifier{device("b", 0)}, now)
+	if err != nil || len(hits) != 1 || hits[0].Entity != first || hits[0].Left != 30*time.Minute {
+		t.Errorf("extended ban = %+v, err=%v, want 30m left in %s", hits, err, first)
+	}
+	if err := s.LiftEntity(ctx, opentivec.SiteScope(host), first, now); err != nil {
+		t.Fatal(err)
+	}
+	if flagged, err := s.Flagged(ctx, host, "south", device("b", 0), now); err != nil || flagged {
+		t.Errorf("lift kept the history of a concurrent owner: flagged=%t err=%v", flagged, err)
+	}
+}
+
+func TestConcurrentMovesKeepOneEntityPerIdentifier(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newTestStore(t, redis.WithTimeout(10*time.Second))
+	now := time.Unix(1_800_000_000, 0)
+	const host = "example.com"
+	ids := make([]opentivec.Identifier, 6)
+	for i := range ids {
+		ids[i] = opentivec.Identifier{Kind: opentivec.KindDevice, Digest: fmt.Sprint(i), TTLMs: time.Hour.Milliseconds()}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids[i:i+1], now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	for i := range ids {
+		wg.Go(func() {
+			a, b := ids[i], ids[(i+1)%len(ids)]
+			a.TTLMs, b.TTLMs = 60_000, 60_000
+			var err error
+			if i%2 == 0 {
+				_, err = s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{a, b}, now)
+			} else {
+				err = s.InheritBan(ctx, host, "", a, b, now)
+			}
+			if err != nil && !errors.Is(err, goredis.TxFailedErr) {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+
+	recs, err := s.ListBans(ctx, opentivec.SiteScope(host), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := make(map[string]string)
+	for _, rec := range recs {
+		for _, id := range rec.Identifiers {
+			if other, ok := listed[id.Digest]; ok {
+				t.Errorf("%s is listed by %s and %s", id.Digest, other, rec.ID)
+			}
+			listed[id.Digest] = rec.ID
+		}
+	}
+	for _, id := range ids {
+		hits, _, err := s.LookupBans(ctx, host, "", []opentivec.Identifier{id}, now.Add(30*time.Minute))
+		if err != nil || len(hits) != 1 || hits[0].Entity != listed[id.Digest] {
+			t.Errorf("%s: hits=%+v err=%v, want one in %s", id.Digest, hits, err, listed[id.Digest])
+		}
 	}
 }

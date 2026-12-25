@@ -155,7 +155,7 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 	if len(ids) == 0 {
 		return "", nil
 	}
-	localIDs := slices.Clone(ids)
+	localIDs := uniqueIdentifiers(ids)
 	scope := ban.Scope()
 	host := opentivec.SiteScope(ban.Host)
 	owner := opentivec.Owner(ban.Host, ban.Tenant)
@@ -472,7 +472,8 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 	return nil
 }
 
-// ListBans returns all active ban entities in scope.
+// ListBans returns all active ban entities in scope. An entity is omitted once none of its
+// identifiers is banned any more, which can precede its expiry if others have left it.
 func (s *Store) ListBans(_ context.Context, scope string, now time.Time) ([]opentivec.BanRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -486,6 +487,12 @@ func (s *Store) ListBans(_ context.Context, scope string, now time.Time) ([]open
 		ent, ok := s.entities[entityID]
 		if !ok || !now.Before(ent.ExpiresAt) {
 			delete(set, entityID)
+			continue
+		}
+		if !slices.ContainsFunc(ent.Identifiers, func(id opentivec.Identifier) bool {
+			current, _ := s.activeBanLocked(scope, id, now)
+			return current == ent
+		}) {
 			continue
 		}
 		rec := ent.BanRecord
@@ -1088,6 +1095,22 @@ func evictOldest(m map[string]int64, limit int) {
 	for _, it := range items[:len(m)-limit] {
 		delete(m, it.key)
 	}
+}
+
+// uniqueIdentifiers merges repeated identifiers and keeps the longest TTL of each.
+func uniqueIdentifiers(ids []opentivec.Identifier) []opentivec.Identifier {
+	out := make([]opentivec.Identifier, 0, len(ids))
+	for _, id := range ids {
+		i := slices.IndexFunc(out, func(known opentivec.Identifier) bool {
+			return known.Kind == id.Kind && known.Digest == id.Digest
+		})
+		if i < 0 {
+			out = append(out, id)
+			continue
+		}
+		out[i].TTLMs = max(out[i].TTLMs, id.TTLMs)
+	}
+	return out
 }
 
 func newID() string {

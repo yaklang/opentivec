@@ -1207,3 +1207,59 @@ func TestInheritBanMovesBannedTarget(t *testing.T) {
 		t.Errorf("lift kept the history of an absorbed entity: flagged=%t err=%v", flagged, err)
 	}
 }
+
+func TestPutBanMergesDuplicateIdentifiers(t *testing.T) {
+	ctx := t.Context()
+	const host = "example.com"
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	for _, existing := range []bool{false, true} {
+		s := memory.New()
+		now := time.Unix(1_800_000_000, 0)
+		put := func(ids ...opentivec.Identifier) string {
+			t.Helper()
+			entity, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return entity
+		}
+		if existing {
+			put(device("d", 10*time.Minute))
+		}
+		entity := put(device("d", time.Hour), device("d", time.Minute))
+		now = now.Add(time.Hour - time.Second)
+		checkBans(t, s, host, map[string][]string{entity: {"d"}}, now)
+		now = now.Add(time.Second)
+		checkBans(t, s, host, map[string][]string{}, now)
+	}
+}
+
+func TestListBansOmitsEntityWithoutBannedIdentifiers(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Unix(1_800_000_000, 0)
+	const host = "example.com"
+	put := func(ids ...opentivec.Identifier) string {
+		t.Helper()
+		entity, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entity
+	}
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	left := put(device("c", time.Hour), device("d", 10*time.Minute))
+	joined := put(device("a", 10*time.Minute))
+	put(device("a", 10*time.Minute), device("c", time.Minute))
+	checkBans(t, s, host, map[string][]string{joined: {"a", "c"}, left: {"d"}}, now)
+
+	now = now.Add(30 * time.Minute)
+	recs, err := s.ListBans(ctx, opentivec.SiteScope(host), now)
+	if err != nil || len(recs) != 1 || recs[0].ID != joined {
+		t.Errorf("listed bans = %+v, err=%v, want only %s", recs, err, joined)
+	}
+}
