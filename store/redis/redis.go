@@ -193,8 +193,36 @@ func (s *Store) liftedKey(host, entity string) string {
 	return s.prefix + "ban:lifted:" + s.tag(opentivec.SiteScope(host)) + ":" + entity
 }
 
-func (s *Store) releaseKey(site string, id opentivec.Identifier) string {
-	return s.prefix + "ban:" + s.releaseSegment + ":" + s.tag(site) + ":" + id.Kind + ":" + id.Digest
+func (s *Store) releasePrefix(scope string) string {
+	return s.prefix + "ban:" + s.releaseSegment + ":" + s.tag(scope) + ":"
+}
+
+func (s *Store) releaseKey(scope string, id opentivec.Identifier) string {
+	return s.releasePrefix(scope) + id.Kind + ":" + id.Digest
+}
+
+// graceKeys returns the keys that suppress ban while any of them exists. A release key of the
+// ban's site also covers lifts in the ban's tenant.
+func (s *Store) graceKeys(ban opentivec.Ban) []string {
+	if ban.GraceKey == "" {
+		return nil
+	}
+	keys := []string{ban.GraceKey}
+	if id, ok := strings.CutPrefix(ban.GraceKey, s.releasePrefix(opentivec.SiteScope(ban.Host))); ok && ban.Tenant != "" {
+		keys = append(keys, s.releasePrefix(opentivec.TenantScope(ban.Tenant))+id)
+	}
+	return keys
+}
+
+// graceActive checks the keys one by one because they can live in different slots.
+func graceActive(ctx context.Context, client goredis.Cmdable, keys []string) (bool, error) {
+	for _, key := range keys {
+		n, err := client.Exists(ctx, key).Result()
+		if err != nil || n != 0 {
+			return n != 0, err
+		}
+	}
+	return false, nil
 }
 
 // IDKey returns the Redis key used for an identifier ban pointer.
@@ -227,9 +255,10 @@ func (s *Store) LiftedKey(host, entity string) string {
 	return s.liftedKey(host, entity)
 }
 
-// ReleaseKey returns the Redis key used for an identifier's post-lift release mark.
-func (s *Store) ReleaseKey(site string, id opentivec.Identifier) string {
-	return s.releaseKey(site, id)
+// ReleaseKey returns the Redis key used for an identifier's post-lift release mark in
+// scope, which is the scope of the lifted ban: SiteScope(host) or TenantScope(tenant).
+func (s *Store) ReleaseKey(scope string, id opentivec.Identifier) string {
+	return s.releaseKey(scope, id)
 }
 
 func (s *Store) fpKey(owner, deviceDigest string) string {
@@ -305,14 +334,9 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	owner := opentivec.Owner(ban.Host, ban.Tenant)
 	nowMs := now.UnixMilli()
 
-	if ban.GraceKey != "" {
-		active, err := s.client.Exists(ctx, ban.GraceKey).Result()
-		if err != nil {
-			return "", "", err
-		}
-		if active != 0 {
-			return "", "", nil
-		}
+	graceKeys := s.graceKeys(ban)
+	if active, err := graceActive(ctx, s.client, graceKeys); err != nil || active {
+		return "", "", err
 	}
 
 	pointers := make([]string, len(localIDs))
@@ -438,13 +462,13 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	}
 
 	if target == "" {
-		if err := s.createBan(ctx, entity, ban.GraceKey, pointers, entities, history, level, setEntity, setPointers); err != nil {
+		if err := s.createBan(ctx, entity, graceKeys, pointers, entities, history, level, setEntity, setPointers); err != nil {
 			return "", "", err
 		}
 		return entity, "", nil
 	}
 	update := pointerUpdate{keys: pointers, read: pointed, limits: limits, sources: sources, write: setPointers}
-	entity, err = s.commitBan(ctx, entity, active[entity], ban.GraceKey, update, func(hash, refs goredis.Pipeliner) {
+	entity, err = s.commitBan(ctx, entity, active[entity], graceKeys, update, func(hash, refs goredis.Pipeliner) {
 		setEntity(hash)
 		for source, ids := range moved {
 			s.removeIdentifiers(ctx, refs, source, ids)
@@ -609,17 +633,15 @@ func (s *Store) checkSnapshot(ctx context.Context, client goredis.Cmdable, u poi
 
 // createBan publishes a new entity and counts its offenses, unless the pointers no longer
 // reference exactly the inactive entities in stale or the history no longer yields level.
-func (s *Store) createBan(ctx context.Context, entity, graceKey string, pointers, stale, history []string, level int, setEntity, setPointers func(goredis.Pipeliner)) error {
+func (s *Store) createBan(ctx context.Context, entity string, graceKeys, pointers, stale, history []string, level int, setEntity, setPointers func(goredis.Pipeliner)) error {
 	watch := pointers
 	if s.clusterHashTags {
-		if graceKey != "" {
-			active, err := s.client.Exists(ctx, graceKey).Result()
-			if err != nil {
-				return err
-			}
-			if active != 0 {
-				return goredis.TxFailedErr // The retry finds the grace key and skips the ban.
-			}
+		active, err := graceActive(ctx, s.client, graceKeys)
+		if err != nil {
+			return err
+		}
+		if active {
+			return goredis.TxFailedErr // The retry finds the grace key and skips the ban.
 		}
 		// Only the pointers and the index share a slot. Store the entity first: nothing
 		// refers to it until its pointers are claimed.
@@ -629,10 +651,7 @@ func (s *Store) createBan(ctx context.Context, entity, graceKey string, pointers
 			return err
 		}
 	} else {
-		watch = slices.Concat(pointers, history)
-		if graceKey != "" {
-			watch = append(watch, graceKey)
-		}
+		watch = slices.Concat(pointers, history, graceKeys)
 	}
 
 	err := s.client.Watch(ctx, func(tx *goredis.Tx) error {
@@ -651,14 +670,12 @@ func (s *Store) createBan(ctx context.Context, entity, graceKey string, pointers
 			return err
 		}
 
-		if graceKey != "" {
-			active, err := tx.Exists(ctx, graceKey).Result()
-			if err != nil {
-				return err
-			}
-			if active != 0 {
-				return goredis.TxFailedErr
-			}
+		active, err := graceActive(ctx, tx, graceKeys)
+		if err != nil {
+			return err
+		}
+		if active {
+			return goredis.TxFailedErr
 		}
 		current, err := nextLevel(ctx, tx.Pipeline(), history)
 		if err != nil {
@@ -772,9 +789,9 @@ func (s *Store) restoreBan(ctx context.Context, entity, mark string, previous ac
 // commitBan checks the entity and pointer snapshots used to compute additions or removals.
 // An extension, inheritance or lift based on stale ones must not commit its side effects.
 // With cluster hash tags it waits while another caller's update of the entity is pending.
-func (s *Store) commitBan(ctx context.Context, entity string, previous activeBan, graceKey string, update pointerUpdate, write func(hash, refs goredis.Pipeliner)) (string, error) {
+func (s *Store) commitBan(ctx context.Context, entity string, previous activeBan, graceKeys []string, update pointerUpdate, write func(hash, refs goredis.Pipeliner)) (string, error) {
 	for {
-		committed, err := s.tryCommitBan(ctx, entity, previous, graceKey, update, write)
+		committed, err := s.tryCommitBan(ctx, entity, previous, graceKeys, update, write)
 		if !errors.Is(err, errPending) {
 			return committed, err
 		}
@@ -786,25 +803,19 @@ func (s *Store) commitBan(ctx context.Context, entity string, previous activeBan
 	}
 }
 
-func (s *Store) tryCommitBan(ctx context.Context, entity string, previous activeBan, graceKey string, update pointerUpdate, write func(hash, refs goredis.Pipeliner)) (string, error) {
+func (s *Store) tryCommitBan(ctx context.Context, entity string, previous activeBan, graceKeys []string, update pointerUpdate, write func(hash, refs goredis.Pipeliner)) (string, error) {
 	key := s.entityKey(entity)
 	watch := []string{key}
-	if graceKey != "" {
-		if s.clusterHashTags {
-			// The grace key can live in a different slot from the entity.
-			active, err := s.client.Exists(ctx, graceKey).Result()
-			if err != nil || active != 0 {
-				return "", err
-			}
-		} else {
-			watch = append(watch, graceKey)
-		}
-	}
 	if s.clusterHashTags {
+		// The grace keys can live in a different slot from the entity.
+		if active, err := graceActive(ctx, s.client, graceKeys); err != nil || active {
+			return "", err
+		}
 		if err := s.checkSnapshot(ctx, s.client, update); err != nil {
 			return "", err
 		}
 	} else {
+		watch = append(watch, graceKeys...)
 		watch = append(watch, update.keys...)
 		for source := range update.sources {
 			watch = append(watch, s.entityKey(source))
@@ -814,9 +825,8 @@ func (s *Store) tryCommitBan(ctx context.Context, entity string, previous active
 	var crossSlot goredis.Pipeliner
 	mark := newID()
 	err := s.client.Watch(ctx, func(tx *goredis.Tx) error {
-		if graceKey != "" && !s.clusterHashTags {
-			active, err := tx.Exists(ctx, graceKey).Result()
-			if err != nil || active != 0 {
+		if !s.clusterHashTags {
+			if active, err := graceActive(ctx, tx, graceKeys); err != nil || active {
 				entity = ""
 				return err
 			}
@@ -956,9 +966,11 @@ func (s *Store) LookupBans(ctx context.Context, host, tenant string, ids []opent
 	if tenant != "" {
 		scopes = append(scopes, opentivec.TenantScope(tenant))
 	}
-	marks := make([]string, len(ordered))
-	for i, id := range ordered {
-		marks[i] = s.releaseKey(site, id)
+	marks := make([]string, 0, len(scopes)*len(ordered))
+	for _, scope := range scopes {
+		for _, id := range ordered {
+			marks = append(marks, s.releaseKey(scope, id))
+		}
 	}
 
 	entities, matchedKinds, values, err := s.lookupPointers(ctx, scopes, ordered, marks...)
@@ -1182,7 +1194,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 				pipe.Set(ctx, toKey, entity, left)
 			},
 		}
-		_, err = s.commitBan(ctx, entity, ban, "", update, func(hash, refs goredis.Pipeliner) {
+		_, err = s.commitBan(ctx, entity, ban, nil, update, func(hash, refs goredis.Pipeliner) {
 			hash.HSet(ctx, s.entityKey(entity), "ids", string(encoded))
 			if len(owners) > len(recorded) {
 				encodedOwners, _ := json.Marshal(owners)
@@ -1223,9 +1235,9 @@ return 1
 `)
 
 // LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
-// and writes a 10-minute release mark for its identifiers. History and edges are removed for
-// every owner that banned the entity. Identifiers that a later ban reassigned to another
-// entity are left untouched.
+// and writes a 10-minute release mark for its identifiers in the ban's scope. History and edges
+// are removed for every owner that banned the entity. Identifiers that a later ban reassigned to
+// another entity are left untouched.
 func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time.Time) error {
 	if s.client == nil {
 		return opentivec.ErrStoreUnavailable
@@ -1256,7 +1268,6 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	if entScope == "" {
 		entScope = scope
 	}
-	site := opentivec.SiteScope(fields["host"])
 	owners, err := entityOwners(fields)
 	if err != nil {
 		return nil, err
@@ -1274,7 +1285,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 
 	nowMsStr := strconv.FormatInt(now.UnixMilli(), 10)
 	released := make([]*goredis.Cmd, len(ids))
-	_, err = s.commitBan(ctx, entityID, activeBan{fields: fields}, "", pointerUpdate{}, func(hash, refs goredis.Pipeliner) {
+	_, err = s.commitBan(ctx, entityID, activeBan{fields: fields}, nil, pointerUpdate{}, func(hash, refs goredis.Pipeliner) {
 		hash.Del(ctx, s.entityKey(entityID))
 		for i, id := range ids {
 			keys := []string{s.idKey(entScope, id)}
@@ -1284,8 +1295,8 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 				}
 			}
 			deletions := len(keys)
-			if !s.clusterHashTags && site != "" {
-				keys = append(keys, s.releaseKey(site, id))
+			if !s.clusterHashTags && entScope != "" {
+				keys = append(keys, s.releaseKey(entScope, id))
 			}
 			released[i] = releaseIdentifierScript.Eval(ctx, refs, keys, entityID, nowMsStr, releaseTTL.Milliseconds(), deletions)
 		}
@@ -1308,8 +1319,8 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 			pipe.Del(ctx, s.historyKey(owner, id))
 			pipe.Del(ctx, s.edgeKey(owner, id))
 		}
-		if site != "" {
-			pipe.Set(ctx, s.releaseKey(site, id), nowMsStr, releaseTTL)
+		if entScope != "" {
+			pipe.Set(ctx, s.releaseKey(entScope, id), nowMsStr, releaseTTL)
 		}
 	}
 	_, err = pipe.Exec(ctx)

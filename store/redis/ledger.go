@@ -591,7 +591,7 @@ func (s *Store) LiftIsolatedBan(ctx context.Context, req IsolatedBanLiftRequest)
 }
 
 func (s *Store) buildIsolatedBanBase(mode, host, tenant, owner, siteScope string, id opentivec.Identifier, preChecks []PreCheckKey, epochHashKey, newEntityKey string) ([]string, []any) {
-	keys := make([]string, 0, len(preChecks)+9)
+	keys := make([]string, 0, len(preChecks)+10)
 	args := make([]any, 0, 28+len(preChecks)*3)
 	args = append(args, mode, len(preChecks))
 	for _, pc := range preChecks {
@@ -616,6 +616,7 @@ func (s *Store) buildIsolatedBanBase(mode, host, tenant, owner, siteScope string
 		scoredKey,
 		s.IsolatedBanLiftKey(host, tenant, siteScope, id.Kind, id.Digest),
 		s.releaseKey(host, id),
+		s.releaseKey(opentivec.Owner(host, tenant), id),
 		holdKey,
 		s.indexKey(host),
 		newEntityKey,
@@ -817,10 +818,8 @@ func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner,
 		for _, id := range ordered {
 			c.pointers = append(c.pointers, pipe.Get(ctx, s.idKey(scope, id)))
 			c.pointerKind = append(c.pointerKind, id.Kind)
+			c.releases = append(c.releases, pipe.Get(ctx, s.releaseKey(scope, id)))
 		}
-	}
-	for _, id := range ordered {
-		c.releases = append(c.releases, pipe.Get(ctx, s.releaseKey(site, id)))
 	}
 
 	targets := filterLedgerTargets(ordered, req.SharedIP)

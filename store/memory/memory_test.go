@@ -967,6 +967,64 @@ func TestLiftEntityClearsEveryOwner(t *testing.T) {
 	}
 }
 
+func TestReleaseMarkFollowsBanScope(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Unix(1_800_000_000, 0)
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+	siteBan := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "site", TTLMs: 60_000}
+	for _, ban := range []struct {
+		opentivec.Ban
+		id opentivec.Identifier
+	}{
+		{opentivec.Ban{Host: "a.com", Tenant: "north", TenantScope: true}, dev},
+		{opentivec.Ban{Host: "a.com", Tenant: "north"}, siteBan},
+	} {
+		entity, err := s.PutBan(ctx, ban.Ban, []opentivec.Identifier{ban.id}, now)
+		if err != nil || entity == "" {
+			t.Fatalf("PutBan: id=%q err=%v", entity, err)
+		}
+		if err := s.LiftEntity(ctx, ban.Scope(), entity, now); err != nil {
+			t.Fatalf("LiftEntity: %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		host, tenant string
+		id           opentivec.Identifier
+		want         int64
+	}{
+		{"a.com", "north", dev, now.UnixMilli()},
+		{"b.com", "north", dev, now.UnixMilli()},
+		{"a.com", "south", dev, 0},
+		{"a.com", "", dev, 0},
+		{"a.com", "north", siteBan, now.UnixMilli()},
+		{"a.com", "south", siteBan, now.UnixMilli()},
+		{"a.com", "", siteBan, now.UnixMilli()},
+		{"b.com", "north", siteBan, 0},
+	} {
+		if _, released, err := s.LookupBans(ctx, tc.host, tc.tenant, []opentivec.Identifier{tc.id}, now); err != nil || released != tc.want {
+			t.Errorf("LookupBans(%q, %q, %s): released=%d err=%v, want %d", tc.host, tc.tenant, tc.id.Digest, released, err, tc.want)
+		}
+	}
+
+	// A site release key as GraceKey also covers the lifts of the ban's own tenant.
+	for _, tc := range []struct {
+		ban        opentivec.Ban
+		id         opentivec.Identifier
+		suppressed bool
+	}{
+		{opentivec.Ban{Host: "a.com", Tenant: "north", TenantScope: true}, dev, true},
+		{opentivec.Ban{Host: "a.com", Tenant: "north"}, dev, true},
+		{opentivec.Ban{Host: "a.com", Tenant: "south", TenantScope: true}, dev, false},
+		{opentivec.Ban{Host: "a.com", Tenant: "south", TenantScope: true}, siteBan, true},
+	} {
+		tc.ban.GraceKey = "a.com|" + tc.id.Kind + "|" + tc.id.Digest
+		if entity, err := s.PutBan(ctx, tc.ban, []opentivec.Identifier{tc.id}, now); err != nil || (entity == "") != tc.suppressed {
+			t.Errorf("PutBan(%+v, %s): id=%q err=%v, want suppressed=%t", tc.ban, tc.id.Digest, entity, err, tc.suppressed)
+		}
+	}
+}
+
 func TestSweepDropsExpiredState(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(1_800_000_000, 0)
