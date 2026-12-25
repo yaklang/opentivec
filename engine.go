@@ -38,8 +38,11 @@ const (
 	defaultBusyEgressDeviceAge = time.Hour
 	defaultChurnLimit          = 3
 
-	dedupWindow  = time.Hour
-	maxCacheSize = 4096
+	egressDedupWindow = time.Hour
+	// linkDedupWindow must not exceed the time stores keep a release mark. Otherwise a link
+	// cached before a lift on another replica could outlive the mark that invalidates it.
+	linkDedupWindow = 10 * time.Minute
+	maxCacheSize    = 4096
 )
 
 // Config configures an Engine instance.
@@ -498,7 +501,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, risk, now, &dec)
 
 	if len(ids) > 0 {
-		e.recordObservations(ctx, owner, ids, issued, sharedReason, now)
+		e.recordObservations(ctx, owner, ids, issued, sharedReason, releasedMs, now)
 	}
 	return dec, nil
 }
@@ -618,6 +621,8 @@ func (e *Engine) LiftEntity(ctx context.Context, scope, entityID string) error {
 func (e *Engine) LiftEntityWithReason(ctx context.Context, scope, entityID, reason string, falsePositive bool) error {
 	now := e.now()
 	err := e.store.LiftEntity(ctx, scope, entityID, now)
+	// The store dropped edges the cache still reports as recorded, possibly even on error.
+	e.linkCache.clear()
 	if err == nil {
 		e.emitTelemetry(ctx, now, scope, telemetry.KindLift, func(ev *telemetry.Event) {
 			ev.Lift = &telemetry.LiftEvent{
@@ -1426,7 +1431,12 @@ func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner 
 	return match, nil
 }
 
-func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Identifier, issued time.Time, sharedReason string, now time.Time) {
+func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Identifier, issued time.Time, sharedReason string, releasedMs int64, now time.Time) {
+	// Links cached up to the latest lift of these identifiers no longer exist in the store.
+	validAt := now
+	if stale := time.UnixMilli(releasedMs).Add(linkDedupWindow); stale.After(now) {
+		validAt = stale
+	}
 	byKind := make(map[string][]Identifier, len(ids))
 	for _, id := range ids {
 		byKind[id.Kind] = append(byKind[id.Kind], id)
@@ -1447,11 +1457,11 @@ func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Ide
 					continue
 				}
 				key := owner + "|" + a.Kind + "|" + a.Digest + "|" + b.Kind + "|" + b.Digest
-				if e.linkCache.has(key, now) {
+				if e.linkCache.has(key, validAt) {
 					continue
 				}
 				if e.store.Link(ctx, owner, a, b, rule.TTL, rule.BothWays, now) == nil {
-					e.linkCache.set(key, now.Add(dedupWindow))
+					e.linkCache.set(key, now, linkDedupWindow)
 				}
 			}
 		}
@@ -1487,7 +1497,7 @@ func (e *Engine) recordBusyEgress(ctx context.Context, owner, deviceDigest, ipDi
 		return
 	}
 	if _, err := e.store.RecordEgressDevice(ctx, owner, ipDigest, deviceDigest, e.busyEgressWindow, e.busyEgressThreshold, now); err == nil {
-		e.egressCache.set(key, now.Add(dedupWindow))
+		e.egressCache.set(key, now, egressDedupWindow)
 	}
 }
 
@@ -1526,19 +1536,24 @@ func (c *ttlCache) has(key string, now time.Time) bool {
 	return ok && now.Before(exp)
 }
 
-func (c *ttlCache) set(key string, exp time.Time) {
+func (c *ttlCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.entries)
+}
+
+func (c *ttlCache) set(key string, now time.Time, ttl time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = make(map[string]time.Time)
 	}
 	if len(c.entries) >= maxCacheSize {
-		now := exp.Add(-dedupWindow)
 		for k, v := range c.entries {
 			if !now.Before(v) {
 				delete(c.entries, k)
 			}
 		}
 	}
-	c.entries[key] = exp
+	c.entries[key] = now.Add(ttl)
 }
