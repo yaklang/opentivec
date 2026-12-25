@@ -72,7 +72,8 @@ type DatasetOptions struct {
 	// omit explicit Probation booleans after a RecoverEvent. Defaults to 7 days.
 	ProbationTTL time.Duration
 	// MaxObservationsPerDevice caps how many observations per (Owner, DeviceDigest) enter
-	// fleet distinctiveness (Shannon entropy) estimation. 0 means unlimited.
+	// fleet distinctiveness (Shannon entropy) estimation, and how many StabilityPairs it
+	// contributes to same-device stability estimation. 0 means unlimited.
 	MaxObservationsPerDevice int
 	// MaxEntityPositiveWeight caps the total PairWeakPositive sample weight contributed
 	// by a single (Owner, DeviceDigest). 0 means unlimited.
@@ -360,6 +361,7 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 	// Pass 3: Extract fleet observations and clean same-credential stability / weak-positive pairs.
 	var anchorReps []Trajectory
 	deviceObsCount := make(map[string]int)
+	devicePairCount := make(map[string]int)
 	posIndicesByDevice := make(map[string][]int)
 
 	for i := range ds.Trajectories {
@@ -421,7 +423,10 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 			if common < prof.MinCommon {
 				continue
 			}
-			ds.StabilityPairs = append(ds.StabilityPairs, [2]fingerprint.Features{prev, curr})
+			if opts.MaxObservationsPerDevice <= 0 || devicePairCount[devKey] < opts.MaxObservationsPerDevice {
+				ds.StabilityPairs = append(ds.StabilityPairs, [2]fingerprint.Features{prev, curr})
+				devicePairCount[devKey]++
+			}
 			sampleIdx := len(ds.Samples)
 			ds.Samples = append(ds.Samples, PairSample{
 				Owner:        tr.Owner,
@@ -579,6 +584,7 @@ func SplitDatasetByEntity(ds *Dataset, valRatio float64, seed uint64) (trainDS, 
 		}
 	}
 
+	pairCount := make(map[string]int)
 	for _, s := range ds.Samples {
 		valSide := isValDevice(s.Owner, s.DeviceDigest)
 		if s.Kind == PairWeakNegative && (s.PeerDeviceDigest == "" || valSide != isValDevice(s.Owner, s.PeerDeviceDigest)) {
@@ -594,7 +600,11 @@ func SplitDatasetByEntity(ds *Dataset, valRatio float64, seed uint64) (trainDS, 
 			dst.HardNegatives++
 		case PairWeakPositive:
 			dst.WeakPositives++
-			dst.StabilityPairs = append(dst.StabilityPairs, [2]fingerprint.Features{s.A, s.B})
+			devKey := s.Owner + "\x00" + s.DeviceDigest
+			if ds.maxObsPerDevice <= 0 || pairCount[devKey] < ds.maxObsPerDevice {
+				dst.StabilityPairs = append(dst.StabilityPairs, [2]fingerprint.Features{s.A, s.B})
+				pairCount[devKey]++
+			}
 		case PairWeakNegative:
 			dst.WeakNegatives++
 		}
