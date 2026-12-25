@@ -26,7 +26,7 @@ type Store interface {
 
 	// LookupBans checks all ids in site scope (and tenant scope when tenant != "").
 	// Returns active hits (deduplicated per entity, strongest identifier first) and the latest
-	// lift release timestamp (Unix ms, 0 if none) for any of the ids on the site.
+	// lift release timestamp (Unix ms, 0 if none) for any of the ids in those scopes.
 	LookupBans(ctx context.Context, host, tenant string, ids []Identifier, now time.Time) (hits []Hit, releasedMs int64, err error)
 
 	// Flagged reports whether id is currently banned on the site/tenant or was banned within the last 7 days.
@@ -38,7 +38,7 @@ type Store interface {
 	InheritBan(ctx context.Context, host, tenant string, from, to Identifier, now time.Time) error
 
 	// LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
-	// and writes a short-lived release mark for its identifiers.
+	// and writes a short-lived release mark for its identifiers in the scope of the ban.
 	LiftEntity(ctx context.Context, scope, entityID string, now time.Time) error
 
 	// ListBans returns all active ban entities in scope.

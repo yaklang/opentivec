@@ -861,6 +861,23 @@ func TestBusyEgress(t *testing.T) {
 	}
 }
 
+func TestBusyEgressThresholdAboveTrackingFloor(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newTestStore(t)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	const threshold = 70
+
+	for i := 1; i <= threshold; i++ {
+		busy, err := s.RecordEgressDevice(ctx, "a.com", "ip1", fmt.Sprintf("d%d", i), time.Hour, threshold, now.Add(time.Duration(i)*time.Second))
+		if err != nil || busy != (i == threshold) {
+			t.Fatalf("device %d: busy=%t err=%v", i, busy, err)
+		}
+	}
+	if busy, err := s.IsBusyEgress(ctx, "a.com", "ip1", now.Add(2*time.Minute)); err != nil || !busy {
+		t.Fatalf("IsBusyEgress: busy=%t err=%v", busy, err)
+	}
+}
+
 // manualBanGolden matches the cross-language Redis golden contract fixture
 // copied verbatim from DynamicDefend commit eb546e53
 // (services/proxy/internal/banstore/testdata/manual_ban.json).
@@ -2028,6 +2045,93 @@ func TestLiftEntityClearsEveryOwner(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReleaseMarkFollowsBanScope(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			s, _ := newTestStore(t, redis.WithClusterHashTags(tagged))
+			now := time.Unix(1_800_000_000, 0)
+			dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+			siteBan := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "site", TTLMs: 60_000}
+			for _, ban := range []struct {
+				opentivec.Ban
+				id opentivec.Identifier
+			}{
+				{opentivec.Ban{Host: "a.com", Tenant: "north", TenantScope: true}, dev},
+				{opentivec.Ban{Host: "a.com", Tenant: "north"}, siteBan},
+			} {
+				entity, err := s.PutBan(ctx, ban.Ban, []opentivec.Identifier{ban.id}, now)
+				if err != nil || entity == "" {
+					t.Fatalf("PutBan: id=%q err=%v", entity, err)
+				}
+				if err := s.LiftEntity(ctx, ban.Scope(), entity, now); err != nil {
+					t.Fatalf("LiftEntity: %v", err)
+				}
+			}
+			for _, tc := range []struct {
+				host, tenant string
+				id           opentivec.Identifier
+				want         int64
+			}{
+				{"a.com", "north", dev, now.UnixMilli()},
+				{"b.com", "north", dev, now.UnixMilli()},
+				{"a.com", "south", dev, 0},
+				{"a.com", "", dev, 0},
+				{"a.com", "north", siteBan, now.UnixMilli()},
+				{"a.com", "south", siteBan, now.UnixMilli()},
+				{"a.com", "", siteBan, now.UnixMilli()},
+				{"b.com", "north", siteBan, 0},
+			} {
+				if _, released, err := s.LookupBans(ctx, tc.host, tc.tenant, []opentivec.Identifier{tc.id}, now); err != nil || released != tc.want {
+					t.Errorf("LookupBans(%q, %q, %s): released=%d err=%v, want %d", tc.host, tc.tenant, tc.id.Digest, released, err, tc.want)
+				}
+				res, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{Host: tc.host, Tenant: tc.tenant, IDs: []opentivec.Identifier{tc.id}, Now: now})
+				if err != nil || res.ReleasedMs != tc.want {
+					t.Errorf("EvalLookupLedgerPipeline(%q, %q, %s): released=%d err=%v, want %d", tc.host, tc.tenant, tc.id.Digest, res.ReleasedMs, err, tc.want)
+				}
+			}
+
+			// A site release key as GraceKey also covers the lifts of the ban's own tenant.
+			for _, tc := range []struct {
+				ban        opentivec.Ban
+				id         opentivec.Identifier
+				suppressed bool
+			}{
+				{opentivec.Ban{Host: "a.com", Tenant: "north", TenantScope: true}, dev, true},
+				{opentivec.Ban{Host: "a.com", Tenant: "north"}, dev, true},
+				{opentivec.Ban{Host: "a.com", Tenant: "south", TenantScope: true}, dev, false},
+				{opentivec.Ban{Host: "a.com", Tenant: "south", TenantScope: true}, siteBan, true},
+			} {
+				tc.ban.GraceKey = s.ReleaseKey("a.com", tc.id)
+				if entity, err := s.PutBan(ctx, tc.ban, []opentivec.Identifier{tc.id}, now); err != nil || (entity == "") != tc.suppressed {
+					t.Errorf("PutBan(%+v, %s): id=%q err=%v, want suppressed=%t", tc.ban, tc.id.Digest, entity, err, tc.suppressed)
+				}
+			}
+		})
+	}
+}
+
+func TestIsolatedBanHonorsReleaseMarkOfOwnTenant(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t)
+	now := time.Unix(1_800_000_000, 0)
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+	entity, err := s.PutBan(ctx, opentivec.Ban{Host: "a.com", Tenant: "north", TenantScope: true}, []opentivec.Identifier{dev}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LiftEntity(ctx, opentivec.TenantScope("north"), entity, now); err != nil {
+		t.Fatal(err)
+	}
+	for tenant, suppressed := range map[string]bool{"north": true, "south": false, "": false} {
+		mr.HSet(s.ProfileKey(opentivec.Owner("a.com", tenant), dev.Kind, dev.Digest), "risk_ts", "1", "risk_hits", "1")
+		hit, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{Host: "a.com", Tenant: tenant, ID: dev, Revision: "1:1", Now: now})
+		if err != nil || (hit.Entity == "") != suppressed {
+			t.Errorf("tenant %q: hit=%+v err=%v, want suppressed=%t", tenant, hit, err, suppressed)
+		}
 	}
 }
 

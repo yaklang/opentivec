@@ -30,7 +30,7 @@ const (
 	twinWatch              = 7 * 24 * time.Hour
 	sweepInterval          = time.Minute
 	maxProbationsPerDevice = 16
-	maxEgressTracked       = 64
+	minEgressTracked       = 64
 	maxChurnEvents         = 64
 )
 
@@ -164,7 +164,7 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 	defer s.mu.Unlock()
 	s.sweepLocked(now)
 
-	if ban.GraceKey != "" && s.graceActiveLocked(ban.GraceKey, now) {
+	if s.graceActiveLocked(ban, now) {
 		return "", nil
 	}
 
@@ -321,9 +321,11 @@ func (s *Store) LookupBans(_ context.Context, host, tenant string, ids []opentiv
 	defer s.mu.RUnlock()
 
 	var releasedMs int64
-	for _, id := range ordered {
-		if rm, ok := s.releaseMarks[releaseKey(site, id)]; ok && now.Before(rm.expiresAt) {
-			releasedMs = max(releasedMs, rm.tsMs)
+	for _, scope := range scopes {
+		for _, id := range ordered {
+			if rm, ok := s.releaseMarks[releaseKey(scope, id)]; ok && now.Before(rm.expiresAt) {
+				releasedMs = max(releasedMs, rm.tsMs)
+			}
 		}
 	}
 
@@ -419,9 +421,9 @@ func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to open
 }
 
 // LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
-// and writes a 10-minute release mark for its identifiers. History and edges are removed for
-// every owner that banned the entity. Identifiers that a later ban reassigned to another
-// entity are left untouched.
+// and writes a 10-minute release mark for its identifiers in the ban's scope. History and edges
+// are removed for every owner that banned the entity. Identifiers that a later ban reassigned to
+// another entity are left untouched.
 func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -438,7 +440,6 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 	if entScope == "" {
 		entScope = scope
 	}
-	site := opentivec.SiteScope(ent.Host)
 	nowMs := now.UnixMilli()
 	relExp := now.Add(releaseTTL)
 
@@ -452,8 +453,8 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 			delete(s.history, histKey(owner, id))
 			delete(s.edges, edgeKey(owner, id))
 		}
-		if site != "" {
-			s.releaseMarks[releaseKey(site, id)] = releaseEntry{
+		if entScope != "" {
+			s.releaseMarks[releaseKey(entScope, id)] = releaseEntry{
 				tsMs:      nowMs,
 				expiresAt: relExp,
 			}
@@ -955,7 +956,7 @@ func (s *Store) RecordEgressDevice(_ context.Context, owner, ipDigest, deviceDig
 			delete(es.devices, dev)
 		}
 	}
-	evictOldest(es.devices, maxEgressTracked)
+	evictOldest(es.devices, max(minEgressTracked, threshold))
 	es.expiresAt = now.Add(window)
 
 	if len(es.devices) >= threshold {
@@ -976,14 +977,16 @@ func (s *Store) IsBusyEgress(_ context.Context, owner, ipDigest string, now time
 	return ok && now.Before(exp), nil
 }
 
-func (s *Store) graceActiveLocked(key string, now time.Time) bool {
-	if exp, ok := s.graceKeys[key]; ok && now.Before(exp) {
-		return true
+// graceActiveLocked reports whether the grace key of ban is active. A release key of the ban's
+// site also covers lifts in the ban's tenant.
+func (s *Store) graceActiveLocked(ban opentivec.Ban, now time.Time) bool {
+	keys := []string{ban.GraceKey}
+	if id, ok := strings.CutPrefix(ban.GraceKey, opentivec.SiteScope(ban.Host)+"|"); ok && ban.Tenant != "" {
+		keys = append(keys, opentivec.TenantScope(ban.Tenant)+"|"+id)
 	}
-	if rm, ok := s.releaseMarks[key]; ok && now.Before(rm.expiresAt) {
-		return true
-	}
-	return false
+	return slices.ContainsFunc(keys, func(key string) bool {
+		return now.Before(s.graceKeys[key]) || now.Before(s.releaseMarks[key].expiresAt)
+	})
 }
 
 func ptrKey(scope string, id opentivec.Identifier) string {
@@ -998,8 +1001,8 @@ func edgeKey(owner string, id opentivec.Identifier) string {
 	return owner + "|" + id.Kind + "|" + id.Digest
 }
 
-func releaseKey(site string, id opentivec.Identifier) string {
-	return site + "|" + id.Kind + "|" + id.Digest
+func releaseKey(scope string, id opentivec.Identifier) string {
+	return scope + "|" + id.Kind + "|" + id.Digest
 }
 
 func fpKey(owner, deviceDigest string) string {

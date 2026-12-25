@@ -68,9 +68,10 @@ local pKey = KEYS[b + 3]
 local scoredKey = KEYS[b + 4]
 local scoredLiftKey = KEYS[b + 5]
 local releaseKey = KEYS[b + 6]
-local holdKey = KEYS[b + 7]
-local indexKey = KEYS[b + 8]
-local newEntityKey = KEYS[b + 9]
+local ownerReleaseKey = KEYS[b + 7]
+local holdKey = KEYS[b + 8]
+local indexKey = KEYS[b + 9]
+local newEntityKey = KEYS[b + 10]
 
 local entityPrefix = nextArg()
 local entitySuffix = nextArg()
@@ -144,7 +145,7 @@ if useEpochHash == 1 then
   epoch = epoch .. epochSep .. hv
 end
 
-if redis.call('EXISTS', scoredLiftKey, releaseKey) > 0 then
+if redis.call('EXISTS', scoredLiftKey, releaseKey, ownerReleaseKey) > 0 then
   if useHold == 1 then
     redis.call('DEL', holdKey)
   end
