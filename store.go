@@ -122,3 +122,15 @@ type DeviceRiskStore interface {
 	// DeviceRisk returns the credential's recent signals, churn count, and stored feature codes.
 	DeviceRisk(ctx context.Context, owner, deviceDigest, tokenDigest string, now time.Time) (DeviceRisk, error)
 }
+
+// IdentityBaselineStore is an optional extension implemented by Stores that share the client
+// stack baselines used for identity drift detection. Engines on such a Store judge a strong
+// identity by the same baseline, also after a restart. With any other Store, each Engine keeps
+// its own baselines in memory. store/redis implements this interface.
+type IdentityBaselineStore interface {
+	// UpdateIdentityBaseline atomically replaces the record of strongID under owner with the
+	// result of update and keeps it for ttl. update receives nil when there is no record, and
+	// may be called again if the record changed meanwhile. Returning an equal record only
+	// renews ttl.
+	UpdateIdentityBaseline(ctx context.Context, owner, strongID string, ttl time.Duration, update func(prev []byte) []byte) error
+}

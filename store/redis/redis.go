@@ -2,8 +2,8 @@
 //
 // Scope boundary: this package manages a single Redis key layout for entity bans,
 // co-occurrence edges, repeat-ban history, lift release marks, device fingerprints,
-// twin probation, busy-egress tracking, and the entity risk/quota/hold/isolated-ban
-// ledger. Legacy dual-layout rolling migrations and static IP-rule/platform allowlist
+// twin probation, busy-egress tracking, identity baselines, and the entity
+// risk/quota/hold/isolated-ban ledger. Legacy dual-layout rolling migrations and static IP-rule/platform allowlist
 // exception keys are outside opentivec and must be managed by the caller or integration
 // adapter. Production deployments sharing legacy behavior-lift release keys should
 // configure WithReleaseSegment("lift-behavior").
@@ -22,6 +22,7 @@
 package redis
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -60,11 +61,13 @@ const (
 	minEgressTracked       = 64
 	maxChurnEvents         = 64
 	pendingPoll            = 2 * time.Millisecond
+	baselineAttempts       = 16
 )
 
 var (
-	_ opentivec.Store           = (*Store)(nil)
-	_ opentivec.DeviceRiskStore = (*Store)(nil)
+	_ opentivec.Store                 = (*Store)(nil)
+	_ opentivec.DeviceRiskStore       = (*Store)(nil)
+	_ opentivec.IdentityBaselineStore = (*Store)(nil)
 )
 
 // Option configures a Redis Store.
@@ -289,6 +292,10 @@ func (s *Store) probChurnKey(owner, deviceDigest, tokenDigest string) string {
 
 func (s *Store) recKey(owner, deviceDigest string) string {
 	return s.prefix + "dev:probation:" + s.tag(owner+":"+deviceDigest)
+}
+
+func (s *Store) baselineKey(owner, strongID string) string {
+	return s.prefix + "ident:base:" + s.tag(owner+":"+strongID)
 }
 
 func (s *Store) egressDevKey(owner, ipDigest string) string {
@@ -2011,6 +2018,53 @@ func (s *Store) IsBusyEgress(ctx context.Context, owner, ipDigest string, _ time
 		return false, err
 	}
 	return n > 0, nil
+}
+
+// swapBaselineScript replaces the record in KEYS[1] with ARGV[2] for ARGV[3] milliseconds
+// if it is still ARGV[1], where "" stands for no record.
+var swapBaselineScript = goredis.NewScript(`
+if (redis.call("GET", KEYS[1]) or "") ~= ARGV[1] then
+	return 0
+end
+redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
+return 1
+`)
+
+// UpdateIdentityBaseline atomically replaces the baseline record of strongID under owner.
+// It returns redis.TxFailedErr if concurrent updates keep changing the record.
+func (s *Store) UpdateIdentityBaseline(ctx context.Context, owner, strongID string, ttl time.Duration, update func(prev []byte) []byte) error {
+	if s.client == nil {
+		return opentivec.ErrStoreUnavailable
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	key := s.baselineKey(owner, strongID)
+	ttlMs := max(ttl.Milliseconds(), 1)
+	for range baselineAttempts {
+		pipe := s.client.Pipeline()
+		get := pipe.Get(ctx, key)
+		pipe.PExpire(ctx, key, time.Duration(ttlMs)*time.Millisecond)
+		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+			return err
+		}
+		var prev []byte
+		if get.Err() == nil {
+			prev = []byte(get.Val())
+		}
+		next := update(prev)
+		if bytes.Equal(prev, next) {
+			return nil
+		}
+		swapped, err := swapBaselineScript.Run(ctx, s.client, []string{key}, prev, next, ttlMs).Bool()
+		if err != nil {
+			return err
+		}
+		if swapped {
+			return nil
+		}
+	}
+	return goredis.TxFailedErr
 }
 
 func kindRank(kind string) int {

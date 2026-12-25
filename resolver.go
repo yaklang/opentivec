@@ -1,8 +1,10 @@
 package opentivec
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -341,6 +343,31 @@ type strongBaseline struct {
 	lastSeen  time.Time
 }
 
+// observe applies a request's profile to the baseline and returns the drift reason, or ""
+// when the profile matches or drift is not confirmed yet.
+func (b *strongBaseline) observe(profile ClientProfile, confirmHits int) string {
+	if drifted, reason := b.profile.StrictDrift(profile); drifted {
+		b.driftHits = min(b.driftHits+1, confirmHits)
+		if b.driftHits < confirmHits {
+			return ""
+		}
+		return reason
+	}
+	b.profile.MergeFrom(profile)
+	return ""
+}
+
+// baselineRecordVersion must change whenever ExtractClientProfile derives different values
+// from the same request. Otherwise baselines written before an upgrade look like drift after it.
+const baselineRecordVersion = 1
+
+// baselineRecord is the form in which an IdentityBaselineStore keeps a strongBaseline.
+type baselineRecord struct {
+	Version   int           `json:"v"`
+	Profile   ClientProfile `json:"profile"`
+	DriftHits int           `json:"drift_hits,omitempty"`
+}
+
 // EntityResolver disambiguates visitors into distinct entities with two mechanisms:
 //  1. Strong-ID anchoring with real-time cross-stack drift/hijack detection.
 //  2. Cookieless soft-entity clustering per IP bucket using compatibility matching over
@@ -404,19 +431,56 @@ func (er *EntityResolver) resolveStrongLocked(owner, strongID string, profile Cl
 		return res
 	}
 
-	if drifted, reason := base.profile.StrictDrift(profile); drifted {
-		base.driftHits++
-		if base.driftHits >= er.cfg.DriftConfirmHits {
-			res.DriftDetected = true
-			res.DriftReason = reason
-		}
-		base.lastSeen = now
-		return res
-	}
-
-	base.profile.MergeFrom(profile)
+	res.DriftReason = base.observe(profile, er.cfg.DriftConfirmHits)
+	res.DriftDetected = res.DriftReason != ""
 	base.lastSeen = now
 	return res
+}
+
+// resolveStrongShared resolves a strong identity against the baseline kept in store. The local
+// baseline follows the shared one, and stands in for it when store has no usable record.
+func (er *EntityResolver) resolveStrongShared(ctx context.Context, store IdentityBaselineStore, owner, strongID string, profile ClientProfile, now time.Time) (ResolvedEntity, error) {
+	key := owner + "\x00" + strongID
+	initial := strongBaseline{profile: profile}
+	er.mu.Lock()
+	if base, ok := er.strong[key]; ok && now.Sub(base.lastSeen) <= er.cfg.Window {
+		initial = *base
+	}
+	er.mu.Unlock()
+
+	var next strongBaseline
+	var reason string
+	err := store.UpdateIdentityBaseline(ctx, owner, strongID, er.cfg.Window, func(prev []byte) []byte {
+		next = initial
+		var rec baselineRecord
+		if json.Unmarshal(prev, &rec) == nil && rec.Version == baselineRecordVersion {
+			next = strongBaseline{profile: rec.Profile, driftHits: rec.DriftHits}
+		}
+		reason = next.observe(profile, er.cfg.DriftConfirmHits)
+		// Strings and integers always marshal.
+		data, _ := json.Marshal(baselineRecord{Version: baselineRecordVersion, Profile: next.profile, DriftHits: next.driftHits})
+		return data
+	})
+	if err != nil {
+		return ResolvedEntity{}, err
+	}
+
+	next.lastSeen = now
+	er.mu.Lock()
+	defer er.mu.Unlock()
+	if len(er.strong) >= er.cfg.MaxStrongProfiles {
+		er.evictExpiredStrongLocked(now)
+	}
+	if _, ok := er.strong[key]; ok || len(er.strong) < er.cfg.MaxStrongProfiles {
+		er.strong[key] = &next
+	}
+	return ResolvedEntity{
+		EntityKey:     "strong:" + strongID,
+		Anchor:        AnchorStrong,
+		Profile:       profile,
+		DriftDetected: reason != "",
+		DriftReason:   reason,
+	}, nil
 }
 
 func (er *EntityResolver) resolveSoftLocked(owner, ip string, sharedIP bool, profile ClientProfile, now time.Time) ResolvedEntity {

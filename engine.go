@@ -525,16 +525,16 @@ func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, 
 	if prelim.Level == TrustNone {
 		return prelim
 	}
-	// Check 7-day ban history on strong identifiers (fail-closed on recent ban history).
+	// Check 7-day ban history on strong identifiers (fail-closed: unknown history counts as recent).
 	if subject != "" {
 		subID := Identifier{Kind: KindSubject, Digest: IdentityDigest(e.secret, KindSubject, subject)}
-		if flagged, err := e.store.Flagged(ctx, host, tenant, subID, now); err == nil && flagged {
+		if flagged, err := e.store.Flagged(ctx, host, tenant, subID, now); err != nil || flagged {
 			in.Flagged = true
 			return AssessTrust(in, e.trustCfg)
 		}
 	}
 	if deviceID != "" {
-		if flagged, err := e.store.Flagged(ctx, host, tenant, e.deviceIdentifier(deviceID), now); err == nil && flagged {
+		if flagged, err := e.store.Flagged(ctx, host, tenant, e.deviceIdentifier(deviceID), now); err != nil || flagged {
 			in.Flagged = true
 			return AssessTrust(in, e.trustCfg)
 		}
@@ -968,7 +968,15 @@ func (e *Engine) resolveRequestEntity(ctx context.Context, r *http.Request, owne
 		}
 	}
 
-	res := e.resolver.Resolve(owner, ip, sharedIP, strongID, profile, now)
+	var res ResolvedEntity
+	err := errors.ErrUnsupported
+	if shared, ok := e.store.(IdentityBaselineStore); ok && strongID != "" {
+		res, err = e.resolver.resolveStrongShared(ctx, shared, owner, strongID, profile, now)
+	}
+	// Without a shared baseline, drift is judged by what this engine has seen.
+	if err != nil {
+		res = e.resolver.Resolve(owner, ip, sharedIP, strongID, profile, now)
+	}
 	dec.Entity = res
 	if res.DriftDetected {
 		dec.Signals = append(dec.Signals, SignalIdentityDrift)
@@ -1572,6 +1580,14 @@ func (c *ttlCache) set(key string, now time.Time, ttl time.Duration) {
 			if !now.Before(v) {
 				delete(c.entries, k)
 			}
+		}
+		// Entries only save repeated store writes, so any of them may go. Freeing a
+		// quarter keeps a full cache from being scanned again on every insert.
+		for k := range c.entries {
+			if len(c.entries) <= maxCacheSize*3/4 {
+				break
+			}
+			delete(c.entries, k)
 		}
 	}
 	c.entries[key] = now.Add(ttl)
