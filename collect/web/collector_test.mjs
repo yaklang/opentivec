@@ -295,7 +295,10 @@ function createMockEnv(opts = {}) {
 }
 
 async function runCollector(code, opts = {}) {
-  const env = createMockEnv(opts);
+  return runInEnv(code, createMockEnv(opts));
+}
+
+async function runInEnv(code, env) {
   const ctx = vm.createContext(env.sandbox);
   new vm.Script(code, { filename: "collector.js" }).runInContext(ctx);
   // Allow async microtasks & timers to finish.
@@ -394,6 +397,47 @@ test("collector.js sends restore token from localStorage or IndexedDB and clears
   assert.equal(envIDB.posts[0].body.data.restore, "saved_idb_token");
   assert.equal(envIDB.localMap.get("_otv_k"), "refreshed_token");
   assert.equal(envIDB.idbStores.get("k").get("d"), "refreshed_token");
+});
+
+test("collector.js restores the latest token after a failed localStorage write", async () => {
+  const env = createMockEnv({
+    initialLocalStorage: { _otv_k: "old_token" },
+    initialIDB: { d: "old_token" },
+    responseToken: "new_token",
+  });
+  env.sandbox.localStorage.setItem = () => {
+    throw new Error("quota exceeded");
+  };
+  await runInEnv(source, env);
+  await runInEnv(source, env);
+  assert.deepEqual(env.posts.map((p) => p.body.data.restore), ["old_token", "new_token"]);
+});
+
+test("collector.js keeps both copies equal when overlapping runs finish out of order", async () => {
+  const env = createMockEnv({ initialLocalStorage: { _otv_k: "old_token" } });
+  const tokens = ["first_token", "second_token"];
+  env.sandbox.fetch = async () => {
+    const d = tokens.shift();
+    return { ok: true, json: async () => ({ d }) };
+  };
+  // Delay the first run's IndexedDB connection until the second run has written.
+  const delays = [30, 0];
+  const { indexedDB } = env.sandbox;
+  env.sandbox.indexedDB = {
+    open(...args) {
+      const proxy = {};
+      setTimeout(() => {
+        const req = indexedDB.open(...args);
+        proxy.result = req.result;
+        req.onupgradeneeded = () => proxy.onupgradeneeded();
+        req.onsuccess = () => proxy.onsuccess();
+      }, delays.shift());
+      return proxy;
+    },
+  };
+  await Promise.all([runInEnv(source, env), runInEnv(source, env)]);
+  assert.equal(env.localMap.get("_otv_k"), "second_token");
+  assert.equal(env.idbStores.get("k").get("d"), "second_token");
 });
 
 test("collector.js reports canvas_noise and env_mismatch abnormal signals", async () => {

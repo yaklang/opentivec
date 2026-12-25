@@ -484,22 +484,33 @@
       });
     }
 
-    async function readCopy() {
+    function readLocal() {
       try {
-        const local = localStorage.getItem(COPY_KEY);
-        if (local) return local;
-      } catch (_) {}
-      return idb("readonly", (store) => store.get(IDB_RECORD_KEY));
+        return localStorage.getItem(COPY_KEY) || "";
+      } catch (_) {
+        return "";
+      }
+    }
+
+    async function readCopy() {
+      return readLocal() || idb("readonly", (store) => store.get(IDB_RECORD_KEY));
     }
 
     async function writeCopy(token) {
       try {
         if (token) localStorage.setItem(COPY_KEY, token);
         else localStorage.removeItem(COPY_KEY);
-      } catch (_) {}
-      await idb("readwrite", (store) =>
-        token ? store.put(token, IDB_RECORD_KEY) : store.delete(IDB_RECORD_KEY)
-      );
+      } catch (_) {
+        // An older token left here would be read before the new IndexedDB copy.
+        try {
+          localStorage.removeItem(COPY_KEY);
+        } catch (_) {}
+      }
+      await idb("readwrite", (store) => {
+        // An overlapping run may have stored a newer token while the database was opening.
+        const latest = readLocal() || token;
+        return latest ? store.put(latest, IDB_RECORD_KEY) : store.delete(IDB_RECORD_KEY);
+      });
     }
 
     async function collect() {
