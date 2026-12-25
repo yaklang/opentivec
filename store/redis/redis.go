@@ -10,7 +10,8 @@
 //
 // PutBan, InheritBan and LiftEntity can return redis.TxFailedErr if a concurrent
 // update invalidates the entity's membership, or if it moves an identifier or extends
-// its ban beyond the one being written. PutBan calls that race to create an entity for
+// its ban beyond the one being written. PutBan and InheritBan also return it if the entity
+// was extended or otherwise changed meanwhile. PutBan calls that race to create an entity for
 // the same identifier retry and join a single entity. With cluster hash tags, the
 // entity, its pointers and its other cross-slot references commit separately, in that
 // order: pointers are still replaced only if unchanged, and the entity is restored if they
@@ -830,17 +831,16 @@ func (s *Store) tryCommitBan(ctx context.Context, entity string, previous active
 				return errPending
 			}
 		}
-		current, err := tx.HMGet(ctx, key, "ids", "owners", "expires_ms").Result()
+		current, err := tx.HGetAll(ctx, key).Result()
 		if err != nil {
 			return err
 		}
-		currentIDs, _ := current[0].(string)
-		currentOwners, _ := current[1].(string)
-		currentExpires, _ := current[2].(string)
-		currentMs, _ := strconv.ParseInt(currentExpires, 10, 64)
-		previousMs, _ := strconv.ParseInt(previous.fields["expires_ms"], 10, 64)
-		// An expiry only becomes earlier when the update that wrote it is undone.
-		if currentIDs != previous.fields["ids"] || currentOwners != previous.fields["owners"] || currentMs < previousMs {
+		stale := current["ids"] != previous.fields["ids"] || current["owners"] != previous.fields["owners"]
+		if len(update.keys) > 0 {
+			// Unlike a lift, an update writes or restores the other fields too.
+			stale = !maps.Equal(current, previous.fields)
+		}
+		if stale {
 			return goredis.TxFailedErr
 		}
 		if !s.clusterHashTags {

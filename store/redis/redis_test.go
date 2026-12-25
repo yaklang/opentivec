@@ -2398,16 +2398,123 @@ func TestMoveRejectsShorterConcurrentExtension(t *testing.T) {
 	}
 }
 
-// pointerWatch runs action once, after an entity is written and before its pointers are.
+// The other caller extends the entity being updated, through an identifier that is not replaced.
+func TestStaleUpdateKeepsConcurrentExtension(t *testing.T) {
+	const host = "example.com"
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	put := func(s *redis.Store, now time.Time, reason string, ids ...opentivec.Identifier) error {
+		_, err := s.PutBan(t.Context(), opentivec.Ban{Host: host, Reason: reason}, ids, now)
+		return err
+	}
+	updates := map[string]func(s *redis.Store, now time.Time) error{
+		"extend": func(s *redis.Store, now time.Time) error {
+			return put(s, now, "", device("x", 30*time.Minute))
+		},
+		"inherit": func(s *redis.Store, now time.Time) error {
+			return s.InheritBan(t.Context(), host, "", device("a", 0), device("b", 0), now)
+		},
+		"move": func(s *redis.Store, now time.Time) error {
+			return put(s, now, "", device("x", time.Minute), device("c", time.Minute))
+		},
+	}
+	for _, tagged := range []bool{false, true} {
+		for name, update := range updates {
+			t.Run(fmt.Sprintf("cluster_tags=%t/%s", tagged, name), func(t *testing.T) {
+				opt := redis.WithClusterHashTags(tagged)
+				s, mr := newTestStore(t, opt)
+				now := time.Unix(1_800_000_000, 0)
+				mustPut := func(reason string, ids ...opentivec.Identifier) {
+					t.Helper()
+					if err := put(s, now, reason, ids...); err != nil {
+						t.Fatal(err)
+					}
+				}
+				mustPut("first", device("a", 10*time.Minute), device("x", 10*time.Minute))
+				mustPut("second", device("b", time.Hour))
+				mustPut("third", device("c", 3*time.Hour))
+				mustPut("fourth", device("d", 10*time.Minute))
+
+				client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+				t.Cleanup(func() { _ = client.Close() })
+				// If the stale move got past the entity, moving c away would make it undo its update.
+				client.AddHook(&pointerWatch{
+					beforeWatch: beforeWatch{action: func() { mustPut("", device("d", time.Minute), device("c", time.Minute)) }},
+					first:       func() { mustPut("extended", device("a", 2*time.Hour)) },
+				})
+				if err := update(redis.New(client, opt), now); !errors.Is(err, goredis.TxFailedErr) {
+					t.Errorf("stale update: err=%v, want %v", err, goredis.TxFailedErr)
+				}
+
+				later := now.Add(90 * time.Minute)
+				mr.FastForward(90 * time.Minute)
+				hits, _, err := s.LookupBans(t.Context(), host, "", []opentivec.Identifier{device("a", 0)}, later)
+				if err != nil || len(hits) != 1 || hits[0].Left != 30*time.Minute {
+					t.Fatalf("extended ban = %+v, err=%v, want 30m left", hits, err)
+				}
+				recs, err := s.ListBans(t.Context(), opentivec.SiteScope(host), later)
+				if err != nil {
+					t.Fatal(err)
+				}
+				i := slices.IndexFunc(recs, func(rec opentivec.BanRecord) bool { return rec.ID == hits[0].Entity })
+				if i < 0 || recs[i].Reason != "extended" {
+					t.Errorf("listed bans = %+v, want the extended one", recs)
+				}
+			})
+		}
+	}
+}
+
+// Extending an entity does not change what lifting it removes.
+func TestLiftIgnoresConcurrentExtension(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			opt := redis.WithClusterHashTags(tagged)
+			s, mr := newTestStore(t, opt)
+			now := time.Unix(1_800_000_000, 0)
+			ban := opentivec.Ban{Host: "example.com"}
+			id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "a", TTLMs: time.Minute.Milliseconds()}
+			entity, err := s.PutBan(ctx, ban, []opentivec.Identifier{id}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			client.AddHook(&beforeWatch{action: func() {
+				id.TTLMs = time.Hour.Milliseconds()
+				if _, err := s.PutBan(ctx, ban, []opentivec.Identifier{id}, now); err != nil {
+					t.Error(err)
+				}
+			}})
+			if err := redis.New(client, opt).LiftEntity(ctx, ban.Scope(), entity, now); err != nil {
+				t.Fatal(err)
+			}
+			checkBans(t, s, ban.Host, map[string][]string{}, now)
+			if hits, _, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{id}, now); err != nil || len(hits) != 0 {
+				t.Errorf("lifted ban still hits: %+v, err=%v", hits, err)
+			}
+		})
+	}
+}
+
+// pointerWatch runs action once, after an entity is written and before its pointers are. It
+// runs first, if set, before the entity is watched.
 type pointerWatch struct {
 	beforeWatch
+	first   func()
 	watches int
 }
 
 func (h *pointerWatch) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
 	return func(ctx context.Context, cmd goredis.Cmder) error {
 		if cmd.Name() == "watch" {
-			if h.watches++; h.watches == 2 {
+			h.watches++
+			if h.watches == 1 && h.first != nil {
+				h.first()
+			}
+			if h.watches == 2 {
 				h.action()
 			}
 		}
