@@ -18,6 +18,18 @@ const EXPECTED_FEATURES = [
   "sc", "sa", "cd", "pr", "tp", "pt", "lg", "sq",
 ];
 
+// Grants an exclusive lock in request order, as Web Locks do.
+function mockLocks() {
+  let last = Promise.resolve();
+  return {
+    request(_name, _options, work) {
+      const held = last.then(work);
+      last = held.catch(() => {});
+      return held;
+    },
+  };
+}
+
 function createMockEnv(opts = {}) {
   const posts = [];
   const localMap = new Map(Object.entries(opts.initialLocalStorage || {}));
@@ -224,6 +236,8 @@ function createMockEnv(opts = {}) {
     },
   };
 
+  if (!opts.omitLocks) navigator.locks = mockLocks();
+
   const screen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24 };
   const speechSynthesis = { getVoices: () => [{ name: "English" }] };
   const matchMedia = (q) => ({ matches: q === "(pointer: fine)" });
@@ -237,6 +251,7 @@ function createMockEnv(opts = {}) {
     Math,
     Date,
     performance,
+    AbortController,
     Object,
     Array,
     Uint8Array,
@@ -436,6 +451,8 @@ async function runOverlapping(env, tokens) {
     const d = responses.shift();
     return { ok: true, json: async () => ({ d }) };
   };
+  // Browsers round the clock, so both runs may see the same time.
+  env.sandbox.performance = { timeOrigin: Date.now(), now: () => 5 };
   const delays = [30, 0];
   const { indexedDB } = env.sandbox;
   env.sandbox.indexedDB = {
@@ -500,11 +517,59 @@ test("collector.js keeps an unchanged localStorage copy when rewriting it fails"
   assert.equal(env.localMap.get("_otv_k"), "same_token");
 });
 
-test("collector.js still updates IndexedDB after the clock was set back", async () => {
-  const env = await runCollector(source, {
-    initialIDB: { d: "old_token", t: Date.now() + 86400000 },
-    responseToken: "new_token",
+for (const next of ["new_token", ""]) {
+  test(`collector.js replaces a copy stored by a tab whose clock runs ahead with "${next}"`, async () => {
+    const env = createMockEnv({ responseToken: "old_token" });
+    env.sandbox.performance = { timeOrigin: Date.now() + 200, now: () => performance.now() - start };
+    const start = performance.now();
+    await runInEnv(source, env);
+
+    env.sandbox.performance = { timeOrigin: Date.now(), now: env.sandbox.performance.now };
+    env.sandbox.fetch = async () => ({ ok: true, json: async () => ({ d: next }) });
+    const { indexedDB } = env.sandbox;
+    env.sandbox.indexedDB = {
+      open(...args) {
+        const proxy = {};
+        setTimeout(() => {
+          const req = indexedDB.open(...args);
+          proxy.result = req.result;
+          req.onsuccess = () => proxy.onsuccess();
+        }, 40);
+        return proxy;
+      },
+    };
+    await runInEnv(source, env);
+    assert.equal(env.localMap.get("_otv_k") || "", next);
+    assert.equal(env.idbStores.get("k").get("d") || "", next);
   });
+}
+
+test("collector.js stores both copies when performance is missing", async () => {
+  const env = createMockEnv({ responseToken: "new_token" });
+  delete env.sandbox.performance;
+  await runInEnv(source, env);
+  assert.equal(env.localMap.get("_otv_k"), "new_token");
+  assert.equal(env.idbStores.get("k").get("d"), "new_token");
+});
+
+for (const tokens of [["first_token", "second_token"], ["first_token", ""], ["", "second_token"]]) {
+  test(`collector.js keeps both copies equal without Web Locks: ${JSON.stringify(tokens)}`, async () => {
+    const env = createMockEnv({ initialLocalStorage: { _otv_k: "old_token" }, omitLocks: true });
+    await runOverlapping(env, tokens);
+    assert.equal(env.localMap.get("_otv_k") || "", tokens[1]);
+    assert.equal(env.idbStores.get("k").get("d") || "", tokens[1]);
+  });
+}
+
+test("collector.js still stores both copies when the lock is never granted", async () => {
+  const env = createMockEnv({ responseToken: "new_token" });
+  env.sandbox.navigator.locks = {
+    request: (_name, { signal }) =>
+      new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+  };
+  env.sandbox.setTimeout = (fn, ms) => setTimeout(fn, ms / 100);
+  await runInEnv(source, env);
+  assert.equal(env.localMap.get("_otv_k"), "new_token");
   assert.equal(env.idbStores.get("k").get("d"), "new_token");
 });
 

@@ -439,7 +439,6 @@
     const IDB_NAME = "_otv_s";
     const IDB_STORE = "k";
     const IDB_RECORD_KEY = "d";
-    const IDB_TIME_KEY = "t";
 
     function idb(mode, work) {
       return new Promise((resolve) => {
@@ -497,12 +496,7 @@
       return readLocal() || idb("readonly", (store) => store.get(IDB_RECORD_KEY));
     }
 
-    function now() {
-      return performance.timeOrigin + performance.now() || Date.now();
-    }
-
-    async function writeCopy(token) {
-      const time = now();
+    async function storeCopy(token) {
       try {
         if (token) localStorage.setItem(COPY_KEY, token);
         else localStorage.removeItem(COPY_KEY);
@@ -512,17 +506,24 @@
           if (readLocal() !== token) localStorage.removeItem(COPY_KEY);
         } catch (_) {}
       }
+      const stored = readLocal() === token;
       await idb("readwrite", (store) => {
-        const last = store.get(IDB_TIME_KEY);
-        last.onsuccess = guard(() => {
-          // An overlapping run already stored a newer result. A time in the future means the clock was set back.
-          if (last.result > time && last.result <= now()) return;
-          if (token) store.put(token, IDB_RECORD_KEY);
-          else store.delete(IDB_RECORD_KEY);
-          store.put(time, IDB_TIME_KEY);
-        });
-        return last;
+        // Without a lock, an overlapping run may have changed localStorage since.
+        const latest = stored ? readLocal() : token;
+        return latest ? store.put(latest, IDB_RECORD_KEY) : store.delete(IDB_RECORD_KEY);
       });
+    }
+
+    async function writeCopy(token) {
+      try {
+        // Overlapping runs, in this tab or another, update both copies one at a time.
+        const wait = new AbortController();
+        setTimeout(() => wait.abort(), 2000);
+        await navigator.locks.request(COPY_KEY, { signal: wait.signal }, () => storeCopy(token));
+      } catch (_) {
+        // Web Locks are unavailable, or the lock was not granted in time.
+        await storeCopy(token);
+      }
     }
 
     async function collect() {
