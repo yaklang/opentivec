@@ -74,7 +74,7 @@ func runMatcher(args []string, stdout, stderr io.Writer) error {
 	l2 := fs.Float64("l2", 1e-3, "L2 regularization penalty")
 	threshold := fs.Float64("threshold", 0.5, "Same-device probability cutoff")
 	minPos := fs.Int("min-positives", 10, "Minimum clean positive pairs required for learned admission")
-	minHardNeg := fs.Int("min-hard-negatives", 5, "Minimum twin_split hard negative pairs required for learned admission")
+	minHardNeg := fs.Int("min-hard-negatives", 5, "Minimum devices with twin_split hard negative pairs required for learned admission")
 	weakNeg := fs.Int("weak-negatives", 0, "Optional maximum sampled cross-device weak negative pairs")
 
 	if err := fs.Parse(args); err != nil {

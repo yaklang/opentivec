@@ -76,9 +76,9 @@ type Config struct {
 	SplitSeed                uint64
 
 	MinTrainPositives     int
-	MinTrainHardNegatives int
+	MinTrainHardNegatives int // Distinct devices with hard negatives.
 	MinValPositives       int
-	MinValHardNegatives   int
+	MinValHardNegatives   int // Distinct devices with hard negatives.
 	MinPositiveRecall     float64
 	MinWeightSamples      int
 
