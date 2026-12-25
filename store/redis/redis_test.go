@@ -1586,3 +1586,230 @@ func testDeviceRisk(t *testing.T, s opentivec.DeviceRiskStore, fp opentivec.Stor
 		t.Fatalf("unknown device: %+v, %v", got, err)
 	}
 }
+
+func TestConcurrentPutBanCreatesOneEntity(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			for range 30 {
+				testConcurrentCreate(t, tagged, false)
+				testConcurrentCreate(t, tagged, true)
+			}
+		})
+	}
+}
+
+// readBarrier holds each client's first pipeline, the pointer lookup, until every client has
+// finished its own.
+type readBarrier struct {
+	once    sync.Once
+	pending *sync.WaitGroup
+}
+
+func (b *readBarrier) DialHook(next goredis.DialHook) goredis.DialHook          { return next }
+func (b *readBarrier) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook { return next }
+func (b *readBarrier) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		err := next(ctx, cmds)
+		if len(cmds) > 0 && cmds[0].Name() == "get" {
+			b.once.Do(func() {
+				b.pending.Done()
+				b.pending.Wait()
+			})
+		}
+		return err
+	}
+}
+
+// testConcurrentCreate bans one shared identifier from several callers at once. With stale set,
+// each caller's own identifier comes first and still points to a missing entity.
+func testConcurrentCreate(t *testing.T, tagged, stale bool) {
+	t.Helper()
+	ctx := t.Context()
+	opts := []redis.Option{redis.WithClusterHashTags(tagged), redis.WithTimeout(10 * time.Second)}
+	s, mr := newTestStore(t, opts...)
+	now := time.Unix(1_800_000_000, 0)
+	ban := opentivec.Ban{Host: "example.com"}
+	shared := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "shared", TTLMs: 60_000}
+
+	const callers = 8
+	entities := make([]string, callers)
+	errs := make([]error, callers)
+	var wg, pending sync.WaitGroup
+	pending.Add(callers)
+	for i := range callers {
+		client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+		defer func() { _ = client.Close() }()
+		client.AddHook(&readBarrier{pending: &pending})
+		caller := redis.New(client, opts...)
+		own := opentivec.Identifier{Kind: opentivec.KindSession, Digest: fmt.Sprint(i), TTLMs: 60_000}
+		if stale {
+			if err := mr.Set(s.IDKey(ban.Scope(), own), "missing"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wg.Go(func() {
+			entities[i], errs[i] = caller.PutBan(ctx, ban, []opentivec.Identifier{own, shared}, now)
+		})
+	}
+	wg.Wait()
+
+	if err := errors.Join(errs...); err != nil {
+		t.Fatalf("PutBan: %v", err)
+	}
+	if got := slices.Compact(slices.Sorted(slices.Values(entities))); len(got) != 1 {
+		t.Fatalf("callers got different entities: %v", got)
+	}
+	recs, err := s.ListBans(ctx, ban.Scope(), now)
+	if err != nil || len(recs) != 1 || recs[0].Level != 1 || len(recs[0].Identifiers) != callers+1 {
+		t.Fatalf("expected one level-1 entity with every identifier, got %+v, err=%v", recs, err)
+	}
+	if count, err := mr.Get(s.HistoryKey(ban.Scope(), shared)); err != nil || count != "1" {
+		t.Fatalf("one ban counted %q times, err=%v", count, err)
+	}
+	stored := 0
+	for _, key := range mr.Keys() {
+		if strings.HasPrefix(key, "otv:ban:e:") {
+			stored++
+		}
+	}
+	if stored != 1 {
+		t.Fatalf("expected one stored entity, got %d", stored)
+	}
+}
+
+func TestPutBanJoinsActiveEntityBehindStalePointers(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+			start := time.Unix(1_800_000_000, 0)
+			now := start.Add(2 * time.Minute)
+			ban := opentivec.Ban{Host: "example.com"}
+			missing := opentivec.Identifier{Kind: opentivec.KindSession, Digest: "missing", TTLMs: 60_000}
+			expired := opentivec.Identifier{Kind: opentivec.KindSession, Digest: "expired", TTLMs: 60_000}
+			live := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "live", TTLMs: 60_000}
+			if err := mr.Set(s.IDKey(ban.Scope(), missing), "missing"); err != nil {
+				t.Fatal(err)
+			}
+			// The server clock does not move, so this entity stays stored past its expiry.
+			if _, err := s.PutBan(ctx, ban, []opentivec.Identifier{expired}, start); err != nil {
+				t.Fatal(err)
+			}
+			want, err := s.PutBan(ctx, ban, []opentivec.Identifier{live}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := s.PutBan(ctx, ban, []opentivec.Identifier{missing, expired, live}, now)
+			if err != nil || got != want {
+				t.Fatalf("PutBan: got %q err=%v, want the active entity %q", got, err, want)
+			}
+			recs, err := s.ListBans(ctx, ban.Scope(), now)
+			if err != nil || len(recs) != 1 || recs[0].Level != 1 || len(recs[0].Identifiers) != 3 {
+				t.Fatalf("expected one level-1 entity with every identifier, got %+v, err=%v", recs, err)
+			}
+			if count, err := mr.Get(s.HistoryKey(ban.Scope(), live)); err != nil || count != "1" {
+				t.Fatalf("one ban counted %q times, err=%v", count, err)
+			}
+		})
+	}
+}
+
+func TestLateGraceKeySuppressesNewEntity(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			opt := redis.WithClusterHashTags(tagged)
+			s, mr := newTestStore(t, opt)
+			now := time.Unix(1_800_000_000, 0)
+			ban := opentivec.Ban{Host: "example.com", GraceKey: "grace"}
+			dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+			// A pointer to a missing entity makes PutBan read it before creating a new one.
+			if err := mr.Set(s.IDKey(ban.Scope(), dev), "missing"); err != nil {
+				t.Fatal(err)
+			}
+			client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			other := redis.New(interleavedRead{client, func() { _ = mr.Set(ban.GraceKey, "1") }}, opt)
+			if id, err := other.PutBan(ctx, ban, []opentivec.Identifier{dev}, now); err != nil || id != "" {
+				t.Fatalf("late grace must suppress the ban: id=%q err=%v", id, err)
+			}
+			if mr.Exists(s.HistoryKey(ban.Scope(), dev)) || mr.Exists(s.IndexKey(ban.Scope())) {
+				t.Fatal("a suppressed ban left history or an index entry behind")
+			}
+
+			mr.Del(ban.GraceKey)
+			id, err := s.PutBan(ctx, ban, []opentivec.Identifier{dev}, now)
+			if err != nil || id == "" {
+				t.Fatalf("PutBan over a stale pointer: id=%q err=%v", id, err)
+			}
+			if hits, _, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{dev}, now); err != nil || len(hits) != 1 || hits[0].Entity != id {
+				t.Fatalf("expected the new entity, got %+v, err=%v", hits, err)
+			}
+		})
+	}
+}
+
+func TestLiftEntityClearsEveryOwner(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			s, _ := newTestStore(t, redis.WithClusterHashTags(tagged))
+			now := time.Unix(1_800_000_000, 0)
+			dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+			sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "s"}
+			tenants := []string{"north", "south", ""}
+			entity := ""
+			for _, tenant := range tenants {
+				if err := s.Link(ctx, opentivec.Owner("example.com", tenant), dev, sub, time.Hour, false, now); err != nil {
+					t.Fatalf("Link: %v", err)
+				}
+				id, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com", Tenant: tenant}, []opentivec.Identifier{dev}, now)
+				if err != nil || (entity != "" && id != entity) {
+					t.Fatalf("PutBan(%q): id=%q err=%v, want %q", tenant, id, err, entity)
+				}
+				entity = id
+			}
+			if err := s.LiftEntity(ctx, opentivec.SiteScope("example.com"), entity, now); err != nil {
+				t.Fatalf("LiftEntity: %v", err)
+			}
+			for _, tenant := range tenants {
+				if flagged, err := s.Flagged(ctx, "example.com", tenant, dev, now); err != nil || flagged {
+					t.Errorf("tenant %q: flagged=%t err=%v after lift", tenant, flagged, err)
+				}
+				if linked, err := s.Linked(ctx, opentivec.Owner("example.com", tenant), []opentivec.Identifier{dev}, nil, now); err != nil || len(linked) != 0 {
+					t.Errorf("tenant %q: linked=%+v err=%v after lift", tenant, linked, err)
+				}
+			}
+		})
+	}
+}
+
+// Entities stored without the "owners" field belong to the owner of their host and tenant.
+func TestLiftEntityStoredWithoutOwners(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t)
+	now := time.Unix(1_800_000_000, 0)
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+	put := func(tenant string) string {
+		t.Helper()
+		id, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com", Tenant: tenant}, []opentivec.Identifier{dev}, now)
+		if err != nil {
+			t.Fatalf("PutBan: %v", err)
+		}
+		return id
+	}
+	entity := put("north")
+	if owners := mr.HGet(s.EntityKey(entity), "owners"); owners != "" {
+		t.Fatalf("a single-owner entity must keep its stored layout, got owners=%q", owners)
+	}
+	if id := put("south"); id != entity {
+		t.Fatalf("extension: got %q, want %q", id, entity)
+	}
+	if err := s.LiftEntity(ctx, opentivec.SiteScope("example.com"), entity, now); err != nil {
+		t.Fatalf("LiftEntity: %v", err)
+	}
+	if key := s.HistoryKey(opentivec.TenantScope("north"), dev); mr.Exists(key) {
+		t.Fatal("lift left the first owner's history behind")
+	}
+}

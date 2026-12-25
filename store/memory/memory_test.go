@@ -917,3 +917,140 @@ func testDeviceRisk(t *testing.T, s opentivec.DeviceRiskStore, fp opentivec.Stor
 		t.Fatalf("unknown device: %+v, %v", got, err)
 	}
 }
+
+func TestLiftEntityClearsEveryOwner(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Unix(1_800_000_000, 0)
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+	sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "s"}
+	tenants := []string{"north", "south", ""}
+	entity := ""
+	for _, tenant := range tenants {
+		if err := s.Link(ctx, opentivec.Owner("example.com", tenant), dev, sub, time.Hour, false, now); err != nil {
+			t.Fatalf("Link: %v", err)
+		}
+		id, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com", Tenant: tenant}, []opentivec.Identifier{dev}, now)
+		if err != nil || (entity != "" && id != entity) {
+			t.Fatalf("PutBan(%q): id=%q err=%v, want %q", tenant, id, err, entity)
+		}
+		entity = id
+	}
+	if err := s.LiftEntity(ctx, opentivec.SiteScope("example.com"), entity, now); err != nil {
+		t.Fatalf("LiftEntity: %v", err)
+	}
+	for _, tenant := range tenants {
+		if flagged, err := s.Flagged(ctx, "example.com", tenant, dev, now); err != nil || flagged {
+			t.Errorf("tenant %q: flagged=%t err=%v after lift", tenant, flagged, err)
+		}
+		if linked, err := s.Linked(ctx, opentivec.Owner("example.com", tenant), []opentivec.Identifier{dev}, nil, now); err != nil || len(linked) != 0 {
+			t.Errorf("tenant %q: linked=%+v err=%v after lift", tenant, linked, err)
+		}
+	}
+}
+
+func TestSweepDropsExpiredState(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1_800_000_000, 0)
+	// populate writes at least one entry of every kind for the visitor named by seed.
+	populate := func(s *memory.Store, seed string, now time.Time) {
+		t.Helper()
+		host := seed + ".example.com"
+		dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: seed, TTLMs: 60_000}
+		other := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "other-" + seed, TTLMs: 60_000}
+		lifted, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{other}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.LiftEntity(ctx, opentivec.SiteScope(host), lifted, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{dev}, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Link(ctx, host, dev, other, time.Hour, false, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.StoreFingerprint(ctx, host, seed, seed, "", makeFeatures(seed), "10.0.0.0", nil, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RecordEgressDevice(ctx, host, "ip", seed, time.Hour, 1, now); err != nil {
+			t.Fatal(err)
+		}
+		s.SetGrace(seed, time.Minute, now)
+	}
+
+	s := memory.New()
+	populate(s, "a", now)
+	populate(s, "b", now)
+	later := now.Add(31 * 24 * time.Hour)
+	populate(s, "c", later)
+	for kind, size := range s.StateSize() {
+		if size != 1 {
+			t.Errorf("%s: %d entries tracked after expiry, want only the live one", kind, size)
+		}
+	}
+}
+
+func TestEveryWriterSweeps(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1_800_000_000, 0)
+	later := now.Add(31 * 24 * time.Hour)
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+	for name, write := range map[string]func(*memory.Store) error{
+		"PutBan": func(s *memory.Store) error {
+			_, err := s.PutBan(ctx, opentivec.Ban{Host: "a.com"}, []opentivec.Identifier{dev}, later)
+			return err
+		},
+		"Link": func(s *memory.Store) error { return s.Link(ctx, "a.com", dev, dev, time.Hour, false, later) },
+		"RecordEgressDevice": func(s *memory.Store) error {
+			_, err := s.RecordEgressDevice(ctx, "a.com", "ip", "d", time.Hour, 1, later)
+			return err
+		},
+		"SetGrace": func(s *memory.Store) error { s.SetGrace("later", time.Hour, later); return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := memory.New()
+			if _, err := s.StoreFingerprint(ctx, "a.com", "d", "d", "", makeFeatures("d"), "", nil, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := write(s); err != nil {
+				t.Fatal(err)
+			}
+			if size := s.StateSize()["fingerprints"]; size != 0 {
+				t.Fatalf("%d expired fingerprints left", size)
+			}
+		})
+	}
+}
+
+func TestSweepKeepsLiveState(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Unix(1_800_000_000, 0)
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+	entity, err := s.PutBan(ctx, opentivec.Ban{Host: "a.com"}, []opentivec.Identifier{dev}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StoreFingerprint(ctx, "a.com", "d", "d", "", makeFeatures("d"), "", nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// The ban has expired, but its history and fingerprint have not.
+	now = now.Add(6 * 24 * time.Hour)
+	s.SetGrace("sweep", time.Minute, now)
+	if flagged, err := s.Flagged(ctx, "a.com", "", dev, now); err != nil || !flagged {
+		t.Fatalf("expected live history: flagged=%t err=%v", flagged, err)
+	}
+	if risk, err := s.DeviceRisk(ctx, "a.com", "d", "", now); err != nil || len(risk.Features) == 0 {
+		t.Fatalf("expected a live fingerprint, got %+v, err=%v", risk, err)
+	}
+	// Lifting an expired ban still clears the history it left.
+	if err := s.LiftEntity(ctx, opentivec.SiteScope("a.com"), entity, now); err != nil {
+		t.Fatal(err)
+	}
+	if flagged, err := s.Flagged(ctx, "a.com", "", dev, now); err != nil || flagged {
+		t.Fatalf("expected no history after lift: flagged=%t err=%v", flagged, err)
+	}
+}
