@@ -525,16 +525,16 @@ func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, 
 	if prelim.Level == TrustNone {
 		return prelim
 	}
-	// Check 7-day ban history on strong identifiers (fail-closed on recent ban history).
+	// Check 7-day ban history on strong identifiers (fail-closed: unknown history counts as recent).
 	if subject != "" {
 		subID := Identifier{Kind: KindSubject, Digest: IdentityDigest(e.secret, KindSubject, subject)}
-		if flagged, err := e.store.Flagged(ctx, host, tenant, subID, now); err == nil && flagged {
+		if flagged, err := e.store.Flagged(ctx, host, tenant, subID, now); err != nil || flagged {
 			in.Flagged = true
 			return AssessTrust(in, e.trustCfg)
 		}
 	}
 	if deviceID != "" {
-		if flagged, err := e.store.Flagged(ctx, host, tenant, e.deviceIdentifier(deviceID), now); err == nil && flagged {
+		if flagged, err := e.store.Flagged(ctx, host, tenant, e.deviceIdentifier(deviceID), now); err != nil || flagged {
 			in.Flagged = true
 			return AssessTrust(in, e.trustCfg)
 		}
