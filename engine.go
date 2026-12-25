@@ -1573,6 +1573,14 @@ func (c *ttlCache) set(key string, now time.Time, ttl time.Duration) {
 				delete(c.entries, k)
 			}
 		}
+		// Entries only save repeated store writes, so any of them may go. Freeing a
+		// quarter keeps a full cache from being scanned again on every insert.
+		for k := range c.entries {
+			if len(c.entries) <= maxCacheSize*3/4 {
+				break
+			}
+			delete(c.entries, k)
+		}
 	}
 	c.entries[key] = now.Add(ttl)
 }
