@@ -34,6 +34,12 @@ type Handler struct {
 	ScriptPath string
 	ReportPath string
 	OnBlock    func(w http.ResponseWriter, r *http.Request, d opentivec.Decision)
+	// OnError observes errors returned by Engine.Evaluate, such as a store timeout.
+	// It must not write a response.
+	OnError func(r *http.Request, err error)
+	// FailClosed rejects requests with HTTP 503 when Engine.Evaluate returns an error.
+	// Defaults to false, which allows them.
+	FailClosed bool
 }
 
 // New creates a Handler with default ScriptPath and ReportPath.
@@ -61,6 +67,13 @@ func (h *Handler) Middleware(next http.Handler) http.Handler {
 		}
 		d, err := h.Engine.Evaluate(w, r)
 		if err != nil {
+			if h.OnError != nil {
+				h.OnError(r, err)
+			}
+			if h.FailClosed {
+				writeError(w, http.StatusServiceUnavailable, "service unavailable")
+				return
+			}
 			d.Allowed = true
 		}
 		req := r.WithContext(context.WithValue(r.Context(), decisionContextKey{}, d))
@@ -69,7 +82,7 @@ func (h *Handler) Middleware(next http.Handler) http.Handler {
 				h.OnBlock(w, req, d)
 				return
 			}
-			defaultBlock(w)
+			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
 		next.ServeHTTP(w, req)
@@ -153,8 +166,8 @@ func (h *Handler) reportPath() string {
 	return DefaultReportPath
 }
 
-func defaultBlock(w http.ResponseWriter) {
+func writeError(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(http.StatusForbidden)
-	_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(`{"error":"` + message + `"}`))
 }

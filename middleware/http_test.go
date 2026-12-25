@@ -25,13 +25,14 @@ type testStore struct {
 	flagged      bool
 	twin         bool
 	fpErr        error
+	lookupErr    error
 }
 
 func (s *testStore) PutBan(_ context.Context, _ opentivec.Ban, _ []opentivec.Identifier, _ time.Time) (string, error) {
 	return "ent-1", nil
 }
 func (s *testStore) LookupBans(_ context.Context, _, _ string, _ []opentivec.Identifier, _ time.Time) ([]opentivec.Hit, int64, error) {
-	return s.hits, 0, nil
+	return s.hits, 0, s.lookupErr
 }
 func (s *testStore) Flagged(_ context.Context, _, _ string, _ opentivec.Identifier, _ time.Time) (bool, error) {
 	return s.flagged, nil
@@ -115,6 +116,51 @@ func TestMiddlewareAllowAndBlock(t *testing.T) {
 	h.Middleware(next).ServeHTTP(recCustom, req)
 	if recCustom.Code != http.StatusTooManyRequests || recCustom.Header().Get("X-Entity") != "ent-1" {
 		t.Fatalf("custom OnBlock failed: code=%d entity=%q", recCustom.Code, recCustom.Header().Get("X-Entity"))
+	}
+}
+
+func TestMiddlewareEvaluationError(t *testing.T) {
+	storeErr := errors.New("store down")
+	for _, tc := range []struct {
+		name       string
+		failClosed bool
+		lookupErr  error
+		wantCode   int
+		wantErrs   int
+	}{
+		{"default allows", false, storeErr, http.StatusOK, 1},
+		{"fail closed rejects", true, storeErr, http.StatusServiceUnavailable, 1},
+		{"fail closed allows healthy store", true, nil, http.StatusOK, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: &testStore{lookupErr: tc.lookupErr}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := New(eng)
+			h.FailClosed = tc.failClosed
+			h.OnBlock = func(http.ResponseWriter, *http.Request, opentivec.Decision) {
+				t.Error("OnBlock called without a ban decision")
+			}
+			var errs []error
+			h.OnError = func(_ *http.Request, err error) { errs = append(errs, err) }
+			nextCalled := false
+			next := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				nextCalled = true
+				if d, ok := DecisionFromContext(r.Context()); !ok || !d.Allowed {
+					t.Errorf("unexpected decision: ok=%t %+v", ok, d)
+				}
+			})
+
+			rec := httptest.NewRecorder()
+			h.Middleware(next).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
+			if rec.Code != tc.wantCode || nextCalled != (tc.wantCode == http.StatusOK) {
+				t.Errorf("code=%d nextCalled=%t, want code %d", rec.Code, nextCalled, tc.wantCode)
+			}
+			if len(errs) != tc.wantErrs || (tc.wantErrs > 0 && !errors.Is(errs[0], storeErr)) {
+				t.Errorf("OnError received %v, want %d errors", errs, tc.wantErrs)
+			}
+		})
 	}
 }
 
