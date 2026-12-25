@@ -1519,14 +1519,16 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 
 	fpk := s.fpKey(owner, deviceDigest)
 	if tokenDigest != "" {
-		isolated, err := probationScript.Run(ctx, s.client, []string{s.recKey(owner, deviceDigest)},
-			"status", tokenDigest, now.Unix(), int64(twinWatch/time.Second)).Bool()
+		expires, err := probationScript.Run(ctx, s.client, []string{s.recKey(owner, deviceDigest)},
+			"status", tokenDigest, now.Unix(), int64(twinWatch/time.Second)).Int64()
 		if err != nil {
 			return 0, false, err
 		}
-		if isolated {
+		if expires != 0 {
 			pfpk := s.probFPKey(owner, deviceDigest, tokenDigest)
-			churn, err := s.replaceFeatures(ctx, pfpk, fpk, s.probChurnKey(owner, deviceDigest, tokenDigest), "", features, twinWatch, now, matcher)
+			// A conflict can isolate the credential through its last valid second.
+			ttl := time.Unix(expires+1, 0).Sub(now)
+			churn, err := s.replaceFeatures(ctx, pfpk, fpk, s.probChurnKey(owner, deviceDigest, tokenDigest), "", features, ttl, now, matcher)
 			if err != nil {
 				return 0, false, err
 			}
@@ -1635,6 +1637,7 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 // Each device has a bounded hash of token -> sequence|issued|expires|conflict.
 // Execute registration and conflict marking on the same Redis key so concurrent
 // clients cannot reuse sequence numbers, overfill the hash or undo a conflict.
+// The status operation returns the last valid Unix second of an active entry, or 0.
 var probationScript = goredis.NewScript(`
 local key = KEYS[1]
 local op, token = ARGV[1], ARGV[2]
@@ -1650,7 +1653,8 @@ local function active(raw)
 end
 
 if op == 'status' then
-    return active(redis.call('HGET', key, token)) and 1 or 0
+    local entry = active(redis.call('HGET', key, token))
+    return entry and entry.expires or 0
 end
 
 local fields = redis.call('HGETALL', key)
