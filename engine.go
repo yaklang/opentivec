@@ -58,7 +58,7 @@ type Config struct {
 	// CookieDomains is an optional list of parent domains for cross-subdomain device cookies.
 	CookieDomains []string
 	// CookieSecure controls the Secure flag on the device cookie.
-	// When nil, it is set if r.TLS != nil or any X-Forwarded-Proto value is "https".
+	// When nil, it is set if r.TLS != nil or the first non-empty X-Forwarded-Proto value is "https".
 	// Set it to true in production when TLS terminates at a proxy, so that it does not
 	// depend on that header.
 	CookieSecure *bool
@@ -1391,13 +1391,20 @@ func (e *Engine) issueDeviceClaims(w http.ResponseWriter, r *http.Request, claim
 	return token, sealed
 }
 
-// forwardedHTTPS reports whether any hop listed in X-Forwarded-Proto used HTTPS. Proxies may
-// append to the header as a list or as repeated lines.
+// forwardedHTTPS reports whether the client-facing (first non-empty) value in X-Forwarded-Proto
+// is "https". Proxies append outer-to-inner as a comma-separated list or repeated header lines,
+// so only the leftmost non-empty entry reflects the external client connection.
 func forwardedHTTPS(r *http.Request) bool {
-	protos := strings.Split(strings.Join(r.Header.Values("X-Forwarded-Proto"), ","), ",")
-	return slices.ContainsFunc(protos, func(proto string) bool {
-		return strings.EqualFold(strings.TrimSpace(proto), "https")
-	})
+	for _, raw := range r.Header.Values("X-Forwarded-Proto") {
+		for _, part := range strings.Split(raw, ",") {
+			proto := strings.TrimSpace(part)
+			if proto == "" {
+				continue
+			}
+			return strings.EqualFold(proto, "https")
+		}
+	}
+	return false
 }
 
 func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner string, features fingerprint.Features, fpMatcher fingerprint.Matcher, now time.Time) (RecoverMatch, error) {
