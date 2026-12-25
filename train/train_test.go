@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -646,5 +647,70 @@ func TestStabilityPairsRespectPerDeviceCap(t *testing.T) {
 	uncapped := train.BuildDataset(events, train.DatasetOptions{})
 	if len(uncapped.StabilityPairs) != uncapped.WeakPositives {
 		t.Fatalf("uncapped stability pairs = %d, want %d", len(uncapped.StabilityPairs), uncapped.WeakPositives)
+	}
+}
+
+func TestHardNegativesHaveBoundedWeightPerDevice(t *testing.T) {
+	ts := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
+	var events []telemetry.Event
+	split := func(dev, tok string, candidate, current fingerprint.Features) {
+		events = append(events,
+			telemetry.Event{Kind: telemetry.KindRecover, Time: ts, Owner: "example.com", Recover: &telemetry.RecoverEvent{
+				DeviceDigest: dev, TokenDigest: tok, Candidate: candidate, Current: current,
+			}},
+			telemetry.Event{Kind: telemetry.KindTwinSplit, Time: ts.Add(time.Minute), Owner: "example.com", TwinSplit: &telemetry.TwinSplitEvent{
+				OldDeviceDigest: dev, OldTokenDigest: tok,
+			}},
+		)
+	}
+	for i := range 20 {
+		dev := fmt.Sprintf("norm-%02d", i)
+		for j := range 2 {
+			events = append(events, telemetry.Event{
+				Kind: telemetry.KindFinger, Time: ts.Add(time.Duration(j) * time.Minute), Owner: "example.com",
+				Finger: &telemetry.FingerEvent{
+					DeviceDigest: dev, TokenDigest: dev, Source: "cookie", Features: makeTestFP(dev, map[string]string{"sc": fmt.Sprint(j)}),
+				},
+			})
+		}
+		dev = fmt.Sprintf("split-%02d", i)
+		split(dev, dev, makeTestFP(dev, nil), makeTestFP(dev, map[string]string{"pf": "p", "tz": "t", "vo": "v"}))
+	}
+	const repeats = 16
+	before, after := makeTestFP("repeated", nil), makeTestFP("repeated", map[string]string{"sc": "s", "tz": "t", "lg": "l"})
+	for i := range repeats {
+		split("repeated", fmt.Sprintf("tok-%02d", i), before, after)
+	}
+
+	for _, limit := range []float64{train.DefaultMaxEntityHardNegativeWeight, 0} {
+		ds := train.BuildDataset(events, train.DatasetOptions{MaxEntityHardNegativeWeight: limit})
+		weights := make(map[string]float64)
+		for _, s := range ds.Samples {
+			if s.Kind == train.PairHardNegative {
+				weights[s.DeviceDigest] += s.Weight
+			}
+		}
+		want := float64(repeats)
+		if limit > 0 {
+			want = limit
+		}
+		if got := weights["repeated"]; math.Abs(got-want) > 1e-9 || weights["split-00"] != 1 || ds.HardNegatives != 20+repeats {
+			t.Errorf("limit %v: repeated device weight = %v, single split weight = %v, hard negatives = %d, want %v, 1 and %d",
+				limit, got, weights["split-00"], ds.HardNegatives, want, 20+repeats)
+		}
+		report, err := train.TrainMatcher(ds, train.MatcherTrainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := infer.NewMatcher(report.Model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m.Model().Learned {
+			t.Fatalf("limit %v: matcher was not learned: %+v", limit, report.Gate)
+		}
+		if got := m.Same(before, after); got != (limit > 0) {
+			t.Errorf("limit %v: learned matcher accepts the drift = %t", limit, got)
+		}
 	}
 }

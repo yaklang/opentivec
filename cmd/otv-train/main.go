@@ -98,10 +98,11 @@ func runMatcher(args []string, stdout, stderr io.Writer) error {
 	}
 
 	ds, err := train.LoadDataset(*eventsPath, train.DatasetOptions{
-		Profile:                  prof,
-		MaxWeakNegatives:         *weakNeg,
-		MaxObservationsPerDevice: train.DefaultMaxObservationsPerDevice,
-		MaxEntityPositiveWeight:  train.DefaultMaxEntityWeight,
+		Profile:                     prof,
+		MaxWeakNegatives:            *weakNeg,
+		MaxObservationsPerDevice:    train.DefaultMaxObservationsPerDevice,
+		MaxEntityPositiveWeight:     train.DefaultMaxEntityWeight,
+		MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
 	})
 	if err != nil {
 		return fmt.Errorf("load dataset: %w", err)

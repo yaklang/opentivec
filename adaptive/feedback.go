@@ -71,11 +71,12 @@ type riskEvalOutcome struct {
 func DatasetOptionsForConfig(baseProfile *fingerprint.Profile, cfg Config) train.DatasetOptions {
 	nc := normalizeConfig(baseProfile, cfg)
 	return train.DatasetOptions{
-		Profile:                  nc.BaseProfile,
-		ProbationTTL:             nc.ProbationTTL,
-		MaxObservationsPerDevice: nc.MaxObservationsPerDevice,
-		MaxEntityPositiveWeight:  nc.MaxEntityPositiveWeight,
-		ReadOnlyFeatures:         true,
+		Profile:                     nc.BaseProfile,
+		ProbationTTL:                nc.ProbationTTL,
+		MaxObservationsPerDevice:    nc.MaxObservationsPerDevice,
+		MaxEntityPositiveWeight:     nc.MaxEntityPositiveWeight,
+		MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		ReadOnlyFeatures:            true,
 	}
 }
 
@@ -113,11 +114,12 @@ func evaluateMatcherCycle(
 	blocked map[string]bool,
 ) matcherEvalOutcome {
 	fullDS := train.BuildDataset(events, train.DatasetOptions{
-		Profile:                  cfg.BaseProfile,
-		ProbationTTL:             cfg.ProbationTTL,
-		MaxObservationsPerDevice: cfg.MaxObservationsPerDevice,
-		MaxEntityPositiveWeight:  cfg.MaxEntityPositiveWeight,
-		ReadOnlyFeatures:         true,
+		Profile:                     cfg.BaseProfile,
+		ProbationTTL:                cfg.ProbationTTL,
+		MaxObservationsPerDevice:    cfg.MaxObservationsPerDevice,
+		MaxEntityPositiveWeight:     cfg.MaxEntityPositiveWeight,
+		MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		ReadOnlyFeatures:            true,
 	})
 	trainDS, valDS := train.SplitDatasetByEntity(fullDS, cfg.ValidationRatio, cfg.SplitSeed)
 

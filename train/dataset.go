@@ -31,10 +31,11 @@ const defaultProbationTTL = 7 * 24 * time.Hour
 // Shared defaults for the offline CLI and rolling learner. The dataset
 // builders still support uncapped analysis when the caller sets no limits.
 const (
-	DefaultValidationRatio                 = 0.25
-	DefaultSplitSeed                uint64 = 0x4f54565f5631
-	DefaultMaxObservationsPerDevice        = 2
-	DefaultMaxEntityWeight                 = 4.0
+	DefaultValidationRatio                    = 0.25
+	DefaultSplitSeed                   uint64 = 0x4f54565f5631
+	DefaultMaxObservationsPerDevice           = 2
+	DefaultMaxEntityWeight                    = 4.0
+	DefaultMaxEntityHardNegativeWeight        = 1.0
 )
 
 // PairSample represents one labeled pairwise fingerprint comparison for training or evaluation.
@@ -78,6 +79,9 @@ type DatasetOptions struct {
 	// MaxEntityPositiveWeight caps the total PairWeakPositive sample weight contributed
 	// by a single (Owner, DeviceDigest). 0 means unlimited.
 	MaxEntityPositiveWeight float64
+	// MaxEntityHardNegativeWeight caps the total PairHardNegative sample weight contributed
+	// by a single (Owner, DeviceDigest). 0 means unlimited.
+	MaxEntityHardNegativeWeight float64
 	// ReadOnlyFeatures indicates input Event feature maps are already immutable and need not be cloned.
 	ReadOnlyFeatures bool
 	// MaxWeakNegatives optionally samples up to N low-weight pairs of devices within the same owner.
@@ -326,6 +330,7 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 		recKeys = append(recKeys, k)
 	}
 	slices.SortFunc(recKeys, compareCredKeys)
+	negIndicesByDevice := make(map[string][]int)
 
 	for _, k := range recKeys {
 		rec := recovers[k]
@@ -342,6 +347,8 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 			continue
 		}
 		if rec.split {
+			devKey := k.owner + "\x00" + k.device
+			negIndicesByDevice[devKey] = append(negIndicesByDevice[devKey], len(ds.Samples))
 			ds.Samples = append(ds.Samples, PairSample{
 				Owner:        k.owner,
 				DeviceDigest: k.device,
@@ -443,21 +450,9 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 		}
 	}
 
-	// Optional anti-poisoning cap on total positive sample weight per (Owner, DeviceDigest).
-	if opts.MaxEntityPositiveWeight > 0 {
-		for _, idxs := range posIndicesByDevice {
-			var total float64
-			for _, idx := range idxs {
-				total += ds.Samples[idx].Weight
-			}
-			if total > opts.MaxEntityPositiveWeight {
-				scale := opts.MaxEntityPositiveWeight / total
-				for _, idx := range idxs {
-					ds.Samples[idx].Weight *= scale
-				}
-			}
-		}
-	}
+	// Optional anti-poisoning caps on total sample weight per (Owner, DeviceDigest).
+	capEntityWeight(ds.Samples, posIndicesByDevice, opts.MaxEntityPositiveWeight)
+	capEntityWeight(ds.Samples, negIndicesByDevice, opts.MaxEntityHardNegativeWeight)
 
 	// Pass 4: Optional deterministic cross-device weak negative sampling when configured.
 	if opts.MaxWeakNegatives > 0 && len(anchorReps) >= 2 {
@@ -496,6 +491,25 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 	}
 
 	return ds
+}
+
+// capEntityWeight scales down each device's samples whose total weight exceeds limit.
+func capEntityWeight(samples []PairSample, indicesByDevice map[string][]int, limit float64) {
+	if limit <= 0 {
+		return
+	}
+	for _, idxs := range indicesByDevice {
+		var total float64
+		for _, idx := range idxs {
+			total += samples[idx].Weight
+		}
+		if total > limit {
+			scale := limit / total
+			for _, idx := range idxs {
+				samples[idx].Weight *= scale
+			}
+		}
+	}
 }
 
 func entityHoldoutSelected(entityKey string, valRatio float64, seed uint64) bool {
