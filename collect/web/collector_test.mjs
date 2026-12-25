@@ -133,22 +133,30 @@ function createMockEnv(opts = {}) {
                   objectStore() {
                     return {
                       get(key) {
-                        const r = { result: storeMap.get(key) };
-                        queueMicrotask(() => tx.oncomplete && tx.oncomplete());
-                        return r;
+                        return request(storeMap.get(key));
                       },
                       put(val, key) {
                         storeMap.set(key, val);
-                        queueMicrotask(() => tx.oncomplete && tx.oncomplete());
-                        return { result: key };
+                        return request(key);
                       },
                       delete(key) {
                         storeMap.delete(key);
-                        queueMicrotask(() => tx.oncomplete && tx.oncomplete());
-                        return { result: undefined };
+                        return request(undefined);
                       },
                     };
                   },
+                };
+                // The transaction completes once every request has been handled.
+                let pending = 0;
+                const request = (result) => {
+                  const r = { result, onsuccess: null };
+                  pending += 1;
+                  queueMicrotask(() => {
+                    if (r.onsuccess) r.onsuccess();
+                    pending -= 1;
+                    if (!pending && tx.oncomplete) tx.oncomplete();
+                  });
+                  return r;
                 };
                 return tx;
               },
@@ -228,6 +236,7 @@ function createMockEnv(opts = {}) {
     Intl,
     Math,
     Date,
+    performance,
     Object,
     Array,
     Uint8Array,
@@ -414,22 +423,19 @@ test("collector.js restores the latest token after a failed localStorage write",
     initialIDB: { d: "old_token" },
     responseToken: "new_token",
   });
-  env.sandbox.localStorage.setItem = () => {
-    throw new Error("quota exceeded");
-  };
+  failLocalWrites(env);
   await runInEnv(source, env);
   await runInEnv(source, env);
   assert.deepEqual(env.posts.map((p) => p.body.data.restore), ["old_token", "new_token"]);
 });
 
-test("collector.js keeps both copies equal when overlapping runs finish out of order", async () => {
-  const env = createMockEnv({ initialLocalStorage: { _otv_k: "old_token" } });
-  const tokens = ["first_token", "second_token"];
+// Runs the collector twice at once; the first run's IndexedDB write lands after the second's.
+async function runOverlapping(env, tokens) {
+  const responses = [...tokens];
   env.sandbox.fetch = async () => {
-    const d = tokens.shift();
+    const d = responses.shift();
     return { ok: true, json: async () => ({ d }) };
   };
-  // Delay the first run's IndexedDB connection until the second run has written.
   const delays = [30, 0];
   const { indexedDB } = env.sandbox;
   env.sandbox.indexedDB = {
@@ -445,8 +451,61 @@ test("collector.js keeps both copies equal when overlapping runs finish out of o
     },
   };
   await Promise.all([runInEnv(source, env), runInEnv(source, env)]);
+  assert.equal(delays.length, 0);
+}
+
+function failLocalWrites(env) {
+  env.sandbox.localStorage.setItem = () => {
+    throw new Error("quota exceeded");
+  };
+}
+
+test("collector.js keeps both copies equal when overlapping runs finish out of order", async () => {
+  const env = createMockEnv({ initialLocalStorage: { _otv_k: "old_token" } });
+  await runOverlapping(env, ["first_token", "second_token"]);
   assert.equal(env.localMap.get("_otv_k"), "second_token");
   assert.equal(env.idbStores.get("k").get("d"), "second_token");
+});
+
+test("collector.js does not bring back a copy cleared by an overlapping run", async () => {
+  const env = createMockEnv({ initialLocalStorage: { _otv_k: "old_token" } });
+  await runOverlapping(env, ["first_token", ""]);
+  assert.equal(env.localMap.has("_otv_k"), false);
+  assert.equal(env.idbStores.get("k").has("d"), false);
+});
+
+test("collector.js keeps a token stored after an overlapping run cleared the copy", async () => {
+  const env = createMockEnv({ initialLocalStorage: { _otv_k: "old_token" } });
+  await runOverlapping(env, ["", "second_token"]);
+  assert.equal(env.localMap.get("_otv_k"), "second_token");
+  assert.equal(env.idbStores.get("k").get("d"), "second_token");
+});
+
+test("collector.js keeps the newer token of overlapping runs when localStorage is not writable", async () => {
+  const env = createMockEnv({ initialLocalStorage: { _otv_k: "old_token" } });
+  failLocalWrites(env);
+  await runOverlapping(env, ["first_token", "second_token"]);
+  assert.equal(env.localMap.has("_otv_k"), false);
+  assert.equal(env.idbStores.get("k").get("d"), "second_token");
+});
+
+test("collector.js keeps an unchanged localStorage copy when rewriting it fails", async () => {
+  const env = createMockEnv({
+    initialLocalStorage: { _otv_k: "same_token" },
+    responseToken: "same_token",
+  });
+  failLocalWrites(env);
+  env.sandbox.indexedDB = undefined;
+  await runInEnv(source, env);
+  assert.equal(env.localMap.get("_otv_k"), "same_token");
+});
+
+test("collector.js still updates IndexedDB after the clock was set back", async () => {
+  const env = await runCollector(source, {
+    initialIDB: { d: "old_token", t: Date.now() + 86400000 },
+    responseToken: "new_token",
+  });
+  assert.equal(env.idbStores.get("k").get("d"), "new_token");
 });
 
 test("collector.js reports canvas_noise and env_mismatch abnormal signals", async () => {

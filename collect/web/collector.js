@@ -439,6 +439,7 @@
     const IDB_NAME = "_otv_s";
     const IDB_STORE = "k";
     const IDB_RECORD_KEY = "d";
+    const IDB_TIME_KEY = "t";
 
     function idb(mode, work) {
       return new Promise((resolve) => {
@@ -496,20 +497,31 @@
       return readLocal() || idb("readonly", (store) => store.get(IDB_RECORD_KEY));
     }
 
+    function now() {
+      return performance.timeOrigin + performance.now() || Date.now();
+    }
+
     async function writeCopy(token) {
+      const time = now();
       try {
         if (token) localStorage.setItem(COPY_KEY, token);
         else localStorage.removeItem(COPY_KEY);
       } catch (_) {
         // An older token left here would be read before the new IndexedDB copy.
         try {
-          localStorage.removeItem(COPY_KEY);
+          if (readLocal() !== token) localStorage.removeItem(COPY_KEY);
         } catch (_) {}
       }
       await idb("readwrite", (store) => {
-        // An overlapping run may have stored a newer token while the database was opening.
-        const latest = readLocal() || token;
-        return latest ? store.put(latest, IDB_RECORD_KEY) : store.delete(IDB_RECORD_KEY);
+        const last = store.get(IDB_TIME_KEY);
+        last.onsuccess = guard(() => {
+          // An overlapping run already stored a newer result. A time in the future means the clock was set back.
+          if (last.result > time && last.result <= now()) return;
+          if (token) store.put(token, IDB_RECORD_KEY);
+          else store.delete(IDB_RECORD_KEY);
+          store.put(time, IDB_TIME_KEY);
+        });
+        return last;
       });
     }
 
