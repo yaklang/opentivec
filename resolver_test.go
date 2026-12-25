@@ -194,3 +194,47 @@ func TestEngineIdentityDriftVetoesTrust(t *testing.T) {
 		t.Fatalf("expected SignalIdentityDrift callback, got %+v", signals)
 	}
 }
+
+func TestResolverTracksNewStrongIdentitiesWhenFull(t *testing.T) {
+	er := opentivec.NewEntityResolver(opentivec.ResolverConfig{MaxStrongProfiles: 2})
+	now := time.Date(2026, 12, 12, 2, 0, 0, 0, time.UTC)
+	resolve := func(id, os string) opentivec.ResolvedEntity {
+		now = now.Add(time.Second)
+		return er.Resolve("app", "", false, id, opentivec.ClientProfile{OSFamily: os}, now)
+	}
+
+	resolve("sub:a", "macos")
+	resolve("sub:b", "macos")
+	resolve("sub:a", "macos") // leaves sub:b as the least recently seen
+	resolve("sub:c", "macos")
+	for _, id := range []string{"sub:a", "sub:c"} {
+		if res := resolve(id, "linux"); !res.DriftDetected {
+			t.Errorf("%s: drift not detected, want its baseline tracked", id)
+		}
+	}
+	if res := resolve("sub:b", "linux"); res.DriftDetected {
+		t.Error("sub:b: drift detected, want its baseline evicted")
+	}
+}
+
+func TestResolverKeepsSoftEntityStableWhenFull(t *testing.T) {
+	er := opentivec.NewEntityResolver(opentivec.ResolverConfig{MaxBuckets: 2})
+	now := time.Date(2026, 12, 12, 2, 0, 0, 0, time.UTC)
+	resolve := func(ip string) string {
+		now = now.Add(time.Second)
+		return er.Resolve("app", ip, false, "", opentivec.ClientProfile{OSFamily: "macos"}, now).EntityKey
+	}
+
+	first := resolve("192.0.2.1")
+	resolve("192.0.2.2")
+	if got := resolve("192.0.2.1"); got != first {
+		t.Fatalf("entity key changed from %s to %s", first, got)
+	}
+	added := resolve("192.0.2.3")
+	if got := resolve("192.0.2.3"); got != added {
+		t.Errorf("new address: entity key changed from %s to %s", added, got)
+	}
+	if got := resolve("192.0.2.1"); got != first {
+		t.Errorf("recently seen address: entity key changed from %s to %s", first, got)
+	}
+}
