@@ -484,22 +484,46 @@
       });
     }
 
-    async function readCopy() {
+    function readLocal() {
       try {
-        const local = localStorage.getItem(COPY_KEY);
-        if (local) return local;
-      } catch (_) {}
-      return idb("readonly", (store) => store.get(IDB_RECORD_KEY));
+        return localStorage.getItem(COPY_KEY) || "";
+      } catch (_) {
+        return "";
+      }
+    }
+
+    async function readCopy() {
+      return readLocal() || idb("readonly", (store) => store.get(IDB_RECORD_KEY));
+    }
+
+    async function storeCopy(token) {
+      try {
+        if (token) localStorage.setItem(COPY_KEY, token);
+        else localStorage.removeItem(COPY_KEY);
+      } catch (_) {
+        // An older token left here would be read before the new IndexedDB copy.
+        try {
+          if (readLocal() !== token) localStorage.removeItem(COPY_KEY);
+        } catch (_) {}
+      }
+      const stored = readLocal() === token;
+      await idb("readwrite", (store) => {
+        // Without a lock, an overlapping run may have changed localStorage since.
+        const latest = stored ? readLocal() : token;
+        return latest ? store.put(latest, IDB_RECORD_KEY) : store.delete(IDB_RECORD_KEY);
+      });
     }
 
     async function writeCopy(token) {
       try {
-        if (token) localStorage.setItem(COPY_KEY, token);
-        else localStorage.removeItem(COPY_KEY);
-      } catch (_) {}
-      await idb("readwrite", (store) =>
-        token ? store.put(token, IDB_RECORD_KEY) : store.delete(IDB_RECORD_KEY)
-      );
+        // Overlapping runs, in this tab or another, update both copies one at a time.
+        const wait = new AbortController();
+        setTimeout(() => wait.abort(), 2000);
+        await navigator.locks.request(COPY_KEY, { signal: wait.signal }, () => storeCopy(token));
+      } catch (_) {
+        // Web Locks are unavailable, or the lock was not granted in time.
+        await storeCopy(token);
+      }
     }
 
     async function collect() {

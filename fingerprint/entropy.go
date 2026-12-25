@@ -77,15 +77,16 @@ func (m *EntropyMatcher) idfLocked(code, digest string) float64 {
 }
 
 // Similarity computes the IDF-weighted similarity between two feature maps,
-// along with stableEqual, stableMismatch, and common feature counts.
+// along with stableEqual, stableMismatch, and common feature counts. An empty digest counts
+// as a missing feature.
 func (m *EntropyMatcher) Similarity(a, b Features) (share float64, stableEqual, stableMismatch, common int) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	var totalW, equalW float64
 	for code, digestA := range a {
-		digestB, ok := b[code]
-		if !ok {
+		digestB := b[code]
+		if digestA == "" || digestB == "" {
 			continue
 		}
 		baseW := m.base.Weights[code]

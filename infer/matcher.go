@@ -284,7 +284,8 @@ func ExtractPairFeatures(
 }
 
 // ExtractPairFeaturesOrdered computes the 6-dimensional pairwise feature vector in deterministic
-// sortedCodes order with zero heap allocations when sortedCodes is precomputed.
+// sortedCodes order with zero heap allocations when sortedCodes is precomputed. An empty digest
+// counts as a missing feature.
 func ExtractPairFeaturesOrdered(
 	prof *fingerprint.Profile,
 	sortedCodes []string,
@@ -305,8 +306,8 @@ func ExtractPairFeaturesOrdered(
 	)
 
 	accumulate := func(code, digestA string) {
-		digestB, ok := b[code]
-		if !ok {
+		digestB := b[code]
+		if digestA == "" || digestB == "" {
 			return
 		}
 		baseW := prof.Weights[code]

@@ -289,3 +289,15 @@ func TestNonFiniteRiskAndMatcherInputs(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractPairFeaturesTreatsEmptyDigestsAsMissing(t *testing.T) {
+	prof := fingerprint.DefaultBrowserProfile()
+	a := fingerprint.Features{"gl": "", "gp": "", "gx": "x", "ft": "same", "cv": "a", "au": ""}
+	b := fingerprint.Features{"gl": "", "gp": "x", "gx": "", "ft": "same", "cv": "b", "tz": ""}
+	for _, codes := range [][]string{nil, SortedProfileCodes(prof)} {
+		x, stable, mismatch, common := ExtractPairFeaturesOrdered(prof, codes, nil, 24, a, b)
+		if x[0] != 3.0/5 || stable != 1 || mismatch != 0 || common != 2 {
+			t.Errorf("codes %v: share=%v stable=%d mismatch=%d common=%d", codes, x[0], stable, mismatch, common)
+		}
+	}
+}

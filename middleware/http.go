@@ -108,7 +108,8 @@ func (h *Handler) ScriptHandler() http.HandlerFunc {
 }
 
 // ReportHandler processes JSON POST reports from the browser collector using collect.ParseReport:
-//   - type "finger": ensures device identity, records fingerprint features, returns {"d": token}
+//   - type "finger": ensures device identity, records fingerprint features, returns {"d": token},
+//     {"d": ""} when local copies are disabled, or {} when no token was issued
 //   - type "abnormal": validates and dispatches anti-fingerprint signal, returns 204
 func (h *Handler) ReportHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -130,14 +131,18 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
+			// An empty "d" clears the browser's copy, so omit it when no token was issued.
+			resp := map[string]string{}
 			if !h.Engine.LocalCopyEnabled() {
-				token = ""
+				resp["d"] = ""
+			} else if token != "" {
+				resp["d"] = token
 			}
 
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(map[string]string{"d": token})
+			_ = json.NewEncoder(w).Encode(resp)
 
 		case collect.ReportTypeAbnormal:
 			if !h.Engine.ReportSignal(r.Context(), r, rep.Action, rep.Detail) {

@@ -210,3 +210,20 @@ func TestSameBeyondDoubtBoundaries(t *testing.T) {
 		t.Fatal("weighted share below 0.90 must fail SameBeyondDoubt")
 	}
 }
+
+func TestEmptyDigestsCountAsMissing(t *testing.T) {
+	a := Features{"gl": "", "gp": "", "gx": "x", "ft": "same", "cv": "a", "au": ""}
+	b := Features{"gl": "", "gp": "x", "gx": "", "ft": "same", "cv": "b", "tz": ""}
+	const wantShare = 3.0 / 5
+
+	if share, stable, common := Similarity(a, b); share != wantShare || stable != 1 || common != 2 {
+		t.Errorf("Profile.Similarity = %v, %d, %d", share, stable, common)
+	}
+	if n := DefaultBrowserProfile().StableMismatches(a, b); n != 0 {
+		t.Errorf("StableMismatches = %d, want 0", n)
+	}
+	share, stable, mismatch, common := NewEntropyMatcher(nil).Similarity(a, b)
+	if share != wantShare || stable != 1 || mismatch != 0 || common != 2 {
+		t.Errorf("EntropyMatcher.Similarity = %v, %d, %d, %d", share, stable, mismatch, common)
+	}
+}

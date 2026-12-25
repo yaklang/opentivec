@@ -137,13 +137,13 @@ func (p *Profile) Parse(raw, scope string) Features {
 }
 
 // Similarity returns the weighted share of equal common features, how many stable features matched,
-// and the total number of common features compared.
+// and the total number of common features compared. An empty digest counts as a missing feature.
 func (p *Profile) Similarity(a, b Features) (share float64, stableEqual, common int) {
 	cfg := p.normalized()
 	total, equal := 0, 0
 	for code, digest := range a {
-		other, ok := b[code]
-		if !ok {
+		other := b[code]
+		if digest == "" || other == "" {
 			continue
 		}
 		weight := cfg.Weights[code]
@@ -196,8 +196,8 @@ func (p *Profile) StableMismatches(a, b Features) int {
 	cfg := p.normalized()
 	mismatches := 0
 	for code, digest := range a {
-		other, ok := b[code]
-		if !ok {
+		other := b[code]
+		if digest == "" || other == "" {
 			continue
 		}
 		if cfg.Weights[code] >= cfg.StableWeight && digest != other {
