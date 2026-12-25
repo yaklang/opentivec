@@ -55,7 +55,8 @@ func Extract64(in Input) EVec64 {
 	if !hasObsHTTP {
 		meta = collect.HeaderMeta(in.Request)
 	}
-	hasHTTP := hasObsHTTP || in.Request != nil
+	// Header order alone does not replace the metadata of Request.
+	hasHTTP := hasObsHTTP || in.Request != nil || len(in.Observation.HTTP.HeaderOrder) > 0
 
 	var ua string
 	switch {
@@ -306,10 +307,14 @@ func hasHTTPMeta(m collect.HTTPMeta) bool {
 		m.AcceptLanguage != "" ||
 		m.AcceptEncoding != "" ||
 		m.SecCHUA != "" ||
+		m.SecCHUAPlatform != "" ||
+		m.SecCHUAMobile != "" ||
 		m.SecFetchSite != "" ||
 		m.SecFetchMode != "" ||
 		m.SecFetchDest != "" ||
 		m.SecFetchUser != "" ||
+		m.XRequestedWith != "" ||
+		m.UpgradeInsecureRequests ||
 		m.HasCookie ||
 		m.HasReferer ||
 		m.HasOrigin

@@ -580,3 +580,38 @@ func TestNormalizeSliceL2SubnormalValues(t *testing.T) {
 		}
 	}
 }
+
+func TestPartialObservationKeepsHTTPFeatures(t *testing.T) {
+	const ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	cases := []struct {
+		name         string
+		http         collect.HTTPMeta
+		mismatch     float32
+		completeness float32
+	}{
+		{"platform", collect.HTTPMeta{SecCHUAPlatform: `"Windows"`}, 1, 0.15},
+		{"mobile", collect.HTTPMeta{SecCHUAMobile: "?0"}, 0, 0.15},
+		{"requested with", collect.HTTPMeta{XRequestedWith: "XMLHttpRequest"}, 0, 0.15},
+		{"upgrade", collect.HTTPMeta{UpgradeInsecureRequests: true}, 0, 0.30},
+		{"header order", collect.HTTPMeta{HeaderOrder: []string{"Host", "User-Agent"}}, 0, 0.15},
+	}
+	for _, c := range cases {
+		v := Extract64(Input{Observation: collect.RequestObservation{HTTP: c.http, UA: collect.ParseUA(ua)}})
+		if v[DimHTTPProtoVersion] != 0.5 ||
+			v[DimCrossLayerHeaderMismatch] != c.mismatch ||
+			math.Abs(float64(v[DimHeaderBrowserCompleteness]-c.completeness)) > 1e-6 {
+			t.Errorf("%s: proto=%v mismatch=%v completeness=%v", c.name,
+				v[DimHTTPProtoVersion], v[DimCrossLayerHeaderMismatch], v[DimHeaderBrowserCompleteness])
+		}
+	}
+}
+
+func TestHeaderOrderObservationKeepsRequestFeatures(t *testing.T) {
+	r := makeChromeRequest()
+	order := []string{"Host", "User-Agent", "Accept"}
+	want := Extract64(Input{Request: r, HeaderOrder: order})
+	got := Extract64(Input{Request: r, Observation: collect.ObserveRequest(nil, collect.WithHeaderOrder(order))})
+	if got != want {
+		t.Fatalf("header order in the observation changed request features:\ngot:  %v\nwant: %v", got, want)
+	}
+}
