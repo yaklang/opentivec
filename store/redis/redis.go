@@ -57,7 +57,7 @@ const (
 	maxCandidates          = 64
 	twinWatch              = 7 * 24 * time.Hour
 	maxProbationsPerDevice = 16
-	maxEgressTracked       = 64
+	minEgressTracked       = 64
 	maxChurnEvents         = 64
 	pendingPoll            = 2 * time.Millisecond
 )
@@ -1890,7 +1890,7 @@ func (s *Store) RecordEgressDevice(ctx context.Context, owner, ipDigest, deviceD
 	pipe := s.client.TxPipeline()
 	pipe.ZAdd(ctx, devKey, goredis.Z{Score: float64(now.UnixMilli()), Member: deviceDigest})
 	pipe.ZRemRangeByScore(ctx, devKey, "-inf", strconv.FormatInt(now.Add(-window).UnixMilli(), 10))
-	pipe.ZRemRangeByRank(ctx, devKey, 0, -(maxEgressTracked + 1))
+	pipe.ZRemRangeByRank(ctx, devKey, 0, -int64(max(minEgressTracked, threshold))-1)
 	pipe.PExpire(ctx, devKey, window)
 	count := pipe.ZCard(ctx, devKey)
 	if _, err := pipe.Exec(ctx); err != nil {

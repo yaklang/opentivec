@@ -861,6 +861,23 @@ func TestBusyEgress(t *testing.T) {
 	}
 }
 
+func TestBusyEgressThresholdAboveTrackingFloor(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newTestStore(t)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	const threshold = 70
+
+	for i := 1; i <= threshold; i++ {
+		busy, err := s.RecordEgressDevice(ctx, "a.com", "ip1", fmt.Sprintf("d%d", i), time.Hour, threshold, now.Add(time.Duration(i)*time.Second))
+		if err != nil || busy != (i == threshold) {
+			t.Fatalf("device %d: busy=%t err=%v", i, busy, err)
+		}
+	}
+	if busy, err := s.IsBusyEgress(ctx, "a.com", "ip1", now.Add(2*time.Minute)); err != nil || !busy {
+		t.Fatalf("IsBusyEgress: busy=%t err=%v", busy, err)
+	}
+}
+
 // manualBanGolden matches the cross-language Redis golden contract fixture
 // copied verbatim from DynamicDefend commit eb546e53
 // (services/proxy/internal/banstore/testdata/manual_ban.json).

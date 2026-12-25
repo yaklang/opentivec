@@ -30,7 +30,7 @@ const (
 	twinWatch              = 7 * 24 * time.Hour
 	sweepInterval          = time.Minute
 	maxProbationsPerDevice = 16
-	maxEgressTracked       = 64
+	minEgressTracked       = 64
 	maxChurnEvents         = 64
 )
 
@@ -955,7 +955,7 @@ func (s *Store) RecordEgressDevice(_ context.Context, owner, ipDigest, deviceDig
 			delete(es.devices, dev)
 		}
 	}
-	evictOldest(es.devices, maxEgressTracked)
+	evictOldest(es.devices, max(minEgressTracked, threshold))
 	es.expiresAt = now.Add(window)
 
 	if len(es.devices) >= threshold {
