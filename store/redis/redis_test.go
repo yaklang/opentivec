@@ -2987,3 +2987,68 @@ func testConcurrentMoves(t *testing.T, tagged bool) {
 		}
 	}
 }
+
+func TestConflictedProbationKeepsFingerprintUntilExpiry(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t)
+	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	expires := t0.Add(opentivec.DefaultDeviceLifetime)
+	store := func(tok string, f fingerprint.Features, now time.Time) (int, bool) {
+		t.Helper()
+		churn, isolated, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", tok, f, "", nil, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return churn, isolated
+	}
+	own := makeFeatures("own")
+	delete(own, "gl")
+
+	store("old", makeFeatures("base"), t0)
+	if err := s.MarkRecovered(ctx, "o", "dev", "tok", t0, expires); err != nil {
+		t.Fatal(err)
+	}
+	store("tok", own, t0)
+	if _, err := s.CheckTwin(ctx, "o", "dev", "old", t0.Add(-time.Hour), t0); err != nil {
+		t.Fatal(err)
+	}
+
+	mr.FastForward(expires.Sub(t0))
+	risk, err := s.DeviceRisk(ctx, "o", "dev", "tok", expires)
+	if want := slices.Sorted(maps.Keys(own)); err != nil || !slices.Equal(risk.Features, want) {
+		t.Errorf("features = %v, %v; want the credential's own %v", risk.Features, err, want)
+	}
+	if churn, isolated := store("tok", own, expires); churn != 0 || !isolated {
+		t.Errorf("unchanged fingerprint: churn=%d isolated=%v, want 0 and true", churn, isolated)
+	}
+	mr.FastForward(time.Second)
+	for _, key := range mr.Keys() {
+		if strings.Contains(key, "tok") {
+			t.Errorf("%s outlived the credential", key)
+		}
+	}
+}
+
+func TestProbationFingerprintSurvivesLastMillisecond(t *testing.T) {
+	ctx := t.Context()
+	s, _ := newTestStore(t)
+	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	expires := t0.Add(time.Hour)
+	now := expires.Add(time.Second - 500*time.Microsecond)
+	own := makeFeatures("own")
+	delete(own, "gl")
+
+	if _, _, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "old", makeFeatures("base"), "", nil, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkRecovered(ctx, "o", "dev", "tok", t0, expires); err != nil {
+		t.Fatal(err)
+	}
+	if _, isolated, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "tok", own, "", nil, now); err != nil || !isolated {
+		t.Fatalf("isolated=%v err=%v, want an active probation", isolated, err)
+	}
+	risk, err := s.DeviceRisk(ctx, "o", "dev", "tok", now)
+	if want := slices.Sorted(maps.Keys(own)); err != nil || !slices.Equal(risk.Features, want) {
+		t.Errorf("features = %v, %v; want the credential's own %v", risk.Features, err, want)
+	}
+}

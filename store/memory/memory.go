@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -856,10 +857,15 @@ func (s *Store) pruneProbations(tbl *probationTable, owner, deviceDigest string,
 	})
 }
 
+var errProbationExpiry = errors.New("opentivec/memory: recovery credential must expire after issuance")
+
 // MarkRecovered registers a recovered credential without displacing an existing one.
 func (s *Store) MarkRecovered(_ context.Context, owner, deviceDigest, tokenDigest string, issued, expiresAt time.Time) error {
 	if deviceDigest == "" || tokenDigest == "" {
 		return nil
+	}
+	if !expiresAt.After(issued) {
+		return errProbationExpiry
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

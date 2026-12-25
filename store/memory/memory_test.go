@@ -1360,3 +1360,24 @@ func TestListBansOmitsReassignedIdentifiers(t *testing.T) {
 	second := put(device("b", time.Hour))
 	checkBans(t, s, host, map[string][]string{first: {"a"}, second: {"b"}}, now)
 }
+
+func TestMarkRecoveredRejectsNonPositiveLifetime(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	if err := s.MarkRecovered(ctx, "o", "dev", "tok-1", now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for _, exp := range []time.Time{now, now.Add(-time.Hour)} {
+		if err := s.MarkRecovered(ctx, "o", "dev", "tok-bad", now, exp); err == nil {
+			t.Errorf("expiresAt %v accepted, want error", exp)
+		}
+		if _, isolated, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "tok-bad", makeFeatures("a"), "", nil, now); err != nil || isolated {
+			t.Errorf("expiresAt %v: isolated=%v err=%v, want no probation", exp, isolated, err)
+		}
+	}
+	if twin, err := s.CheckTwin(ctx, "o", "dev", "tok-1", now, now.Add(time.Second)); err != nil || twin {
+		t.Fatalf("existing probation disturbed: twin=%v err=%v", twin, err)
+	}
+}

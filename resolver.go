@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -419,10 +420,7 @@ func (er *EntityResolver) resolveStrongLocked(owner, strongID string, profile Cl
 	if !ok || now.Sub(base.lastSeen) > er.cfg.Window {
 		if len(er.strong) >= er.cfg.MaxStrongProfiles {
 			er.evictExpiredStrongLocked(now)
-		}
-		if len(er.strong) >= er.cfg.MaxStrongProfiles {
-			// Bounded memory: still return strong anchor without tracking baseline.
-			return res
+			evictOldest(er.strong, er.cfg.MaxStrongProfiles, func(b *strongBaseline) time.Time { return b.lastSeen })
 		}
 		er.strong[key] = &strongBaseline{
 			profile:  profile,
@@ -489,11 +487,10 @@ func (er *EntityResolver) resolveSoftLocked(owner, ip string, sharedIP bool, pro
 	if !ok || now.Sub(bucket.lastSeen) > er.cfg.Window {
 		if len(er.buckets) >= er.cfg.MaxBuckets {
 			er.evictExpiredBucketsLocked(now)
+			evictOldest(er.buckets, er.cfg.MaxBuckets, func(b *ipBucket) time.Time { return b.lastSeen })
 		}
 		bucket = &ipBucket{lastSeen: now}
-		if len(er.buckets) < er.cfg.MaxBuckets {
-			er.buckets[bucketKey] = bucket
-		}
+		er.buckets[bucketKey] = bucket
 	}
 
 	// Prune expired clusters inside this IP bucket.
@@ -583,6 +580,28 @@ func (er *EntityResolver) evictExpiredStrongLocked(now time.Time) {
 		if now.Sub(b.lastSeen) > er.cfg.Window {
 			delete(er.strong, k)
 		}
+	}
+}
+
+// evictOldest deletes the least recently seen entries of m until a sixteenth of limit, and
+// at least one entry, is free. Freeing several at once keeps a full map from being scanned
+// again on every insert.
+func evictOldest[V any](m map[string]V, limit int, lastSeen func(V) time.Time) {
+	excess := len(m) - limit + max(limit/16, 1)
+	if excess <= 0 {
+		return
+	}
+	type entry struct {
+		key  string
+		seen time.Time
+	}
+	entries := make([]entry, 0, len(m))
+	for k, v := range m {
+		entries = append(entries, entry{k, lastSeen(v)})
+	}
+	slices.SortFunc(entries, func(a, b entry) int { return a.seen.Compare(b.seen) })
+	for _, e := range entries[:excess] {
+		delete(m, e.key)
 	}
 }
 
