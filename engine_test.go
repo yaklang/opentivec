@@ -298,6 +298,43 @@ func TestEvaluateTwinSplitOnBan(t *testing.T) {
 	}
 }
 
+func TestDeviceCookieSecureDetection(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name   string
+		proto  []string
+		config *bool
+		want   bool
+	}{
+		{"no header", nil, nil, false},
+		{"http", []string{"http"}, nil, false},
+		{"http list", []string{"http, http"}, nil, false},
+		{"https", []string{"HTTPS"}, nil, true},
+		{"https list", []string{"https,https"}, nil, true},
+		{"https last in list", []string{"http, https"}, nil, true},
+		{"https first in list", []string{"https, http"}, nil, true},
+		{"https in second header", []string{"http", "https"}, nil, true},
+		{"other scheme", []string{"httpsx"}, nil, false},
+		{"configured on", []string{"http"}, &yes, true},
+		{"configured off", []string{"https"}, &no, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, err := NewEngine(Config{Secret: "secret", Store: &stubStore{}, CookieSecure: tc.config})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://app.example.com/", nil)
+			req.Header["X-Forwarded-Proto"] = tc.proto
+			rec := httptest.NewRecorder()
+			eng.EnsureDevice(rec, req, "", nil)
+			cookies := rec.Result().Cookies()
+			if len(cookies) != 1 || cookies[0].Secure != tc.want {
+				t.Fatalf("want one cookie with Secure=%t, got %+v", tc.want, cookies)
+			}
+		})
+	}
+}
+
 func TestEvaluateBusyEgressSparing(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 	banCreated := now.Add(-10 * time.Minute)
