@@ -509,6 +509,7 @@ func isLegacyPreSecFetchUALower(lu string) bool {
 		strings.Contains(lu, "mac os x 10_7") ||
 		strings.Contains(lu, "mac os x 10_8") ||
 		strings.Contains(lu, "presto/") ||
+		strings.Contains(lu, "trident/") ||
 		strings.Contains(lu, "msie ") {
 		return true
 	}

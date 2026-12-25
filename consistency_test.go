@@ -194,6 +194,31 @@ func TestCheckHTTPHeaderConsistency(t *testing.T) {
 			wantReason: "legacy_ua_with_sec_fetch",
 		},
 		{
+			name: "IE 11 UA cannot send Sec-Fetch",
+			headers: map[string]string{
+				"User-Agent":     "Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; rv:11.0) like Gecko",
+				"Sec-Fetch-Site": "none",
+				"Sec-Fetch-Mode": "navigate",
+			},
+			wantMatch:  true,
+			wantReason: "legacy_ua_with_sec_fetch",
+		},
+		{
+			name: "IE 11 UA without Sec-Fetch is clean",
+			headers: map[string]string{
+				"User-Agent": "Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; rv:11.0) like Gecko",
+			},
+			wantMatch: false,
+		},
+		{
+			name: "dual-core shell with a Trident UA and Sec-Fetch is clean",
+			headers: map[string]string{
+				"User-Agent":     "Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; SE 2.X MetaSr 1.0; rv:11.0) like Gecko",
+				"Sec-Fetch-Site": "none",
+			},
+			wantMatch: false,
+		},
+		{
 			name: "bare app UA android with desktop platform hint is clean",
 			headers: map[string]string{
 				"User-Agent":         "android",
