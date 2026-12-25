@@ -17,16 +17,18 @@ func TestLiftedVisitorsAreLinkedAgain(t *testing.T) {
 		name       string
 		hosts      []string
 		sameEngine bool
+		untilLift  time.Duration
 		wait       time.Duration
 	}{
-		{"lift on the same engine", []string{"a.example"}, true, time.Second},
-		{"tenant lift across hosts", []string{"a.example", "b.example"}, true, time.Second},
-		{"lift on another engine", []string{"a.example"}, false, time.Second},
-		{"lift on another engine after its release mark", []string{"a.example"}, false, 10 * time.Minute},
+		{"lift on the same engine", []string{"a.example"}, true, time.Second, time.Second},
+		{"tenant lift across hosts", []string{"a.example", "b.example"}, true, time.Second, time.Second},
+		{"lift on another engine", []string{"a.example"}, false, time.Second, time.Second},
+		{"lift on another engine after its release mark", []string{"a.example"}, false, time.Second, 10 * time.Minute},
+		{"lift on another engine in the same millisecond", []string{"a.example"}, false, 300 * time.Microsecond, time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			now := time.Date(2026, 12, 14, 12, 0, 0, 500_000, time.UTC)
 			st := memory.New()
 			newEngine := func() *opentivec.Engine {
 				eng, err := opentivec.NewEngine(opentivec.Config{
@@ -68,7 +70,7 @@ func TestLiftedVisitorsAreLinkedAgain(t *testing.T) {
 			}
 
 			visit()
-			now = now.Add(time.Second)
+			now = now.Add(tc.untilLift)
 			var entity string
 			for _, host := range tc.hosts {
 				var err error

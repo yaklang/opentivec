@@ -1433,8 +1433,9 @@ func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner 
 
 func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Identifier, issued time.Time, sharedReason string, releasedMs int64, now time.Time) {
 	// Links cached up to the latest lift of these identifiers no longer exist in the store.
+	// Stores truncate the release time to milliseconds, so the whole millisecond counts as before it.
 	validAt := now
-	if stale := time.UnixMilli(releasedMs).Add(linkDedupWindow); stale.After(now) {
+	if stale := time.UnixMilli(releasedMs + 1).Add(linkDedupWindow); stale.After(now) {
 		validAt = stale
 	}
 	byKind := make(map[string][]Identifier, len(ids))
