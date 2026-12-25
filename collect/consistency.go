@@ -110,16 +110,16 @@ func CheckTLSMetaConsistency(ua UATraits, ja4 string) (mismatch bool, reason str
 func platformContradictsUATraits(platform string, ua UATraits) bool {
 	switch {
 	case equalFoldASCII(platform, "windows"):
-		return !ua.OSWindows && (ua.OSLinux || ua.OSMacOS || ua.OSAndroid)
+		return !ua.OSWindows && (ua.OSLinux || ua.OSMacOS || ua.OSAndroid || ua.OSiOS)
 	case equalFoldASCII(platform, "macos"):
-		return !ua.OSMacOS && (ua.OSWindows || ua.OSLinux || ua.OSAndroid)
+		return !ua.OSMacOS && (ua.OSWindows || ua.OSLinux || ua.OSAndroid || ua.OSiOS)
 	case equalFoldASCII(platform, "linux"):
 		if ua.OSAndroid {
 			return false
 		}
-		return !ua.OSLinux && (ua.OSWindows || ua.OSMacOS)
+		return !ua.OSLinux && (ua.OSWindows || ua.OSMacOS || ua.OSiOS)
 	case equalFoldASCII(platform, "android"):
-		return !ua.OSAndroid && (ua.OSWindows || ua.OSMacOS)
+		return !ua.OSAndroid && (ua.OSWindows || ua.OSMacOS || ua.OSiOS)
 	default:
 		return false
 	}
