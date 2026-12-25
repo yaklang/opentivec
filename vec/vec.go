@@ -101,9 +101,10 @@ func NormalizeSliceL2(s []float32) {
 	if sum == 0 {
 		return
 	}
-	inv := float32(1.0 / math.Sqrt(sum))
+	// The reciprocal of a subnormal norm does not fit in float32.
+	inv := 1.0 / math.Sqrt(sum)
 	for i := range s {
-		s[i] *= inv
+		s[i] = float32(float64(s[i]) * inv)
 	}
 }
 

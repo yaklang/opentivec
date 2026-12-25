@@ -29,6 +29,44 @@ type ClassifierModel struct {
 	Learned      bool                                      `json:"learned"`
 }
 
+// UnmarshalJSON decodes a model and requires labels, bias and weights of the exact dimensions.
+// Models that are not learned may omit all three to select the built-in priors.
+func (m *ClassifierModel) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil
+	}
+	type fields ClassifierModel
+	var out ClassifierModel
+	// encoding/json silently pads or truncates arrays, so decode slices.
+	wire := struct {
+		*fields
+		Labels  []vec.EntityType `json:"labels"`
+		Bias    []float32        `json:"bias"`
+		Weights [][]float32      `json:"weights"`
+	}{fields: (*fields)(&out)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if out.Learned || wire.Labels != nil || wire.Bias != nil || wire.Weights != nil {
+		if len(wire.Labels) != ClassifierNumClasses ||
+			len(wire.Bias) != ClassifierNumClasses ||
+			len(wire.Weights) != ClassifierNumClasses {
+			return fmt.Errorf("infer: classifier model requires %d labels, biases and weight rows (got %d, %d and %d)",
+				ClassifierNumClasses, len(wire.Labels), len(wire.Bias), len(wire.Weights))
+		}
+		out.Labels = [ClassifierNumClasses]vec.EntityType(wire.Labels)
+		out.Bias = [ClassifierNumClasses]float32(wire.Bias)
+		for c, row := range wire.Weights {
+			if len(row) != vec.Dim128 {
+				return fmt.Errorf("infer: classifier model requires %d weights for class %d (got %d)", vec.Dim128, c, len(row))
+			}
+			out.Weights[c] = [vec.Dim128]float32(row)
+		}
+	}
+	*m = out
+	return nil
+}
+
 // Classifier is an immutable, lock-free 7-class Softmax classifier over vec.EVec128.
 type Classifier struct {
 	labels  [ClassifierNumClasses]vec.EntityType

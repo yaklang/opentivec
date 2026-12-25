@@ -43,6 +43,32 @@ type MatcherModel struct {
 	Learned        bool                `json:"learned"`
 }
 
+// UnmarshalJSON decodes a model and requires exactly MatcherDim weights.
+// Models that are not learned may omit them.
+func (m *MatcherModel) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil
+	}
+	type fields MatcherModel
+	var out MatcherModel
+	// encoding/json silently pads or truncates arrays, so decode a slice.
+	wire := struct {
+		*fields
+		Weights []float64 `json:"weights"`
+	}{fields: (*fields)(&out)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if out.Learned || wire.Weights != nil {
+		if len(wire.Weights) != MatcherDim {
+			return fmt.Errorf("infer: matcher model requires %d weights (got %d)", MatcherDim, len(wire.Weights))
+		}
+		out.Weights = [MatcherDim]float64(wire.Weights)
+	}
+	*m = out
+	return nil
+}
+
 // Matcher is an immutable, lock-free fingerprint.Matcher executing a loaded MatcherModel.
 type Matcher struct {
 	profile        fingerprint.Profile
