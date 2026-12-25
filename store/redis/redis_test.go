@@ -410,6 +410,100 @@ func TestFlaggedInheritAndLift(t *testing.T) {
 	}
 }
 
+func TestLiftEntityKeepsReassignedIdentifiers(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		for _, during := range []bool{false, true} {
+			t.Run(fmt.Sprintf("cluster_tags=%t/reassigned_during_lift=%t", tagged, during), func(t *testing.T) {
+				testLiftAfterReassignment(t, tagged, during)
+			})
+		}
+	}
+}
+
+func testLiftAfterReassignment(t *testing.T, tagged, during bool) {
+	ctx := t.Context()
+	opt := redis.WithClusterHashTags(tagged)
+	s, mr := newTestStore(t, opt)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	ban := opentivec.Ban{Host: "a.com", Source: "test"}
+	device := func(digest string) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: time.Hour.Milliseconds()}
+	}
+	put := func(ids ...opentivec.Identifier) string {
+		t.Helper()
+		entity, err := s.PutBan(ctx, ban, ids, now)
+		if err != nil {
+			t.Fatalf("PutBan: %v", err)
+		}
+		return entity
+	}
+	check := func(id opentivec.Identifier, wantOwner string, wantReleasedMs int64, wantKept bool) {
+		t.Helper()
+		hits, releasedMs, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{id}, now)
+		if err != nil {
+			t.Fatalf("LookupBans: %v", err)
+		}
+		owner := ""
+		if len(hits) > 0 {
+			owner = hits[0].Entity
+		}
+		if owner != wantOwner || releasedMs != wantReleasedMs {
+			t.Errorf("%s: owner=%q releasedMs=%d, want %q and %d", id.Digest, owner, releasedMs, wantOwner, wantReleasedMs)
+		}
+		// Every ban has expired by then, so only the repeat history can flag id.
+		if flagged, err := s.Flagged(ctx, ban.Host, "", id, now.Add(2*time.Hour)); err != nil || flagged != wantKept {
+			t.Errorf("%s: flagged=%t err=%v, want %t", id.Digest, flagged, err, wantKept)
+		}
+		linked, err := s.Linked(ctx, ban.Scope(), []opentivec.Identifier{id}, nil, now)
+		if err != nil || (len(linked) == 1) != wantKept {
+			t.Errorf("%s: linked=%+v err=%v, want kept=%t", id.Digest, linked, err, wantKept)
+		}
+	}
+
+	own, shared, other := device("own"), device("shared"), device("other")
+	for _, id := range []opentivec.Identifier{own, shared} {
+		subject := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "subject-" + id.Digest}
+		if err := s.Link(ctx, ban.Scope(), id, subject, time.Hour, false, now); err != nil {
+			t.Fatalf("Link: %v", err)
+		}
+	}
+	isolated, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{Host: ban.Host, ID: shared, Revision: "0:0", Now: now})
+	if err != nil || isolated.Entity == "" {
+		t.Fatalf("PutIsolatedBan: hit=%+v err=%v", isolated, err)
+	}
+
+	previous := put(shared, own)
+	current := put(other)
+	reassign := func() {
+		t.Helper()
+		if got := put(other, shared); got != current {
+			t.Fatalf("reassignment extended %q, want %q", got, current)
+		}
+	}
+	lifter := s
+	if during {
+		client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = client.Close() })
+		lifter = redis.New(interleavedRead{client, reassign}, opt)
+	} else {
+		reassign()
+	}
+	if err := lifter.LiftEntity(ctx, ban.Scope(), previous, now); err != nil {
+		t.Fatalf("LiftEntity(previous): %v", err)
+	}
+	check(shared, current, 0, true)
+	check(own, "", now.UnixMilli(), false)
+	hit, err := s.IsIsolatedBanned(ctx, redis.IsolatedBanQuery{Host: ban.Host, ID: shared, Now: now})
+	if err != nil || hit.Entity != isolated.Entity {
+		t.Errorf("isolated ban after lifting the previous entity: hit=%+v err=%v, want %q", hit, err, isolated.Entity)
+	}
+
+	if err := s.LiftEntity(ctx, ban.Scope(), current, now); err != nil {
+		t.Fatalf("LiftEntity(current): %v", err)
+	}
+	check(shared, "", now.UnixMilli(), false)
+}
+
 func TestLinkSpreadAndCap(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newTestStore(t)

@@ -81,6 +81,15 @@ func main() {
 }
 ```
 
+### Evaluation errors
+
+`Handler.Middleware` allows a request when `Engine.Evaluate` returns an error, for example after a store timeout. Set `OnError` to log or count these errors. Set `FailClosed` to reject the affected requests with HTTP 503 instead:
+
+```go
+otv.OnError = func(r *http.Request, err error) { log.Printf("opentivec: %v", err) }
+otv.FailClosed = true
+```
+
 ### Redis Store (`store/redis`)
 
 For multi-instance production deployments, swap `memory.New()` with the Redis backend:
