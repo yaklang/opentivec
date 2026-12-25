@@ -1469,11 +1469,20 @@ func TestCheckTwinTokenlessMarksEveryNewerProbation(t *testing.T) {
 type pipelineRecorder struct {
 	mu      sync.Mutex
 	batches [][]string
+	scripts int // Successful scripts that take a fingerprint.
 }
 
 func (h *pipelineRecorder) DialHook(next goredis.DialHook) goredis.DialHook { return next }
 func (h *pipelineRecorder) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
-	return next
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		err := next(ctx, cmd)
+		if err == nil && strings.HasPrefix(cmd.Name(), "eval") && strings.Contains(cmd.String(), "fp:") {
+			h.mu.Lock()
+			h.scripts++
+			h.mu.Unlock()
+		}
+		return err
+	}
 }
 func (h *pipelineRecorder) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []goredis.Cmder) error {
@@ -1507,18 +1516,108 @@ func TestStoreFingerprintRewritesBaselineAtomically(t *testing.T) {
 	if _, _, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "", makeFeatures("b"), "net", nil, now); err != nil {
 		t.Fatal(err)
 	}
-	dels := 0
 	for _, batch := range rec.batches {
-		if !slices.Contains(batch, "DEL") {
-			continue
-		}
-		dels++
-		if batch[0] != "MULTI" || batch[len(batch)-1] != "EXEC" || slices.Contains(batch, "ZADD") {
-			t.Fatalf("DEL+HSET batch %v is not a single-slot MULTI/EXEC", batch)
+		if slices.Contains(batch, "DEL") || slices.Contains(batch, "HSET") {
+			t.Fatalf("batch %v rewrites a fingerprint outside the script", batch)
 		}
 	}
-	if dels != 2 {
-		t.Fatalf("DEL batches = %d (%v), want baseline and probation rewrites", dels, rec.batches)
+	if rec.scripts != 2 {
+		t.Fatalf("fingerprint scripts = %d, want baseline and probation rewrites", rec.scripts)
+	}
+}
+
+// fingerprintBarrier holds each client's first fingerprint read until every client has
+// finished its own.
+type fingerprintBarrier struct {
+	once    sync.Once
+	pending *sync.WaitGroup
+}
+
+func (b *fingerprintBarrier) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+func (b *fingerprintBarrier) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		err := next(ctx, cmd)
+		if cmd.Name() == "hgetall" {
+			b.once.Do(func() {
+				b.pending.Done()
+				b.pending.Wait()
+			})
+		}
+		return err
+	}
+}
+func (b *fingerprintBarrier) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
+}
+
+// stepMatcher reports churn when the single-letter "v" feature moves by more than one step.
+type stepMatcher struct{}
+
+func (stepMatcher) Same(a, b fingerprint.Features) bool { return a["v"] == b["v"] }
+func (stepMatcher) Churned(prev, next fingerprint.Features) bool {
+	diff := int(prev["v"][0]) - int(next["v"][0])
+	return diff > 1 || diff < -1
+}
+
+func TestConcurrentFingerprintsCountChurnOnce(t *testing.T) {
+	tests := []struct {
+		name    string
+		reports []string // Concurrent reports after "c"; any order yields one churn.
+	}{
+		{"same_change", []string{"e", "e", "e"}},
+		{"changes_apart", []string{"b", "d"}},
+	}
+	for _, tagged := range []bool{false, true} {
+		for _, isolated := range []bool{false, true} {
+			for _, tt := range tests {
+				t.Run(fmt.Sprintf("cluster_tags=%t/isolated=%t/%s", tagged, isolated, tt.name), func(t *testing.T) {
+					for range 30 {
+						testConcurrentFingerprints(t, tagged, isolated, tt.reports)
+					}
+				})
+			}
+		}
+	}
+}
+
+func testConcurrentFingerprints(t *testing.T, tagged, isolated bool, reports []string) {
+	t.Helper()
+	ctx := t.Context()
+	opts := []redis.Option{redis.WithClusterHashTags(tagged), redis.WithTimeout(10 * time.Second)}
+	s, mr := newTestStore(t, opts...)
+	now := time.Unix(1_800_000_000, 0)
+	store := func(s *redis.Store, value string) error {
+		_, got, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "tok", fingerprint.Features{"v": value}, "", stepMatcher{}, now)
+		if err == nil && got != isolated {
+			err = fmt.Errorf("isolated = %t, want %t", got, isolated)
+		}
+		return err
+	}
+	if isolated {
+		if err := s.MarkRecovered(ctx, "o", "dev", "tok", now, now.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store(s, "c"); err != nil {
+		t.Fatal(err)
+	}
+
+	errs := make([]error, len(reports))
+	var wg, pending sync.WaitGroup
+	pending.Add(len(reports))
+	for i, value := range reports {
+		client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+		defer func() { _ = client.Close() }()
+		client.AddHook(&fingerprintBarrier{pending: &pending})
+		wg.Go(func() { errs[i] = store(redis.New(client, opts...), value) })
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		t.Fatal(err)
+	}
+	risk, err := s.DeviceRisk(ctx, "o", "dev", "tok", now)
+	if err != nil || risk.Churn != 1 {
+		t.Fatalf("churn = %d, err=%v, want 1", risk.Churn, err)
 	}
 }
 
