@@ -1,6 +1,7 @@
 package infer
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -203,6 +204,69 @@ func TestClassifierValidationZeroAllocAndSaveLoad(t *testing.T) {
 	}
 	if loaded.Digest() == "" || loaded.Digest() == def.Digest() {
 		t.Fatal("expected distinct non-empty digest when Learned changes")
+	}
+}
+
+func TestModelsRejectWrongParameterLengths(t *testing.T) {
+	numbers := func(n int) []any {
+		out := make([]any, n)
+		for i := range out {
+			out[i] = 0.5
+		}
+		return out
+	}
+	parseMatcher := func(raw []byte) (string, error) {
+		m, err := ParseMatcher(raw)
+		return m.Digest(), err
+	}
+	parseClassifier := func(raw []byte) (string, error) {
+		c, err := ParseClassifier(raw)
+		return c.Digest(), err
+	}
+	matcher := MatcherModel{Profile: *fingerprint.DefaultBrowserProfile(), Learned: true}
+	classifier := NewDefaultClassifier().Model()
+	classifier.Learned = true
+
+	cases := []struct {
+		name  string
+		model any
+		parse func([]byte) (string, error)
+		edit  func(map[string]any)
+		valid bool
+	}{
+		{"matcher full", matcher, parseMatcher, func(map[string]any) {}, true},
+		{"matcher short", matcher, parseMatcher, func(m map[string]any) { m["weights"] = numbers(MatcherDim - 1) }, false},
+		{"matcher long", matcher, parseMatcher, func(m map[string]any) { m["weights"] = numbers(MatcherDim + 1) }, false},
+		{"matcher missing", matcher, parseMatcher, func(m map[string]any) { delete(m, "weights") }, false},
+		{"matcher missing, not learned", matcher, parseMatcher, func(m map[string]any) { delete(m, "weights"); m["learned"] = false }, true},
+		{"matcher short, not learned", matcher, parseMatcher, func(m map[string]any) { m["weights"] = numbers(1); m["learned"] = false }, false},
+		{"classifier full", classifier, parseClassifier, func(map[string]any) {}, true},
+		{"classifier short bias", classifier, parseClassifier, func(m map[string]any) { m["bias"] = numbers(ClassifierNumClasses - 1) }, false},
+		{"classifier long bias", classifier, parseClassifier, func(m map[string]any) { m["bias"] = numbers(ClassifierNumClasses + 1) }, false},
+		{"classifier long labels", classifier, parseClassifier, func(m map[string]any) { m["labels"] = append(m["labels"].([]any), "extra") }, false},
+		{"classifier missing row", classifier, parseClassifier, func(m map[string]any) { m["weights"] = m["weights"].([]any)[1:] }, false},
+		{"classifier extra row", classifier, parseClassifier, func(m map[string]any) { m["weights"] = append(m["weights"].([]any), numbers(vec.Dim128)) }, false},
+		{"classifier short row", classifier, parseClassifier, func(m map[string]any) { m["weights"].([]any)[2] = numbers(vec.Dim128 - 1) }, false},
+		{"classifier long row", classifier, parseClassifier, func(m map[string]any) { m["weights"].([]any)[2] = numbers(vec.Dim128 + 1) }, false},
+		{"classifier missing weights, not learned", classifier, parseClassifier, func(m map[string]any) { delete(m, "weights"); m["learned"] = false }, false},
+		{"classifier defaults", classifier, parseClassifier, func(m map[string]any) { clear(m) }, true},
+	}
+	for _, c := range cases {
+		raw, err := json.Marshal(c.model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		c.edit(fields)
+		if raw, err = json.Marshal(fields); err != nil {
+			t.Fatal(err)
+		}
+		if digest, err := c.parse(raw); (err == nil) != c.valid || (digest != "") != c.valid {
+			t.Errorf("%s: digest=%q err=%v, want valid=%v", c.name, digest, err, c.valid)
+		}
 	}
 }
 
