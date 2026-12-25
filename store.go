@@ -16,6 +16,8 @@ var ErrRecoveryCapacity = errors.New("opentivec: recovery probation capacity rea
 type Store interface {
 	// PutBan records or extends a ban entity for ids.
 	// If any identifier already belongs to an active ban in the same scope, ids join that entity.
+	// Identifiers that belong to other active bans leave them and join the first one found, and an
+	// entity left without identifiers is removed. No identifier's ban is shortened.
 	// Otherwise a new entity is created with TTL scaled by 2^priorBans (7-day window, capped at 7 days).
 	// A subject joining an existing entity for the first time adds one offense to its owner's
 	// seven-day history. Extensions preserve the entity's level and existing members' history.
@@ -31,7 +33,8 @@ type Store interface {
 	Flagged(ctx context.Context, host, tenant string, id Identifier, now time.Time) (bool, error)
 
 	// InheritBan copies every active ban on from to to (for the remaining TTL) and appends to to the entity's
-	// identifier list as Linked so lifting the entity lifts both.
+	// identifier list as Linked so lifting the entity lifts both. If to is already banned, it leaves
+	// its other entity and keeps the longer remaining time.
 	InheritBan(ctx context.Context, host, tenant string, from, to Identifier, now time.Time) error
 
 	// LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,

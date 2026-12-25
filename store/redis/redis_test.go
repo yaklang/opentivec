@@ -1862,3 +1862,130 @@ func TestShorterExtensionKeepsBan(t *testing.T) {
 		})
 	}
 }
+
+// checkBans verifies that scope lists exactly want (entity -> identifier digests) and that a
+// lookup of every listed identifier hits the entity that lists it.
+func checkBans(t *testing.T, s opentivec.Store, host string, want map[string][]string, now time.Time) {
+	t.Helper()
+	recs, err := s.ListBans(t.Context(), opentivec.SiteScope(host), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string][]string)
+	for _, rec := range recs {
+		for _, id := range rec.Identifiers {
+			got[rec.ID] = append(got[rec.ID], id.Digest)
+			hits, _, err := s.LookupBans(t.Context(), host, "", []opentivec.Identifier{id}, now)
+			if err != nil || len(hits) != 1 || hits[0].Entity != rec.ID {
+				t.Errorf("%s is listed by %s but its lookup returned %+v, err=%v", id.Digest, rec.ID, hits, err)
+			}
+		}
+		slices.Sort(got[rec.ID])
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("listed bans = %v, want %v", got, want)
+	}
+}
+
+func TestPutBanMergesActiveEntities(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) { testPutBanMergesActiveEntities(t, tagged) })
+	}
+}
+
+func testPutBanMergesActiveEntities(t *testing.T, tagged bool) {
+	ctx := t.Context()
+	s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+	now := time.Unix(1_800_000_000, 0)
+	const host = "example.com"
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	put := func(tenant string, ids ...opentivec.Identifier) string {
+		t.Helper()
+		entity, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant}, ids, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entity
+	}
+	advance := func(d time.Duration) {
+		now = now.Add(d)
+		mr.FastForward(d)
+	}
+
+	first := put("north", device("a", 10*time.Minute))
+	second := put("south", device("b", time.Hour))
+	third := put("", device("c", time.Hour), device("d", time.Hour))
+	if got := put("north", device("a", time.Minute), device("b", time.Minute), device("c", time.Minute), device("b", time.Minute)); got != first {
+		t.Fatalf("merge returned %q, want the first entity %q", got, first)
+	}
+	checkBans(t, s, host, map[string][]string{first: {"a", "b", "c"}, third: {"d"}}, now)
+	if err := s.LiftEntity(ctx, opentivec.SiteScope(host), second, now); err != nil {
+		t.Fatal(err)
+	}
+
+	advance(30 * time.Minute)
+	for digest, want := range map[string]time.Duration{"a": 0, "b": 30 * time.Minute, "c": 30 * time.Minute, "d": 30 * time.Minute} {
+		hits, _, err := s.LookupBans(ctx, host, "", []opentivec.Identifier{device(digest, 0)}, now)
+		var left time.Duration
+		if len(hits) > 0 {
+			left = hits[0].Left
+		}
+		if err != nil || left != want {
+			t.Errorf("%s: %v left, err=%v, want %v", digest, left, err, want)
+		}
+	}
+
+	if err := s.LiftEntity(ctx, opentivec.SiteScope(host), first, now); err != nil {
+		t.Fatal(err)
+	}
+	checkBans(t, s, host, map[string][]string{third: {"d"}}, now)
+	if flagged, err := s.Flagged(ctx, host, "south", device("b", 0), now); err != nil || flagged {
+		t.Errorf("lift kept the history of an absorbed entity: flagged=%t err=%v", flagged, err)
+	}
+}
+
+func TestInheritBanMovesBannedTarget(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) { testInheritBanMovesBannedTarget(t, tagged) })
+	}
+}
+
+func testInheritBanMovesBannedTarget(t *testing.T, tagged bool) {
+	ctx := t.Context()
+	s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+	now := time.Unix(1_800_000_000, 0)
+	const host = "example.com"
+	put := func(tenant, digest string, ttl time.Duration) (string, opentivec.Identifier) {
+		t.Helper()
+		id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+		entity, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant}, []opentivec.Identifier{id}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entity, id
+	}
+	entity, from := put("north", "from", 10*time.Minute)
+	_, to := put("south", "to", time.Hour)
+	for range 2 {
+		if err := s.InheritBan(ctx, host, "", from, to, now); err != nil {
+			t.Fatal(err)
+		}
+		checkBans(t, s, host, map[string][]string{entity: {"from", "to"}}, now)
+	}
+
+	now = now.Add(30 * time.Minute)
+	mr.FastForward(30 * time.Minute)
+	hits, _, err := s.LookupBans(ctx, host, "", []opentivec.Identifier{to}, now)
+	if err != nil || len(hits) != 1 || hits[0].Entity != entity || hits[0].Left != 30*time.Minute {
+		t.Errorf("inheriting a shorter ban left %+v, err=%v, want 30m", hits, err)
+	}
+	if err := s.LiftEntity(ctx, opentivec.SiteScope(host), entity, now); err != nil {
+		t.Fatal(err)
+	}
+	checkBans(t, s, host, map[string][]string{}, now)
+	if flagged, err := s.Flagged(ctx, host, "south", to, now); err != nil || flagged {
+		t.Errorf("lift kept the history of an absorbed entity: flagged=%t err=%v", flagged, err)
+	}
+}
