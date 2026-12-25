@@ -399,6 +399,15 @@ test("collector.js sends restore token from localStorage or IndexedDB and clears
   assert.equal(envIDB.idbStores.get("k").get("d"), "refreshed_token");
 });
 
+test("collector.js keeps the stored copy when the response has no token field", async () => {
+  const env = await runCollector(source, {
+    initialLocalStorage: { _otv_k: "saved_token" },
+    initialIDB: { d: "saved_token" },
+  });
+  assert.equal(env.localMap.get("_otv_k"), "saved_token");
+  assert.equal(env.idbStores.get("k").get("d"), "saved_token");
+});
+
 test("collector.js restores the latest token after a failed localStorage write", async () => {
   const env = createMockEnv({
     initialLocalStorage: { _otv_k: "old_token" },

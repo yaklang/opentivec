@@ -26,6 +26,7 @@ type testStore struct {
 	twin         bool
 	fpErr        error
 	lookupErr    error
+	inheritErr   error
 }
 
 func (s *testStore) PutBan(_ context.Context, _ opentivec.Ban, _ []opentivec.Identifier, _ time.Time) (string, error) {
@@ -38,7 +39,7 @@ func (s *testStore) Flagged(_ context.Context, _, _ string, _ opentivec.Identifi
 	return s.flagged, nil
 }
 func (s *testStore) InheritBan(_ context.Context, _, _ string, _, _ opentivec.Identifier, _ time.Time) error {
-	return nil
+	return s.inheritErr
 }
 func (s *testStore) LiftEntity(_ context.Context, _, _ string, _ time.Time) error { return nil }
 func (s *testStore) ListBans(_ context.Context, _ string, _ time.Time) ([]opentivec.BanRecord, error) {
@@ -349,5 +350,36 @@ func TestReportHandlerFailsWhenFingerprintStoreFails(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), `"d"`) {
 		t.Fatalf("failed report leaked a token body: %q", rec.Body.String())
+	}
+}
+
+func TestReportHandlerOmitsTokenWhenNoneIssued(t *testing.T) {
+	report := func(st *testStore, localCopy bool, restore string) (map[string]string, []*http.Cookie) {
+		t.Helper()
+		eng, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: st, LocalCopyEnabled: &localCopy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := `{"type":"finger","data":{"f":"gl:a1b2c3d4,gp:11223344","restore":"` + restore + `"}}`
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		New(eng).ReportHandler().ServeHTTP(rec, req)
+		var resp map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %q, err = %v", rec.Code, rec.Body.String(), err)
+		}
+		return resp, rec.Result().Cookies()
+	}
+
+	issued, _ := report(&testStore{}, true, "")
+	failing := &testStore{twin: true, inheritErr: errors.New("store down")}
+	resp, cookies := report(failing, true, issued["d"])
+	if _, ok := resp["d"]; ok || len(cookies) != 0 {
+		t.Errorf("no token issued: response = %v, cookies = %v, want neither", resp, cookies)
+	}
+	resp, _ = report(failing, false, issued["d"])
+	if d, ok := resp["d"]; !ok || d != "" {
+		t.Errorf("local copies disabled: response = %v, want an empty d", resp)
 	}
 }
