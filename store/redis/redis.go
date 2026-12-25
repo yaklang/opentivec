@@ -668,17 +668,26 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 	return nil
 }
 
-// A later ban can reassign an identifier to another entity, so a pointer is
-// deleted only while it still references the entity being lifted.
-var deletePointerScript = goredis.NewScript(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-	return redis.call("DEL", KEYS[1])
+// A later ban can reassign an identifier to another entity, so an identifier is
+// released only when its pointer (KEYS[1]) is gone or references the lifted entity.
+// Without cluster hash tags, history, edge and release keys are updated atomically too.
+var releaseIdentifierScript = goredis.NewScript(`
+local owner = redis.call("GET", KEYS[1])
+if owner and owner ~= ARGV[1] then
+	return 0
 end
-return 0
+for i = 1, math.min(#KEYS, 3) do
+	redis.call("DEL", KEYS[i])
+end
+if KEYS[4] then
+	redis.call("SET", KEYS[4], ARGV[2], "PX", ARGV[3])
+end
+return 1
 `)
 
 // LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
-// and writes a 10-minute release mark for its identifiers.
+// and writes a 10-minute release mark for its identifiers. Identifiers that a later ban
+// reassigned to another entity are left untouched.
 func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time.Time) error {
 	if s.client == nil {
 		return opentivec.ErrStoreUnavailable
@@ -709,21 +718,41 @@ func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time
 	}
 
 	nowMsStr := strconv.FormatInt(now.UnixMilli(), 10)
+	released := make([]*goredis.Cmd, len(ids))
 	_, err = s.commitBan(ctx, entityID, fields["ids"], "", func(hash, refs goredis.Pipeliner) {
 		hash.Del(ctx, s.entityKey(entityID))
-		for _, id := range ids {
-			deletePointerScript.Eval(ctx, refs, []string{s.idKey(entScope, id)}, entityID)
-			refs.Del(ctx, s.historyKey(owner, id))
-			refs.Del(ctx, s.edgeKey(owner, id))
-			if site != "" {
-				refs.Set(ctx, s.releaseKey(site, id), nowMsStr, releaseTTL)
+		for i, id := range ids {
+			keys := []string{s.idKey(entScope, id)}
+			if !s.clusterHashTags {
+				keys = append(keys, s.historyKey(owner, id), s.edgeKey(owner, id))
+				if site != "" {
+					keys = append(keys, s.releaseKey(site, id))
+				}
 			}
+			released[i] = releaseIdentifierScript.Eval(ctx, refs, keys, entityID, nowMsStr, releaseTTL.Milliseconds())
 		}
 		refs.ZRem(ctx, s.indexKey(entScope), entityID)
 		if scope != entScope {
 			refs.ZRem(ctx, s.indexKey(scope), entityID)
 		}
 	})
+	if err != nil || !s.clusterHashTags {
+		return err
+	}
+
+	// These keys can live in different slots from the pointer.
+	pipe := s.client.Pipeline()
+	for i, id := range ids {
+		if released[i].Val() != int64(1) {
+			continue
+		}
+		pipe.Del(ctx, s.historyKey(owner, id))
+		pipe.Del(ctx, s.edgeKey(owner, id))
+		if site != "" {
+			pipe.Set(ctx, s.releaseKey(site, id), nowMsStr, releaseTTL)
+		}
+	}
+	_, err = pipe.Exec(ctx)
 	return err
 }
 

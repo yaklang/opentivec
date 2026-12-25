@@ -361,7 +361,8 @@ func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to open
 }
 
 // LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
-// and writes a 10-minute release mark for its identifiers.
+// and writes a 10-minute release mark for its identifiers. Identifiers that a later ban
+// reassigned to another entity are left untouched.
 func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -385,9 +386,10 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 
 	for _, id := range ent.Identifiers {
 		pk := ptrKey(entScope, id)
-		if ptr, exists := s.pointers[pk]; exists && ptr.entityID == entityID {
-			delete(s.pointers, pk)
+		if ptr, exists := s.pointers[pk]; exists && ptr.entityID != entityID && now.Before(ptr.expiresAt) {
+			continue
 		}
+		delete(s.pointers, pk)
 		delete(s.history, histKey(owner, id))
 		delete(s.edges, edgeKey(owner, id))
 		if site != "" {

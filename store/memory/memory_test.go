@@ -318,6 +318,74 @@ func TestFlaggedInheritAndLift(t *testing.T) {
 	}
 }
 
+func TestLiftEntityKeepsReassignedIdentifiers(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	ban := opentivec.Ban{Host: "a.com", Source: "test"}
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	put := func(ids ...opentivec.Identifier) string {
+		t.Helper()
+		entity, err := s.PutBan(ctx, ban, ids, now)
+		if err != nil {
+			t.Fatalf("PutBan: %v", err)
+		}
+		return entity
+	}
+	check := func(id opentivec.Identifier, at time.Time, wantOwner string, wantReleasedMs int64, wantKept bool) {
+		t.Helper()
+		hits, releasedMs, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{id}, at)
+		if err != nil {
+			t.Fatalf("LookupBans: %v", err)
+		}
+		owner := ""
+		if len(hits) > 0 {
+			owner = hits[0].Entity
+		}
+		if owner != wantOwner || releasedMs != wantReleasedMs {
+			t.Errorf("%s: owner=%q releasedMs=%d, want %q and %d", id.Digest, owner, releasedMs, wantOwner, wantReleasedMs)
+		}
+		// Every ban has expired by then, so only the repeat history can flag id.
+		if flagged, err := s.Flagged(ctx, ban.Host, "", id, now.Add(3*time.Hour)); err != nil || flagged != wantKept {
+			t.Errorf("%s: flagged=%t err=%v, want %t", id.Digest, flagged, err, wantKept)
+		}
+		linked, err := s.Linked(ctx, ban.Scope(), []opentivec.Identifier{id}, nil, at)
+		if err != nil || (len(linked) == 1) != wantKept {
+			t.Errorf("%s: linked=%+v err=%v, want kept=%t", id.Digest, linked, err, wantKept)
+		}
+	}
+
+	own, shared, brief := device("own", 2*time.Hour), device("shared", time.Hour), device("brief", time.Minute)
+	other := device("other", time.Hour)
+	for _, id := range []opentivec.Identifier{own, shared, brief} {
+		subject := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "subject-" + id.Digest}
+		if err := s.Link(ctx, ban.Scope(), id, subject, time.Hour, false, now); err != nil {
+			t.Fatalf("Link: %v", err)
+		}
+	}
+	previous := put(own, shared, brief)
+	current := put(other)
+	if got := put(other, shared, brief); got != current {
+		t.Fatalf("reassignment extended %q, want %q", got, current)
+	}
+
+	// The reassigned pointer of brief has expired by now, so it no longer blocks the cleanup.
+	lifted := now.Add(10 * time.Minute)
+	if err := s.LiftEntity(ctx, ban.Scope(), previous, lifted); err != nil {
+		t.Fatalf("LiftEntity(previous): %v", err)
+	}
+	check(shared, lifted, current, 0, true)
+	check(own, lifted, "", lifted.UnixMilli(), false)
+	check(brief, lifted, "", lifted.UnixMilli(), false)
+
+	if err := s.LiftEntity(ctx, ban.Scope(), current, lifted); err != nil {
+		t.Fatalf("LiftEntity(current): %v", err)
+	}
+	check(shared, lifted, "", lifted.UnixMilli(), false)
+}
+
 func TestLinkSpreadAndCap(t *testing.T) {
 	ctx := context.Background()
 	s := memory.New()
