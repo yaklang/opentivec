@@ -46,8 +46,11 @@ type MatcherModel struct {
 // UnmarshalJSON decodes a model and requires exactly MatcherDim weights.
 // Models that are not learned may omit them.
 func (m *MatcherModel) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil
+	}
 	type fields MatcherModel
-	out := *m
+	var out MatcherModel
 	// encoding/json silently pads or truncates arrays, so decode a slice.
 	wire := struct {
 		*fields
@@ -56,7 +59,7 @@ func (m *MatcherModel) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
-	if out.Learned || len(wire.Weights) > 0 {
+	if out.Learned || wire.Weights != nil {
 		if len(wire.Weights) != MatcherDim {
 			return fmt.Errorf("infer: matcher model requires %d weights (got %d)", MatcherDim, len(wire.Weights))
 		}

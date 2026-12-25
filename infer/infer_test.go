@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/yaklang/opentivec/fingerprint"
@@ -240,6 +241,8 @@ func TestModelsRejectWrongParameterLengths(t *testing.T) {
 		{"matcher missing", matcher, parseMatcher, func(m map[string]any) { delete(m, "weights") }, false},
 		{"matcher missing, not learned", matcher, parseMatcher, func(m map[string]any) { delete(m, "weights"); m["learned"] = false }, true},
 		{"matcher short, not learned", matcher, parseMatcher, func(m map[string]any) { m["weights"] = numbers(1); m["learned"] = false }, false},
+		{"matcher empty, not learned", matcher, parseMatcher, func(m map[string]any) { m["weights"] = numbers(0); m["learned"] = false }, false},
+		{"matcher null, not learned", matcher, parseMatcher, func(m map[string]any) { m["weights"] = nil; m["learned"] = false }, true},
 		{"classifier full", classifier, parseClassifier, func(map[string]any) {}, true},
 		{"classifier short bias", classifier, parseClassifier, func(m map[string]any) { m["bias"] = numbers(ClassifierNumClasses - 1) }, false},
 		{"classifier long bias", classifier, parseClassifier, func(m map[string]any) { m["bias"] = numbers(ClassifierNumClasses + 1) }, false},
@@ -249,6 +252,10 @@ func TestModelsRejectWrongParameterLengths(t *testing.T) {
 		{"classifier short row", classifier, parseClassifier, func(m map[string]any) { m["weights"].([]any)[2] = numbers(vec.Dim128 - 1) }, false},
 		{"classifier long row", classifier, parseClassifier, func(m map[string]any) { m["weights"].([]any)[2] = numbers(vec.Dim128 + 1) }, false},
 		{"classifier missing weights, not learned", classifier, parseClassifier, func(m map[string]any) { delete(m, "weights"); m["learned"] = false }, false},
+		{"classifier empty labels", classifier, parseClassifier, func(m map[string]any) { clear(m); m["labels"] = numbers(0) }, false},
+		{"classifier empty bias", classifier, parseClassifier, func(m map[string]any) { clear(m); m["bias"] = numbers(0) }, false},
+		{"classifier empty weights", classifier, parseClassifier, func(m map[string]any) { clear(m); m["weights"] = numbers(0) }, false},
+		{"classifier null, not learned", classifier, parseClassifier, func(m map[string]any) { clear(m); m["labels"], m["bias"], m["weights"] = nil, nil, nil }, true},
 		{"classifier defaults", classifier, parseClassifier, func(m map[string]any) { clear(m) }, true},
 	}
 	for _, c := range cases {
@@ -267,6 +274,28 @@ func TestModelsRejectWrongParameterLengths(t *testing.T) {
 		if digest, err := c.parse(raw); (err == nil) != c.valid || (digest != "") != c.valid {
 			t.Errorf("%s: digest=%q err=%v, want valid=%v", c.name, digest, err, c.valid)
 		}
+	}
+}
+
+func TestModelsDecodeIntoReusedVariable(t *testing.T) {
+	matcher := MatcherModel{Profile: *fingerprint.DefaultBrowserProfile(), Weights: [MatcherDim]float64{99}, Learned: true}
+	classifier := NewDefaultClassifier().Model()
+	classifier.Bias[0] = 99
+	classifier.Learned = true
+
+	gotMatcher, gotClassifier := matcher, classifier
+	if err := json.Unmarshal([]byte("null"), &gotMatcher); err != nil || !reflect.DeepEqual(gotMatcher, matcher) {
+		t.Errorf("null changed matcher model: err=%v", err)
+	}
+	if err := json.Unmarshal([]byte("null"), &gotClassifier); err != nil || gotClassifier != classifier {
+		t.Errorf("null changed classifier model: err=%v", err)
+	}
+
+	if err := json.Unmarshal([]byte(`{"learned": false}`), &gotMatcher); err != nil || !reflect.DeepEqual(gotMatcher, MatcherModel{}) {
+		t.Errorf("matcher model kept earlier parameters: %+v err=%v", gotMatcher, err)
+	}
+	if err := json.Unmarshal([]byte(`{"learned": false}`), &gotClassifier); err != nil || gotClassifier != (ClassifierModel{}) {
+		t.Errorf("classifier model kept earlier parameters: bias=%v err=%v", gotClassifier.Bias, err)
 	}
 }
 

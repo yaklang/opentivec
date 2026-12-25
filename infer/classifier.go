@@ -32,8 +32,11 @@ type ClassifierModel struct {
 // UnmarshalJSON decodes a model and requires labels, bias and weights of the exact dimensions.
 // Models that are not learned may omit all three to select the built-in priors.
 func (m *ClassifierModel) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil
+	}
 	type fields ClassifierModel
-	out := *m
+	var out ClassifierModel
 	// encoding/json silently pads or truncates arrays, so decode slices.
 	wire := struct {
 		*fields
@@ -44,7 +47,7 @@ func (m *ClassifierModel) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
-	if out.Learned || len(wire.Labels)+len(wire.Bias)+len(wire.Weights) > 0 {
+	if out.Learned || wire.Labels != nil || wire.Bias != nil || wire.Weights != nil {
 		if len(wire.Labels) != ClassifierNumClasses ||
 			len(wire.Bias) != ClassifierNumClasses ||
 			len(wire.Weights) != ClassifierNumClasses {
