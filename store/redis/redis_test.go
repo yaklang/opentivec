@@ -1813,3 +1813,52 @@ func TestLiftEntityStoredWithoutOwners(t *testing.T) {
 		t.Fatal("lift left the first owner's history behind")
 	}
 }
+
+func TestShorterExtensionKeepsBan(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+			start := time.Unix(1_800_000_000, 0)
+			now := start
+			ban := opentivec.Ban{Host: "example.com"}
+			id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d"}
+			put := func(ttl time.Duration) {
+				t.Helper()
+				id.TTLMs = ttl.Milliseconds()
+				if _, err := s.PutBan(ctx, ban, []opentivec.Identifier{id}, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkLeft := func(want time.Duration) {
+				t.Helper()
+				hits, _, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{id}, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got time.Duration
+				if len(hits) > 0 {
+					got = hits[0].Left
+				}
+				if got != want {
+					t.Errorf("after %v: %v left, want %v", now.Sub(start), got, want)
+				}
+			}
+			advance := func(d time.Duration) {
+				now = now.Add(d)
+				mr.FastForward(d)
+			}
+
+			put(time.Hour)
+			advance(10 * time.Minute)
+			put(time.Minute)
+			advance(20 * time.Minute)
+			checkLeft(30 * time.Minute)
+			put(time.Hour)
+			advance(50 * time.Minute)
+			checkLeft(10 * time.Minute)
+			advance(10 * time.Minute)
+			checkLeft(0)
+		})
+	}
+}

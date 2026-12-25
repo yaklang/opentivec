@@ -1054,3 +1054,42 @@ func TestSweepKeepsLiveState(t *testing.T) {
 		t.Fatalf("expected no history after lift: flagged=%t err=%v", flagged, err)
 	}
 }
+
+func TestShorterExtensionKeepsBan(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Unix(1_800_000_000, 0)
+	ban := opentivec.Ban{Host: "example.com"}
+	id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d"}
+	left := func(at time.Time) time.Duration {
+		t.Helper()
+		hits, _, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{id}, at)
+		if err != nil || len(hits) > 1 {
+			t.Fatalf("LookupBans: hits=%+v err=%v", hits, err)
+		}
+		if len(hits) == 0 {
+			return 0
+		}
+		return hits[0].Left
+	}
+	for _, ttl := range []time.Duration{time.Hour, time.Minute} {
+		id.TTLMs = ttl.Milliseconds()
+		if _, err := s.PutBan(ctx, ban, []opentivec.Identifier{id}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := left(now.Add(30 * time.Minute)); got != 30*time.Minute {
+		t.Errorf("a shorter extension left %v, want 30m", got)
+	}
+
+	id.TTLMs = (2 * time.Hour).Milliseconds()
+	if _, err := s.PutBan(ctx, ban, []opentivec.Identifier{id}, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := left(now.Add(90 * time.Minute)); got != 30*time.Minute {
+		t.Errorf("a longer extension left %v, want 30m", got)
+	}
+	if got := left(now.Add(2 * time.Hour)); got != 0 {
+		t.Errorf("ban still has %v left after its expiry", got)
+	}
+}

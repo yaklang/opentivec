@@ -170,16 +170,9 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 
 	var existing *banEntity
 	for _, id := range localIDs {
-		ptr, ok := s.pointers[ptrKey(scope, id)]
-		if !ok || !now.Before(ptr.expiresAt) {
-			continue
+		if existing, _ = s.activeBanLocked(scope, id, now); existing != nil {
+			break
 		}
-		ent, ok := s.entities[ptr.entityID]
-		if !ok || !now.Before(ent.ExpiresAt) {
-			continue
-		}
-		existing = ent
-		break
 	}
 
 	var (
@@ -221,6 +214,9 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 	nowMs := now.UnixMilli()
 	for i := range localIDs {
 		localIDs[i].TTLMs = scaleTTL(localIDs[i].TTLMs, level)
+		if ent, left := s.activeBanLocked(scope, localIDs[i], now); ent != nil {
+			localIDs[i].TTLMs = max(localIDs[i].TTLMs, left.Milliseconds())
+		}
 		expiresMs = max(expiresMs, nowMs+localIDs[i].TTLMs)
 	}
 	merged, added := mergeIdentifiers(known, localIDs)
@@ -259,6 +255,19 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 	s.index[scope][entityID] = struct{}{}
 
 	return entityID, nil
+}
+
+// activeBanLocked returns the active entity that id points to in scope and how long id stays banned.
+func (s *Store) activeBanLocked(scope string, id opentivec.Identifier, now time.Time) (*banEntity, time.Duration) {
+	ptr, ok := s.pointers[ptrKey(scope, id)]
+	if !ok || !now.Before(ptr.expiresAt) {
+		return nil, 0
+	}
+	ent, ok := s.entities[ptr.entityID]
+	if !ok || !now.Before(ent.ExpiresAt) {
+		return nil, 0
+	}
+	return ent, min(ptr.expiresAt.Sub(now), ent.ExpiresAt.Sub(now))
 }
 
 func (s *Store) recordHistoryLocked(owner string, id opentivec.Identifier, now time.Time) int {

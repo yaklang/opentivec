@@ -302,10 +302,11 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 		}
 	}
 
-	entities, _, _, err := s.lookupPointers(ctx, []string{scope}, localIDs)
+	pointed, lasts, err := s.readPointers(ctx, scope, localIDs)
 	if err != nil {
 		return "", "", err
 	}
+	entities := distinctEntities(pointed)
 	// Pointers can outlive their entity, so join the first one that is still active.
 	var entity string
 	var fields map[string]string
@@ -372,6 +373,10 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 
 	for i := range localIDs {
 		localIDs[i].TTLMs = scaleTTL(localIDs[i].TTLMs, level)
+		if target != "" && pointed[i] == target {
+			// The pointer can outlive its entity when the caller's clock runs ahead of the server's.
+			localIDs[i].TTLMs = max(localIDs[i].TTLMs, min(lasts[i].Milliseconds(), expMs-nowMs))
+		}
 		expiresMs = max(expiresMs, nowMs+localIDs[i].TTLMs)
 	}
 	merged, added := mergeIdentifiers(known, localIDs)
@@ -423,6 +428,37 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 		}
 	})
 	return entity, target, err
+}
+
+// readPointers returns the entity that each identifier points to in scope, or nil, and how
+// long the pointer lasts.
+func (s *Store) readPointers(ctx context.Context, scope string, ids []opentivec.Identifier) ([]any, []time.Duration, error) {
+	pipe := s.client.Pipeline()
+	gets := make([]*goredis.StringCmd, len(ids))
+	ttls := make([]*goredis.DurationCmd, len(ids))
+	for i, id := range ids {
+		gets[i] = pipe.Get(ctx, s.idKey(scope, id))
+		ttls[i] = pipe.PTTL(ctx, s.idKey(scope, id))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return nil, nil, err
+	}
+	values := make([]any, len(ids))
+	lasts := make([]time.Duration, len(ids))
+	for i := range ids {
+		value, err := gets[i].Result()
+		if errors.Is(err, goredis.Nil) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if lasts[i], err = ttls[i].Result(); err != nil {
+			return nil, nil, err
+		}
+		values[i] = value
+	}
+	return values, lasts, nil
 }
 
 // createBan publishes a new entity and counts its offenses, unless the pointers no longer
