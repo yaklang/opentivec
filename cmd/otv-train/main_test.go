@@ -215,6 +215,35 @@ func TestCLIMatcherLearnsOnlyWithIndependentEvidence(t *testing.T) {
 	}
 }
 
+func TestCLIMatcherCalibratesOnReturningDevices(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	var events []telemetry.Event
+	report := func(dev, source, gl string) {
+		events = append(events, telemetry.Event{
+			Owner: "site", Kind: telemetry.KindFinger, Time: now,
+			Finger: &telemetry.FingerEvent{DeviceDigest: dev, TokenDigest: dev, Source: source, Features: fingerprint.Features{"gl": gl}},
+		})
+	}
+	for i := range 40 {
+		dev := fmt.Sprintf("returning-%d", i)
+		report(dev, "cookie", dev)
+	}
+	want, err := infer.LoadMatcher(runTraining(t, "matcher", events))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 40 {
+		report(fmt.Sprintf("once-%d", i), "fresh", "shared")
+	}
+	got, err := infer.LoadMatcher(runTraining(t, "matcher", events))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(got.Model().FeatureWeights, want.Model().FeatureWeights) {
+		t.Fatalf("gl weight = %v, want %v", got.Model().FeatureWeights["gl"], want.Model().FeatureWeights["gl"])
+	}
+}
+
 func TestCLIRiskRejectsEmptyAndRegressingHoldout(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	var events []telemetry.Event
