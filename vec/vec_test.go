@@ -568,3 +568,15 @@ func TestTypeClassifierSingleCrossLayerMismatchStaysHuman(t *testing.T) {
 		t.Fatalf("with anti-fingerprint signals PredictLabel() = %s (%.3f), want %s", label, conf, TypeAntiDetect)
 	}
 }
+
+func TestNormalizeSliceL2SubnormalValues(t *testing.T) {
+	for _, x := range []float32{1e-38, 1e-40, math.SmallestNonzeroFloat32, math.MaxFloat32} {
+		s := []float32{3 * (x / 4), 0, -x}
+		want := math.Hypot(float64(s[0]), float64(s[2]))
+		w0, w2 := float64(s[0])/want, float64(s[2])/want
+		NormalizeSliceL2(s)
+		if math.Abs(float64(s[0])-w0) > 1e-6 || s[1] != 0 || math.Abs(float64(s[2])-w2) > 1e-6 {
+			t.Errorf("magnitude %g: got %v, want [%v 0 %v]", x, s, w0, w2)
+		}
+	}
+}
