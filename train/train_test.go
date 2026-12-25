@@ -604,3 +604,47 @@ func TestAntiPoisoningCapsAndEntityDisjointHoldoutSplit(t *testing.T) {
 			tainted.Negatives, tainted.LossTaintedDecisions)
 	}
 }
+
+func TestStabilityPairsRespectPerDeviceCap(t *testing.T) {
+	const (
+		normalDevices = 30
+		perDevice     = 2
+	)
+	ts := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
+	var events []telemetry.Event
+	report := func(dev, tok string, at time.Time, fp fingerprint.Features) {
+		events = append(events, telemetry.Event{
+			Kind: telemetry.KindFinger, Time: at, Owner: "example.com",
+			Finger: &telemetry.FingerEvent{DeviceDigest: dev, TokenDigest: tok, Source: "cookie", Features: fp},
+		})
+	}
+	for i := range normalDevices {
+		dev := fmt.Sprintf("norm-%02d", i)
+		for j := range 2 {
+			report(dev, dev+"-tok", ts.Add(time.Duration(j)*time.Minute), makeTestFP(dev, nil))
+		}
+	}
+	// One device reports a new screen value every time, spread over two credentials.
+	for i := range 200 {
+		tok := fmt.Sprintf("busy-tok-%d", i%2)
+		report("busy", tok, ts.Add(time.Duration(i)*time.Second), makeTestFP("busy", map[string]string{"sc": fmt.Sprintf("s%d", i)}))
+	}
+
+	ds := train.BuildDataset(events, train.DatasetOptions{MaxObservationsPerDevice: perDevice})
+	if got, want := len(ds.StabilityPairs), normalDevices+perDevice; got != want {
+		t.Fatalf("stability pairs = %d, want %d", got, want)
+	}
+	fit, holdout := train.SplitDatasetByEntity(ds, 0.25, 42)
+	if got, want := len(fit.StabilityPairs)+len(holdout.StabilityPairs), len(ds.StabilityPairs); got != want {
+		t.Fatalf("stability pairs after split = %d, want %d", got, want)
+	}
+	_, reports := train.CalibrateFeatureWeights(ds, train.WeightConfig{})
+	if got := reports["sc"].Stability; got < 0.9 {
+		t.Fatalf("sc stability = %.3f, want one device to have bounded influence (>= 0.9)", got)
+	}
+
+	uncapped := train.BuildDataset(events, train.DatasetOptions{})
+	if len(uncapped.StabilityPairs) != uncapped.WeakPositives {
+		t.Fatalf("uncapped stability pairs = %d, want %d", len(uncapped.StabilityPairs), uncapped.WeakPositives)
+	}
+}
