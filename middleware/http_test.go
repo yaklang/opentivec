@@ -131,7 +131,7 @@ func TestMiddlewareExemptsOnlyCollectorRoutes(t *testing.T) {
 	h.ScriptPath = "/otv/my collector.js"
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /otv/my%20collector.js", h.ScriptHandler())
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
 	srv := h.Middleware(mux)
 
 	for path, want := range map[string]int{
