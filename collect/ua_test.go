@@ -44,3 +44,24 @@ func TestParseUAFlagsClientClasses(t *testing.T) {
 		})
 	}
 }
+
+func TestParseUABrowserFamilyOnIOS(t *testing.T) {
+	const prefix = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) "
+	cases := []struct {
+		name, ua, family string
+		major            int
+	}{
+		{"firefox", prefix + "FxiOS/124.0 Mobile/15E148 Safari/605.1.15", "firefox", 124},
+		{"chrome", prefix + "CriOS/131.0.0.0 Mobile/15E148 Safari/604.1", "chrome", 131},
+		{"edge", prefix + "Version/17.0 EdgiOS/131.0.0.0 Mobile/15E148 Safari/605.1.15", "edge", 131},
+		{"safari", prefix + "Version/17.5 Mobile/15E148 Safari/604.1", "safari", 17},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseUA(tc.ua)
+			if got.BrowserFamily != tc.family || got.BrowserMajor != tc.major {
+				t.Fatalf("got %q/%d, want %q/%d", got.BrowserFamily, got.BrowserMajor, tc.family, tc.major)
+			}
+		})
+	}
+}

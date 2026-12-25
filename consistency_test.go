@@ -12,6 +12,8 @@ func TestCheckHTTPHeaderConsistency(t *testing.T) {
 		chromeMacUA  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 		chromeLinUA  = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 		chromeAndrUA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+		chromeIOSUA  = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.0.0 Mobile/15E148 Safari/604.1"
+		edgeIOSUA    = "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 EdgiOS/131.0.0.0 Mobile/15E148 Safari/605.1.15"
 		firefoxUA    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
 		safariUA     = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"
 	)
@@ -110,6 +112,59 @@ func TestCheckHTTPHeaderConsistency(t *testing.T) {
 			wantReason: "sec_ch_ua_platform_mismatch",
 		},
 		{
+			name: "platform windows contradicts chrome ios UA",
+			headers: map[string]string{
+				"User-Agent":         chromeIOSUA,
+				"Sec-CH-UA-Platform": `"Windows"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform macos contradicts chrome ios UA",
+			headers: map[string]string{
+				"User-Agent":         chromeIOSUA,
+				"Sec-CH-UA-Platform": `"macOS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform linux contradicts chrome ios UA",
+			headers: map[string]string{
+				"User-Agent":         chromeIOSUA,
+				"Sec-CH-UA-Platform": `"Linux"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform android contradicts chrome ios UA",
+			headers: map[string]string{
+				"User-Agent":         chromeIOSUA,
+				"Sec-CH-UA-Platform": `"Android"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform windows contradicts edge ios UA",
+			headers: map[string]string{
+				"User-Agent":         edgeIOSUA,
+				"Sec-CH-UA-Platform": `"Windows"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform ios agrees with chrome ios UA",
+			headers: map[string]string{
+				"User-Agent":         chromeIOSUA,
+				"Sec-CH-UA-Platform": `"iOS"`,
+			},
+			wantMatch: false,
+		},
+		{
 			name: "navigate mode paired with XMLHttpRequest",
 			headers: map[string]string{
 				"User-Agent":       chromeWinUA,
@@ -137,6 +192,31 @@ func TestCheckHTTPHeaderConsistency(t *testing.T) {
 			},
 			wantMatch:  true,
 			wantReason: "legacy_ua_with_sec_fetch",
+		},
+		{
+			name: "IE 11 UA cannot send Sec-Fetch",
+			headers: map[string]string{
+				"User-Agent":     "Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; rv:11.0) like Gecko",
+				"Sec-Fetch-Site": "none",
+				"Sec-Fetch-Mode": "navigate",
+			},
+			wantMatch:  true,
+			wantReason: "legacy_ua_with_sec_fetch",
+		},
+		{
+			name: "IE 11 UA without Sec-Fetch is clean",
+			headers: map[string]string{
+				"User-Agent": "Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; rv:11.0) like Gecko",
+			},
+			wantMatch: false,
+		},
+		{
+			name: "dual-core shell with a Trident UA and Sec-Fetch is clean",
+			headers: map[string]string{
+				"User-Agent":     "Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; SE 2.X MetaSr 1.0; rv:11.0) like Gecko",
+				"Sec-Fetch-Site": "none",
+			},
+			wantMatch: false,
 		},
 		{
 			name: "bare app UA android with desktop platform hint is clean",

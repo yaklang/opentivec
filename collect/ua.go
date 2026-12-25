@@ -157,6 +157,9 @@ func parseBrowserFamilyVersion(uaLower string) (string, int) {
 	case strings.Contains(uaLower, "firefox/"):
 		v, _ := extractMajorVerLower(uaLower, "firefox/")
 		return "firefox", v
+	case strings.Contains(uaLower, "fxios/"):
+		v, _ := extractMajorVerLower(uaLower, "fxios/")
+		return "firefox", v
 	case strings.Contains(uaLower, "crios/"):
 		v, _ := extractMajorVerLower(uaLower, "crios/")
 		return "chrome", v
@@ -509,6 +512,7 @@ func isLegacyPreSecFetchUALower(lu string) bool {
 		strings.Contains(lu, "mac os x 10_7") ||
 		strings.Contains(lu, "mac os x 10_8") ||
 		strings.Contains(lu, "presto/") ||
+		strings.Contains(lu, "trident/") ||
 		strings.Contains(lu, "msie ") {
 		return true
 	}
