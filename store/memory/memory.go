@@ -145,6 +145,7 @@ func (s *Store) SetGrace(key string, ttl time.Duration, now time.Time) {
 		return
 	}
 	s.mu.Lock()
+	s.sweepLocked(now)
 	s.graceKeys[key] = now.Add(ttl)
 	s.mu.Unlock()
 }
@@ -161,6 +162,7 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.sweepLocked(now)
 
 	if ban.GraceKey != "" && s.graceActiveLocked(ban.GraceKey, now) {
 		return "", nil
@@ -459,6 +461,7 @@ func (s *Store) Link(_ context.Context, owner string, a, b opentivec.Identifier,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.sweepLocked(now)
 
 	add := func(from, to opentivec.Identifier) {
 		k := edgeKey(owner, from)
@@ -665,8 +668,8 @@ func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fin
 	return match, nil
 }
 
-// sweepLocked drops expired churn counters, device signals and recovery tables at most once per
-// sweepInterval so devices that never return do not leak memory.
+// sweepLocked drops all expired state at most once per sweepInterval so visitors that never
+// return do not leak memory.
 func (s *Store) sweepLocked(now time.Time) {
 	if now.Before(s.nextSweep) {
 		return
@@ -678,6 +681,26 @@ func (s *Store) sweepLocked(now time.Time) {
 	maps.DeleteFunc(s.signals, func(_ string, sigs map[string]time.Time) bool {
 		maps.DeleteFunc(sigs, func(_ string, exp time.Time) bool { return !now.Before(exp) })
 		return len(sigs) == 0
+	})
+	maps.DeleteFunc(s.pointers, func(_ string, p pointerEntry) bool { return !now.Before(p.expiresAt) })
+	maps.DeleteFunc(s.history, func(_ string, c counterEntry) bool { return !now.Before(c.expiresAt) })
+	maps.DeleteFunc(s.releaseMarks, func(_ string, m releaseEntry) bool { return !now.Before(m.expiresAt) })
+	maps.DeleteFunc(s.graceKeys, func(_ string, exp time.Time) bool { return !now.Before(exp) })
+	maps.DeleteFunc(s.edges, func(_ string, es *edgeSet) bool { return !now.Before(es.expiresAt) })
+	maps.DeleteFunc(s.fingerprints, func(_ string, fp fpEntry) bool { return !now.Before(fp.expiresAt) })
+	maps.DeleteFunc(s.networks, func(_ string, ns *netSet) bool { return !now.Before(ns.expiresAt) })
+	maps.DeleteFunc(s.egressDevs, func(_ string, es *egressSet) bool { return !now.Before(es.expiresAt) })
+	maps.DeleteFunc(s.egressBusy, func(_ string, exp time.Time) bool { return !now.Before(exp) })
+	// An expired entity can still be lifted to clear the history it left behind.
+	maps.DeleteFunc(s.entities, func(_ string, ent *banEntity) bool {
+		return !now.Before(ent.ExpiresAt.Add(historyWindow))
+	})
+	maps.DeleteFunc(s.index, func(_ string, set map[string]struct{}) bool {
+		maps.DeleteFunc(set, func(id string, _ struct{}) bool {
+			ent, ok := s.entities[id]
+			return !ok || !now.Before(ent.ExpiresAt)
+		})
+		return len(set) == 0
 	})
 	// Probation churn counters left behind expire with the churn sweep above.
 	sec := now.Unix()
@@ -862,6 +885,7 @@ func (s *Store) RecordEgressDevice(_ context.Context, owner, ipDigest, deviceDig
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.sweepLocked(now)
 
 	k := egressKey(owner, ipDigest)
 	es := s.egressDevs[k]
