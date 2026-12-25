@@ -155,7 +155,7 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 	if len(ids) == 0 {
 		return "", nil
 	}
-	localIDs := slices.Clone(ids)
+	localIDs := uniqueIdentifiers(ids)
 	scope := ban.Scope()
 	host := opentivec.SiteScope(ban.Host)
 	owner := opentivec.Owner(ban.Host, ban.Tenant)
@@ -170,16 +170,9 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 
 	var existing *banEntity
 	for _, id := range localIDs {
-		ptr, ok := s.pointers[ptrKey(scope, id)]
-		if !ok || !now.Before(ptr.expiresAt) {
-			continue
+		if existing, _ = s.activeBanLocked(scope, id, now); existing != nil {
+			break
 		}
-		ent, ok := s.entities[ptr.entityID]
-		if !ok || !now.Before(ent.ExpiresAt) {
-			continue
-		}
-		existing = ent
-		break
 	}
 
 	var (
@@ -214,13 +207,18 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 		level = 1
 	}
 
-	if !slices.Contains(owners, owner) {
-		owners = append(owners, owner)
-	}
+	owners = addOwners(owners, []string{owner})
 
 	nowMs := now.UnixMilli()
 	for i := range localIDs {
 		localIDs[i].TTLMs = scaleTTL(localIDs[i].TTLMs, level)
+		left, others := s.takeOverLocked(scope, localIDs[i], entityID, now)
+		localIDs[i].TTLMs = max(localIDs[i].TTLMs, left.Milliseconds())
+		owners = addOwners(owners, others)
+		s.pointers[ptrKey(scope, localIDs[i])] = pointerEntry{
+			entityID:  entityID,
+			expiresAt: time.UnixMilli(nowMs + localIDs[i].TTLMs),
+		}
 		expiresMs = max(expiresMs, nowMs+localIDs[i].TTLMs)
 	}
 	merged, added := mergeIdentifiers(known, localIDs)
@@ -232,12 +230,6 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 		}
 	}
 
-	for _, id := range localIDs {
-		s.pointers[ptrKey(scope, id)] = pointerEntry{
-			entityID:  entityID,
-			expiresAt: time.UnixMilli(nowMs + id.TTLMs),
-		}
-	}
 	s.entities[entityID] = &banEntity{
 		BanRecord: opentivec.BanRecord{
 			ID:          entityID,
@@ -259,6 +251,46 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 	s.index[scope][entityID] = struct{}{}
 
 	return entityID, nil
+}
+
+// activeBanLocked returns the active entity that id points to in scope and how long id stays banned.
+func (s *Store) activeBanLocked(scope string, id opentivec.Identifier, now time.Time) (*banEntity, time.Duration) {
+	ptr, ok := s.pointers[ptrKey(scope, id)]
+	if !ok || !now.Before(ptr.expiresAt) {
+		return nil, 0
+	}
+	ent, ok := s.entities[ptr.entityID]
+	if !ok || !now.Before(ent.ExpiresAt) {
+		return nil, 0
+	}
+	return ent, ptr.expiresAt.Sub(now)
+}
+
+// takeOverLocked prepares id to point to entityID. If id is banned under another entity, it is
+// removed from that entity, which is dropped once it has no identifiers left. It returns how
+// long id stays banned and the owners of the entity it left.
+func (s *Store) takeOverLocked(scope string, id opentivec.Identifier, entityID string, now time.Time) (time.Duration, []string) {
+	ent, left := s.activeBanLocked(scope, id, now)
+	if ent == nil || ent.ID == entityID {
+		return left, nil
+	}
+	ent.Identifiers = slices.DeleteFunc(slices.Clone(ent.Identifiers), func(known opentivec.Identifier) bool {
+		return known.Kind == id.Kind && known.Digest == id.Digest
+	})
+	if len(ent.Identifiers) == 0 {
+		delete(s.entities, ent.ID)
+		delete(s.index[scope], ent.ID)
+	}
+	return left, ent.owners
+}
+
+func addOwners(owners, more []string) []string {
+	for _, owner := range more {
+		if !slices.Contains(owners, owner) {
+			owners = append(owners, owner)
+		}
+	}
+	return owners
 }
 
 func (s *Store) recordHistoryLocked(owner string, id opentivec.Identifier, now time.Time) int {
@@ -365,13 +397,22 @@ func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to open
 		if left <= 0 {
 			continue
 		}
+		toLeft, others := s.takeOverLocked(scope, to, ent.ID, now)
+		until := ptr.expiresAt
+		if toLeft > left {
+			left, until = toLeft, now.Add(toLeft)
+		}
+		if until.After(ent.ExpiresAt) {
+			ent.ExpiresAt = until
+		}
+		ent.owners = addOwners(ent.owners, others)
 		toCopy := to
 		toCopy.TTLMs = left.Milliseconds()
 		toCopy.Linked = true
 		ent.Identifiers, _ = mergeIdentifiers(ent.Identifiers, []opentivec.Identifier{toCopy})
 		s.pointers[ptrKey(scope, toCopy)] = pointerEntry{
 			entityID:  ent.ID,
-			expiresAt: ptr.expiresAt,
+			expiresAt: until,
 		}
 	}
 	return nil
@@ -431,7 +472,8 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 	return nil
 }
 
-// ListBans returns all active ban entities in scope.
+// ListBans returns all active ban entities in scope. An entity is omitted once none of its
+// identifiers is banned any more, which can precede its expiry if others have left it.
 func (s *Store) ListBans(_ context.Context, scope string, now time.Time) ([]opentivec.BanRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -447,8 +489,21 @@ func (s *Store) ListBans(_ context.Context, scope string, now time.Time) ([]open
 			delete(set, entityID)
 			continue
 		}
+		// An expired identifier can have been banned again under another entity.
+		banned := false
+		var ids []opentivec.Identifier
+		for _, id := range ent.Identifiers {
+			current, _ := s.activeBanLocked(scope, id, now)
+			banned = banned || current == ent
+			if current == ent || current == nil {
+				ids = append(ids, id)
+			}
+		}
+		if !banned {
+			continue
+		}
 		rec := ent.BanRecord
-		rec.Identifiers = slices.Clone(ent.Identifiers)
+		rec.Identifiers = ids
 		out = append(out, rec)
 	}
 	return out, nil
@@ -1047,6 +1102,22 @@ func evictOldest(m map[string]int64, limit int) {
 	for _, it := range items[:len(m)-limit] {
 		delete(m, it.key)
 	}
+}
+
+// uniqueIdentifiers merges repeated identifiers and keeps the longest TTL of each.
+func uniqueIdentifiers(ids []opentivec.Identifier) []opentivec.Identifier {
+	out := make([]opentivec.Identifier, 0, len(ids))
+	for _, id := range ids {
+		i := slices.IndexFunc(out, func(known opentivec.Identifier) bool {
+			return known.Kind == id.Kind && known.Digest == id.Digest
+		})
+		if i < 0 {
+			out = append(out, id)
+			continue
+		}
+		out[i].TTLMs = max(out[i].TTLMs, id.TTLMs)
+	}
+	return out
 }
 
 func newID() string {

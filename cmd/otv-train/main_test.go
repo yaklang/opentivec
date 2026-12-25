@@ -196,12 +196,16 @@ func TestCLIMatcherLearnsOnlyWithIndependentEvidence(t *testing.T) {
 			})
 		}
 	}
-	addDevice("d") // Training side for the default partition.
+	for _, dev := range []string{"a", "d", "e", "f", "g"} { // Training side for the default partition.
+		addDevice(dev)
+	}
 	fallback, err := infer.LoadMatcher(runTraining(t, "matcher", events))
 	if err != nil || fallback.Learned() || len(fallback.Model().FeatureWeights) == 0 {
 		t.Fatalf("empty holdout must keep calibrated rules: %v", err)
 	}
-	addDevice("b") // Validation side.
+	for _, dev := range []string{"b", "c"} { // Validation side.
+		addDevice(dev)
+	}
 	learned, err := infer.LoadMatcher(runTraining(t, "matcher", events))
 	if err != nil || !learned.Learned() {
 		t.Fatalf("independent evidence must admit the separable model: %v", err)

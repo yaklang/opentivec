@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -646,5 +647,150 @@ func TestStabilityPairsRespectPerDeviceCap(t *testing.T) {
 	uncapped := train.BuildDataset(events, train.DatasetOptions{})
 	if len(uncapped.StabilityPairs) != uncapped.WeakPositives {
 		t.Fatalf("uncapped stability pairs = %d, want %d", len(uncapped.StabilityPairs), uncapped.WeakPositives)
+	}
+}
+
+func TestHardNegativesHaveBoundedWeightPerDevice(t *testing.T) {
+	ts := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
+	var events []telemetry.Event
+	split := func(dev, tok string, candidate, current fingerprint.Features) {
+		events = append(events,
+			telemetry.Event{Kind: telemetry.KindRecover, Time: ts, Owner: "example.com", Recover: &telemetry.RecoverEvent{
+				DeviceDigest: dev, TokenDigest: tok, Candidate: candidate, Current: current,
+			}},
+			telemetry.Event{Kind: telemetry.KindTwinSplit, Time: ts.Add(time.Minute), Owner: "example.com", TwinSplit: &telemetry.TwinSplitEvent{
+				OldDeviceDigest: dev, OldTokenDigest: tok,
+			}},
+		)
+	}
+	for i := range 20 {
+		dev := fmt.Sprintf("norm-%02d", i)
+		for j := range 2 {
+			events = append(events, telemetry.Event{
+				Kind: telemetry.KindFinger, Time: ts.Add(time.Duration(j) * time.Minute), Owner: "example.com",
+				Finger: &telemetry.FingerEvent{
+					DeviceDigest: dev, TokenDigest: dev, Source: "cookie", Features: makeTestFP(dev, map[string]string{"sc": fmt.Sprint(j)}),
+				},
+			})
+		}
+		dev = fmt.Sprintf("split-%02d", i)
+		split(dev, dev, makeTestFP(dev, nil), makeTestFP(dev, map[string]string{"pf": "p", "tz": "t", "vo": "v"}))
+	}
+	const repeats = 16
+	before, after := makeTestFP("repeated", nil), makeTestFP("repeated", map[string]string{"sc": "s", "tz": "t", "lg": "l"})
+	for i := range repeats {
+		split("repeated", fmt.Sprintf("tok-%02d", i), before, after)
+	}
+
+	for _, limit := range []float64{train.DefaultMaxEntityHardNegativeWeight, 0} {
+		ds := train.BuildDataset(events, train.DatasetOptions{MaxEntityHardNegativeWeight: limit})
+		weights := make(map[string]float64)
+		for _, s := range ds.Samples {
+			if s.Kind == train.PairHardNegative {
+				weights[s.DeviceDigest] += s.Weight
+			}
+		}
+		want := float64(repeats)
+		if limit > 0 {
+			want = limit
+		}
+		if got := weights["repeated"]; math.Abs(got-want) > 1e-9 || weights["split-00"] != 1 || ds.HardNegatives != 20+repeats {
+			t.Errorf("limit %v: repeated device weight = %v, single split weight = %v, hard negatives = %d, want %v, 1 and %d",
+				limit, got, weights["split-00"], ds.HardNegatives, want, 20+repeats)
+		}
+		report, err := train.TrainMatcher(ds, train.MatcherTrainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := infer.NewMatcher(report.Model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m.Model().Learned {
+			t.Fatalf("limit %v: matcher was not learned: %+v", limit, report.Gate)
+		}
+		if got := m.Same(before, after); got != (limit > 0) {
+			t.Errorf("limit %v: learned matcher accepts the drift = %t", limit, got)
+		}
+	}
+}
+
+func TestRepeatedHardNegativesOfOneDeviceAreNotSufficientEvidence(t *testing.T) {
+	ts := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
+	before, after := makeTestFP("repeated", nil), makeTestFP("repeated", map[string]string{"sc": "s", "tz": "t", "lg": "l"})
+	build := func(devices, repeats int) *train.Dataset {
+		var events []telemetry.Event
+		for i := range 20 {
+			dev := fmt.Sprintf("norm-%02d", i)
+			for j := range 2 {
+				events = append(events, telemetry.Event{
+					Kind: telemetry.KindFinger, Time: ts.Add(time.Duration(j) * time.Minute), Owner: "example.com",
+					Finger: &telemetry.FingerEvent{
+						DeviceDigest: dev, TokenDigest: dev, Source: "cookie", Features: makeTestFP(dev, map[string]string{"sc": fmt.Sprint(j)}),
+					},
+				})
+			}
+		}
+		for i := range devices * repeats {
+			dev, tok := fmt.Sprintf("split-%02d", i%devices), fmt.Sprintf("tok-%02d", i)
+			events = append(events,
+				telemetry.Event{Kind: telemetry.KindRecover, Time: ts, Owner: "example.com", Recover: &telemetry.RecoverEvent{
+					DeviceDigest: dev, TokenDigest: tok, Candidate: before, Current: after,
+				}},
+				telemetry.Event{Kind: telemetry.KindTwinSplit, Time: ts.Add(time.Minute), Owner: "example.com", TwinSplit: &telemetry.TwinSplitEvent{
+					OldDeviceDigest: dev, OldTokenDigest: tok,
+				}},
+			)
+		}
+		return train.BuildDataset(events, train.DatasetOptions{MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight})
+	}
+
+	for devices, admitted := range map[int]bool{1: false, 4: false, 5: true} {
+		ds := build(devices, 16)
+		report, err := train.TrainMatcher(ds, train.MatcherTrainConfig{MinHardNegatives: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.Model.Learned != admitted || !admitted && report.Gate.Reason != "insufficient_hard_negatives" {
+			t.Errorf("%d devices: learned = %t, gate = %q, want learned = %t", devices, report.Model.Learned, report.Gate.Reason, admitted)
+		}
+	}
+
+	learned, err := train.TrainMatcher(build(5, 1), train.MatcherTrainConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := infer.NewMatcher(learned.Model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for devices, reason := range map[int]string{1: "insufficient_hard_negatives", 2: "admitted"} {
+		gate := train.EvaluateMatcherIncumbentGate(build(devices, 4), candidate, candidate, 4, 2, 0)
+		if gate.Reason != reason {
+			t.Errorf("validation with %d devices: gate = %q, want %q", devices, gate.Reason, reason)
+		}
+	}
+}
+
+type matcherFunc func(a, b fingerprint.Features) bool
+
+func (f matcherFunc) Same(a, b fingerprint.Features) bool    { return f(a, b) }
+func (f matcherFunc) Churned(_, _ fingerprint.Features) bool { return false }
+
+func TestEvaluateMatcherWeighsHardNegativesPerDevice(t *testing.T) {
+	ds := &train.Dataset{Samples: []train.PairSample{{Kind: train.PairWeakPositive, Label: 1, Weight: 1, DeviceDigest: "p"}}}
+	for i := range 4 {
+		ds.Samples = append(ds.Samples, train.PairSample{Kind: train.PairHardNegative, Weight: 1, DeviceDigest: fmt.Sprint(i)})
+	}
+	for range 16 {
+		ds.Samples = append(ds.Samples, train.PairSample{
+			Kind: train.PairHardNegative, Weight: 1.0 / 16, DeviceDigest: "repeated", B: fingerprint.Features{"repeated": "1"},
+		})
+	}
+	// Rejects only the drift of the repeated device, which is one device in five.
+	got := train.EvaluateMatcher(ds, matcherFunc(func(_, b fingerprint.Features) bool { return len(b) == 0 }))
+	if math.Abs(got.HardNegativeFPR-0.8) > 1e-9 || math.Abs(got.BalancedAccuracy-0.6) > 1e-9 ||
+		got.HardNegativeCorrect != 16 || got.HardNegativeTotal != 20 {
+		t.Errorf("metrics = %+v, want FPR 0.8, balanced accuracy 0.6 and 16 of 20 correct", got)
 	}
 }

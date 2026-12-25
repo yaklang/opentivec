@@ -371,19 +371,20 @@ func TestLiftEntityKeepsReassignedIdentifiers(t *testing.T) {
 		t.Fatalf("reassignment extended %q, want %q", got, current)
 	}
 
-	// The reassigned pointer of brief has expired by now, so it no longer blocks the cleanup.
+	// The ban of brief has expired by now, but it still belongs to the entity it moved to.
 	lifted := now.Add(10 * time.Minute)
 	if err := s.LiftEntity(ctx, ban.Scope(), previous, lifted); err != nil {
 		t.Fatalf("LiftEntity(previous): %v", err)
 	}
 	check(shared, lifted, current, 0, true)
 	check(own, lifted, "", lifted.UnixMilli(), false)
-	check(brief, lifted, "", lifted.UnixMilli(), false)
+	check(brief, lifted, "", 0, true)
 
 	if err := s.LiftEntity(ctx, ban.Scope(), current, lifted); err != nil {
 		t.Fatalf("LiftEntity(current): %v", err)
 	}
 	check(shared, lifted, "", lifted.UnixMilli(), false)
+	check(brief, lifted, "", lifted.UnixMilli(), false)
 }
 
 func TestLinkSpreadAndCap(t *testing.T) {
@@ -1053,4 +1054,234 @@ func TestSweepKeepsLiveState(t *testing.T) {
 	if flagged, err := s.Flagged(ctx, "a.com", "", dev, now); err != nil || flagged {
 		t.Fatalf("expected no history after lift: flagged=%t err=%v", flagged, err)
 	}
+}
+
+func TestShorterExtensionKeepsBan(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Unix(1_800_000_000, 0)
+	ban := opentivec.Ban{Host: "example.com"}
+	id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d"}
+	left := func(at time.Time) time.Duration {
+		t.Helper()
+		hits, _, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{id}, at)
+		if err != nil || len(hits) > 1 {
+			t.Fatalf("LookupBans: hits=%+v err=%v", hits, err)
+		}
+		if len(hits) == 0 {
+			return 0
+		}
+		return hits[0].Left
+	}
+	for _, ttl := range []time.Duration{time.Hour, time.Minute} {
+		id.TTLMs = ttl.Milliseconds()
+		if _, err := s.PutBan(ctx, ban, []opentivec.Identifier{id}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := left(now.Add(30 * time.Minute)); got != 30*time.Minute {
+		t.Errorf("a shorter extension left %v, want 30m", got)
+	}
+
+	id.TTLMs = (2 * time.Hour).Milliseconds()
+	if _, err := s.PutBan(ctx, ban, []opentivec.Identifier{id}, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := left(now.Add(90 * time.Minute)); got != 30*time.Minute {
+		t.Errorf("a longer extension left %v, want 30m", got)
+	}
+	if got := left(now.Add(2 * time.Hour)); got != 0 {
+		t.Errorf("ban still has %v left after its expiry", got)
+	}
+}
+
+// checkBans verifies that scope lists exactly want (entity -> identifier digests) and that a
+// lookup of every listed identifier hits the entity that lists it.
+func checkBans(t *testing.T, s opentivec.Store, host string, want map[string][]string, now time.Time) {
+	t.Helper()
+	recs, err := s.ListBans(t.Context(), opentivec.SiteScope(host), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string][]string)
+	for _, rec := range recs {
+		for _, id := range rec.Identifiers {
+			got[rec.ID] = append(got[rec.ID], id.Digest)
+			hits, _, err := s.LookupBans(t.Context(), host, "", []opentivec.Identifier{id}, now)
+			if err != nil || len(hits) != 1 || hits[0].Entity != rec.ID {
+				t.Errorf("%s is listed by %s but its lookup returned %+v, err=%v", id.Digest, rec.ID, hits, err)
+			}
+		}
+		slices.Sort(got[rec.ID])
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("listed bans = %v, want %v", got, want)
+	}
+}
+
+func TestPutBanMergesActiveEntities(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Unix(1_800_000_000, 0)
+	const host = "example.com"
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	put := func(tenant string, ids ...opentivec.Identifier) string {
+		t.Helper()
+		entity, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant}, ids, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entity
+	}
+	advance := func(d time.Duration) {
+		now = now.Add(d)
+	}
+
+	first := put("north", device("a", 10*time.Minute))
+	second := put("south", device("b", time.Hour))
+	third := put("", device("c", time.Hour), device("d", time.Hour))
+	if got := put("north", device("a", time.Minute), device("b", time.Minute), device("c", time.Minute), device("b", time.Minute)); got != first {
+		t.Fatalf("merge returned %q, want the first entity %q", got, first)
+	}
+	checkBans(t, s, host, map[string][]string{first: {"a", "b", "c"}, third: {"d"}}, now)
+	if err := s.LiftEntity(ctx, opentivec.SiteScope(host), second, now); err != nil {
+		t.Fatal(err)
+	}
+
+	advance(30 * time.Minute)
+	for digest, want := range map[string]time.Duration{"a": 0, "b": 30 * time.Minute, "c": 30 * time.Minute, "d": 30 * time.Minute} {
+		hits, _, err := s.LookupBans(ctx, host, "", []opentivec.Identifier{device(digest, 0)}, now)
+		var left time.Duration
+		if len(hits) > 0 {
+			left = hits[0].Left
+		}
+		if err != nil || left != want {
+			t.Errorf("%s: %v left, err=%v, want %v", digest, left, err, want)
+		}
+	}
+
+	if err := s.LiftEntity(ctx, opentivec.SiteScope(host), first, now); err != nil {
+		t.Fatal(err)
+	}
+	checkBans(t, s, host, map[string][]string{third: {"d"}}, now)
+	if flagged, err := s.Flagged(ctx, host, "south", device("b", 0), now); err != nil || flagged {
+		t.Errorf("lift kept the history of an absorbed entity: flagged=%t err=%v", flagged, err)
+	}
+}
+
+func TestInheritBanMovesBannedTarget(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Unix(1_800_000_000, 0)
+	const host = "example.com"
+	put := func(tenant, digest string, ttl time.Duration) (string, opentivec.Identifier) {
+		t.Helper()
+		id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+		entity, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant}, []opentivec.Identifier{id}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entity, id
+	}
+	entity, from := put("north", "from", 10*time.Minute)
+	_, to := put("south", "to", time.Hour)
+	for range 2 {
+		if err := s.InheritBan(ctx, host, "", from, to, now); err != nil {
+			t.Fatal(err)
+		}
+		checkBans(t, s, host, map[string][]string{entity: {"from", "to"}}, now)
+	}
+
+	now = now.Add(30 * time.Minute)
+	hits, _, err := s.LookupBans(ctx, host, "", []opentivec.Identifier{to}, now)
+	if err != nil || len(hits) != 1 || hits[0].Entity != entity || hits[0].Left != 30*time.Minute {
+		t.Errorf("inheriting a shorter ban left %+v, err=%v, want 30m", hits, err)
+	}
+	if err := s.LiftEntity(ctx, opentivec.SiteScope(host), entity, now); err != nil {
+		t.Fatal(err)
+	}
+	checkBans(t, s, host, map[string][]string{}, now)
+	if flagged, err := s.Flagged(ctx, host, "south", to, now); err != nil || flagged {
+		t.Errorf("lift kept the history of an absorbed entity: flagged=%t err=%v", flagged, err)
+	}
+}
+
+func TestPutBanMergesDuplicateIdentifiers(t *testing.T) {
+	ctx := t.Context()
+	const host = "example.com"
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	for _, existing := range []bool{false, true} {
+		s := memory.New()
+		now := time.Unix(1_800_000_000, 0)
+		put := func(ids ...opentivec.Identifier) string {
+			t.Helper()
+			entity, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return entity
+		}
+		if existing {
+			put(device("d", 10*time.Minute))
+		}
+		entity := put(device("d", time.Hour), device("d", time.Minute))
+		now = now.Add(time.Hour - time.Second)
+		checkBans(t, s, host, map[string][]string{entity: {"d"}}, now)
+		now = now.Add(time.Second)
+		checkBans(t, s, host, map[string][]string{}, now)
+	}
+}
+
+func TestListBansOmitsEntityWithoutBannedIdentifiers(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Unix(1_800_000_000, 0)
+	const host = "example.com"
+	put := func(ids ...opentivec.Identifier) string {
+		t.Helper()
+		entity, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entity
+	}
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	left := put(device("c", time.Hour), device("d", 10*time.Minute))
+	joined := put(device("a", 10*time.Minute))
+	put(device("a", 10*time.Minute), device("c", time.Minute))
+	checkBans(t, s, host, map[string][]string{joined: {"a", "c"}, left: {"d"}}, now)
+
+	now = now.Add(30 * time.Minute)
+	recs, err := s.ListBans(ctx, opentivec.SiteScope(host), now)
+	if err != nil || len(recs) != 1 || recs[0].ID != joined {
+		t.Errorf("listed bans = %+v, err=%v, want only %s", recs, err, joined)
+	}
+}
+
+func TestListBansOmitsReassignedIdentifiers(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Unix(1_800_000_000, 0)
+	const host = "example.com"
+	put := func(ids ...opentivec.Identifier) string {
+		t.Helper()
+		entity, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entity
+	}
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	first := put(device("a", time.Hour), device("b", 10*time.Minute))
+	now = now.Add(20 * time.Minute)
+	second := put(device("b", time.Hour))
+	checkBans(t, s, host, map[string][]string{first: {"a"}, second: {"b"}}, now)
 }
