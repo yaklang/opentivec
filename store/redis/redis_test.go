@@ -1591,7 +1591,8 @@ func TestConcurrentPutBanCreatesOneEntity(t *testing.T) {
 	for _, tagged := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
 			for range 30 {
-				testConcurrentCreate(t, tagged)
+				testConcurrentCreate(t, tagged, false)
+				testConcurrentCreate(t, tagged, true)
 			}
 		})
 	}
@@ -1619,7 +1620,9 @@ func (b *readBarrier) ProcessPipelineHook(next goredis.ProcessPipelineHook) gore
 	}
 }
 
-func testConcurrentCreate(t *testing.T, tagged bool) {
+// testConcurrentCreate bans one shared identifier from several callers at once. With stale set,
+// each caller's own identifier comes first and still points to a missing entity.
+func testConcurrentCreate(t *testing.T, tagged, stale bool) {
 	t.Helper()
 	ctx := t.Context()
 	opts := []redis.Option{redis.WithClusterHashTags(tagged), redis.WithTimeout(10 * time.Second)}
@@ -1638,8 +1641,13 @@ func testConcurrentCreate(t *testing.T, tagged bool) {
 		defer func() { _ = client.Close() }()
 		client.AddHook(&readBarrier{pending: &pending})
 		caller := redis.New(client, opts...)
+		own := opentivec.Identifier{Kind: opentivec.KindSession, Digest: fmt.Sprint(i), TTLMs: 60_000}
+		if stale {
+			if err := mr.Set(s.IDKey(ban.Scope(), own), "missing"); err != nil {
+				t.Fatal(err)
+			}
+		}
 		wg.Go(func() {
-			own := opentivec.Identifier{Kind: opentivec.KindSession, Digest: fmt.Sprint(i), TTLMs: 60_000}
 			entities[i], errs[i] = caller.PutBan(ctx, ban, []opentivec.Identifier{own, shared}, now)
 		})
 	}
@@ -1666,6 +1674,44 @@ func testConcurrentCreate(t *testing.T, tagged bool) {
 	}
 	if stored != 1 {
 		t.Fatalf("expected one stored entity, got %d", stored)
+	}
+}
+
+func TestPutBanJoinsActiveEntityBehindStalePointers(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+			start := time.Unix(1_800_000_000, 0)
+			now := start.Add(2 * time.Minute)
+			ban := opentivec.Ban{Host: "example.com"}
+			missing := opentivec.Identifier{Kind: opentivec.KindSession, Digest: "missing", TTLMs: 60_000}
+			expired := opentivec.Identifier{Kind: opentivec.KindSession, Digest: "expired", TTLMs: 60_000}
+			live := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "live", TTLMs: 60_000}
+			if err := mr.Set(s.IDKey(ban.Scope(), missing), "missing"); err != nil {
+				t.Fatal(err)
+			}
+			// The server clock does not move, so this entity stays stored past its expiry.
+			if _, err := s.PutBan(ctx, ban, []opentivec.Identifier{expired}, start); err != nil {
+				t.Fatal(err)
+			}
+			want, err := s.PutBan(ctx, ban, []opentivec.Identifier{live}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := s.PutBan(ctx, ban, []opentivec.Identifier{missing, expired, live}, now)
+			if err != nil || got != want {
+				t.Fatalf("PutBan: got %q err=%v, want the active entity %q", got, err, want)
+			}
+			recs, err := s.ListBans(ctx, ban.Scope(), now)
+			if err != nil || len(recs) != 1 || recs[0].Level != 1 || len(recs[0].Identifiers) != 3 {
+				t.Fatalf("expected one level-1 entity with every identifier, got %+v, err=%v", recs, err)
+			}
+			if count, err := mr.Get(s.HistoryKey(ban.Scope(), live)); err != nil || count != "1" {
+				t.Fatalf("one ban counted %q times, err=%v", count, err)
+			}
+		})
 	}
 }
 

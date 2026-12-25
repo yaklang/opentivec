@@ -302,49 +302,49 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 		}
 	}
 
-	var entity string
 	entities, _, _, err := s.lookupPointers(ctx, []string{scope}, localIDs)
 	if err != nil {
 		return "", "", err
 	}
-	if len(entities) > 0 {
-		entity = entities[0]
+	// Pointers can outlive their entity, so join the first one that is still active.
+	var entity string
+	var fields map[string]string
+	var expMs int64
+	for _, candidate := range entities {
+		if fields, err = s.client.HGetAll(ctx, s.entityKey(candidate)).Result(); err != nil {
+			return "", "", err
+		}
+		if expMs, _ = strconv.ParseInt(fields["expires_ms"], 10, 64); expMs > nowMs {
+			entity = candidate
+			break
+		}
 	}
 
 	var known []opentivec.Identifier
 	var previousIDs, previousOwners, owners string
 	createdMs, expiresMs, level := nowMs, int64(0), 1
 	if entity != "" {
-		fields, err := s.client.HGetAll(ctx, s.entityKey(entity)).Result()
+		previousIDs = fields["ids"]
+		if err := json.Unmarshal([]byte(previousIDs), &known); err != nil {
+			return "", "", err
+		}
+		previousOwners = fields["owners"]
+		recorded, err := entityOwners(fields)
 		if err != nil {
 			return "", "", err
 		}
-		expMs, _ := strconv.ParseInt(fields["expires_ms"], 10, 64)
-		if expMs <= nowMs {
-			entity = ""
-		} else {
-			previousIDs = fields["ids"]
-			if err := json.Unmarshal([]byte(previousIDs), &known); err != nil {
-				return "", "", err
-			}
-			previousOwners = fields["owners"]
-			recorded, err := entityOwners(fields)
-			if err != nil {
-				return "", "", err
-			}
-			if !slices.Contains(recorded, owner) {
-				encoded, _ := json.Marshal(append(recorded, owner))
-				owners = string(encoded)
-			}
-			createdMs, _ = strconv.ParseInt(fields["created_ms"], 10, 64)
-			expiresMs = expMs
-			level, _ = strconv.Atoi(fields["level"])
-			if ban.Reason == "" {
-				ban.Reason = fields["reason"]
-			}
-			if ban.Source == "" {
-				ban.Source = fields["source"]
-			}
+		if !slices.Contains(recorded, owner) {
+			encoded, _ := json.Marshal(append(recorded, owner))
+			owners = string(encoded)
+		}
+		createdMs, _ = strconv.ParseInt(fields["created_ms"], 10, 64)
+		expiresMs = expMs
+		level, _ = strconv.Atoi(fields["level"])
+		if ban.Reason == "" {
+			ban.Reason = fields["reason"]
+		}
+		if ban.Source == "" {
+			ban.Source = fields["source"]
 		}
 	}
 
