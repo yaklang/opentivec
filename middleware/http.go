@@ -35,7 +35,6 @@ type Handler struct {
 	ReportPath string
 	OnBlock    func(w http.ResponseWriter, r *http.Request, d opentivec.Decision)
 	// OnError observes errors returned by Engine.Evaluate, such as a store timeout.
-	// It must not write a response.
 	OnError func(r *http.Request, err error)
 	// FailClosed rejects requests with HTTP 503 when Engine.Evaluate returns an error.
 	// Defaults to false, which allows them.
