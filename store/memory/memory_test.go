@@ -917,3 +917,34 @@ func testDeviceRisk(t *testing.T, s opentivec.DeviceRiskStore, fp opentivec.Stor
 		t.Fatalf("unknown device: %+v, %v", got, err)
 	}
 }
+
+func TestLiftEntityClearsEveryOwner(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Unix(1_800_000_000, 0)
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+	sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "s"}
+	tenants := []string{"north", "south", ""}
+	entity := ""
+	for _, tenant := range tenants {
+		if err := s.Link(ctx, opentivec.Owner("example.com", tenant), dev, sub, time.Hour, false, now); err != nil {
+			t.Fatalf("Link: %v", err)
+		}
+		id, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com", Tenant: tenant}, []opentivec.Identifier{dev}, now)
+		if err != nil || (entity != "" && id != entity) {
+			t.Fatalf("PutBan(%q): id=%q err=%v, want %q", tenant, id, err, entity)
+		}
+		entity = id
+	}
+	if err := s.LiftEntity(ctx, opentivec.SiteScope("example.com"), entity, now); err != nil {
+		t.Fatalf("LiftEntity: %v", err)
+	}
+	for _, tenant := range tenants {
+		if flagged, err := s.Flagged(ctx, "example.com", tenant, dev, now); err != nil || flagged {
+			t.Errorf("tenant %q: flagged=%t err=%v after lift", tenant, flagged, err)
+		}
+		if linked, err := s.Linked(ctx, opentivec.Owner("example.com", tenant), []opentivec.Identifier{dev}, nil, now); err != nil || len(linked) != 0 {
+			t.Errorf("tenant %q: linked=%+v err=%v after lift", tenant, linked, err)
+		}
+	}
+}

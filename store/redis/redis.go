@@ -312,7 +312,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	}
 
 	var known []opentivec.Identifier
-	var previousIDs string
+	var previousIDs, previousOwners, owners string
 	createdMs, expiresMs, level := nowMs, int64(0), 1
 	if entity != "" {
 		fields, err := s.client.HGetAll(ctx, s.entityKey(entity)).Result()
@@ -326,6 +326,15 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 			previousIDs = fields["ids"]
 			if err := json.Unmarshal([]byte(previousIDs), &known); err != nil {
 				return "", "", err
+			}
+			previousOwners = fields["owners"]
+			recorded, err := entityOwners(fields)
+			if err != nil {
+				return "", "", err
+			}
+			if !slices.Contains(recorded, owner) {
+				encoded, _ := json.Marshal(append(recorded, owner))
+				owners = string(encoded)
 			}
 			createdMs, _ = strconv.ParseInt(fields["created_ms"], 10, 64)
 			expiresMs = expMs
@@ -381,6 +390,9 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 			"expires_ms", expiresMs,
 			"ids", string(encoded),
 		)
+		if owners != "" {
+			pipe.HSet(ctx, s.entityKey(entity), "owners", owners)
+		}
 		pipe.PExpire(ctx, s.entityKey(entity), entityTTL)
 	}
 	setPointers := func(pipe goredis.Pipeliner) {
@@ -401,7 +413,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 		}
 		return entity, "", nil
 	}
-	entity, err = s.commitBan(ctx, entity, previousIDs, ban.GraceKey, func(hash, refs goredis.Pipeliner) {
+	entity, err = s.commitBan(ctx, entity, previousIDs, previousOwners, ban.GraceKey, func(hash, refs goredis.Pipeliner) {
 		setEntity(hash)
 		setPointers(refs)
 		for _, id := range added {
@@ -503,9 +515,24 @@ func (s *Store) createBan(ctx context.Context, entity, graceKey string, pointers
 	return err
 }
 
+// entityOwners returns every owner whose history an entity's bans were recorded under.
+// The "owners" field exists only once a second owner has extended the entity.
+func entityOwners(fields map[string]string) ([]string, error) {
+	var owners []string
+	if raw := fields["owners"]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &owners); err != nil {
+			return nil, err
+		}
+	}
+	if last := opentivec.Owner(fields["host"], fields["tenant"]); !slices.Contains(owners, last) {
+		owners = append(owners, last)
+	}
+	return owners, nil
+}
+
 // commitBan checks the membership snapshot used to compute additions or removals.
-// An extension, inheritance or lift based on stale ids must not commit its side effects.
-func (s *Store) commitBan(ctx context.Context, entity, previousIDs, graceKey string, write func(hash, refs goredis.Pipeliner)) (string, error) {
+// An extension, inheritance or lift based on stale ids or owners must not commit its side effects.
+func (s *Store) commitBan(ctx context.Context, entity, previousIDs, previousOwners, graceKey string, write func(hash, refs goredis.Pipeliner)) (string, error) {
 	key := s.entityKey(entity)
 	watch := []string{key}
 	if graceKey != "" {
@@ -529,11 +556,13 @@ func (s *Store) commitBan(ctx context.Context, entity, previousIDs, graceKey str
 				return err
 			}
 		}
-		current, err := tx.HGet(ctx, key, "ids").Result()
-		if err != nil && !errors.Is(err, goredis.Nil) {
+		current, err := tx.HMGet(ctx, key, "ids", "owners").Result()
+		if err != nil {
 			return err
 		}
-		if current != previousIDs {
+		currentIDs, _ := current[0].(string)
+		currentOwners, _ := current[1].(string)
+		if currentIDs != previousIDs || currentOwners != previousOwners {
 			return goredis.TxFailedErr
 		}
 		pipe := tx.TxPipeline()
@@ -798,7 +827,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 		merged, _ := mergeIdentifiers(known, []opentivec.Identifier{toCopy})
 		encoded, _ := json.Marshal(merged)
 
-		_, err = s.commitBan(ctx, entity, fields["ids"], "", func(hash, refs goredis.Pipeliner) {
+		_, err = s.commitBan(ctx, entity, fields["ids"], fields["owners"], "", func(hash, refs goredis.Pipeliner) {
 			hash.HSet(ctx, s.entityKey(entity), "ids", string(encoded))
 			refs.Set(ctx, s.idKey(scope, toCopy), entity, left)
 		})
@@ -811,24 +840,27 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 
 // A later ban can reassign an identifier to another entity, so an identifier is
 // released only when its pointer (KEYS[1]) is gone or references the lifted entity.
-// Without cluster hash tags, history, edge and release keys are updated atomically too.
+// Without cluster hash tags, history, edge and release keys are updated atomically too:
+// the first ARGV[4] keys are deleted and a key after them receives the release mark.
 var releaseIdentifierScript = goredis.NewScript(`
 local owner = redis.call("GET", KEYS[1])
 if owner and owner ~= ARGV[1] then
 	return 0
 end
-for i = 1, math.min(#KEYS, 3) do
+local deletions = tonumber(ARGV[4])
+for i = 1, deletions do
 	redis.call("DEL", KEYS[i])
 end
-if KEYS[4] then
-	redis.call("SET", KEYS[4], ARGV[2], "PX", ARGV[3])
+if KEYS[deletions + 1] then
+	redis.call("SET", KEYS[deletions + 1], ARGV[2], "PX", ARGV[3])
 end
 return 1
 `)
 
 // LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
-// and writes a 10-minute release mark for its identifiers. Identifiers that a later ban
-// reassigned to another entity are left untouched.
+// and writes a 10-minute release mark for its identifiers. History and edges are removed for
+// every owner that banned the entity. Identifiers that a later ban reassigned to another
+// entity are left untouched.
 func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time.Time) error {
 	if s.client == nil {
 		return opentivec.ErrStoreUnavailable
@@ -848,10 +880,11 @@ func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time
 	if entScope == "" {
 		entScope = scope
 	}
-	host := fields["host"]
-	tenant := fields["tenant"]
-	owner := opentivec.Owner(host, tenant)
-	site := opentivec.SiteScope(host)
+	site := opentivec.SiteScope(fields["host"])
+	owners, err := entityOwners(fields)
+	if err != nil {
+		return err
+	}
 
 	var ids []opentivec.Identifier
 	if err := json.Unmarshal([]byte(fields["ids"]), &ids); err != nil {
@@ -860,17 +893,20 @@ func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time
 
 	nowMsStr := strconv.FormatInt(now.UnixMilli(), 10)
 	released := make([]*goredis.Cmd, len(ids))
-	_, err = s.commitBan(ctx, entityID, fields["ids"], "", func(hash, refs goredis.Pipeliner) {
+	_, err = s.commitBan(ctx, entityID, fields["ids"], fields["owners"], "", func(hash, refs goredis.Pipeliner) {
 		hash.Del(ctx, s.entityKey(entityID))
 		for i, id := range ids {
 			keys := []string{s.idKey(entScope, id)}
 			if !s.clusterHashTags {
-				keys = append(keys, s.historyKey(owner, id), s.edgeKey(owner, id))
-				if site != "" {
-					keys = append(keys, s.releaseKey(site, id))
+				for _, owner := range owners {
+					keys = append(keys, s.historyKey(owner, id), s.edgeKey(owner, id))
 				}
 			}
-			released[i] = releaseIdentifierScript.Eval(ctx, refs, keys, entityID, nowMsStr, releaseTTL.Milliseconds())
+			deletions := len(keys)
+			if !s.clusterHashTags && site != "" {
+				keys = append(keys, s.releaseKey(site, id))
+			}
+			released[i] = releaseIdentifierScript.Eval(ctx, refs, keys, entityID, nowMsStr, releaseTTL.Milliseconds(), deletions)
 		}
 		refs.ZRem(ctx, s.indexKey(entScope), entityID)
 		if scope != entScope {
@@ -887,8 +923,10 @@ func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time
 		if released[i].Val() != int64(1) {
 			continue
 		}
-		pipe.Del(ctx, s.historyKey(owner, id))
-		pipe.Del(ctx, s.edgeKey(owner, id))
+		for _, owner := range owners {
+			pipe.Del(ctx, s.historyKey(owner, id))
+			pipe.Del(ctx, s.edgeKey(owner, id))
+		}
 		if site != "" {
 			pipe.Set(ctx, s.releaseKey(site, id), nowMsStr, releaseTTL)
 		}

@@ -44,6 +44,12 @@ type pointerEntry struct {
 	expiresAt time.Time
 }
 
+// banEntity is a ban record with every owner whose history its bans were recorded under.
+type banEntity struct {
+	opentivec.BanRecord
+	owners []string
+}
+
 type counterEntry struct {
 	count     int
 	expiresAt time.Time
@@ -96,7 +102,7 @@ type egressSet struct {
 type Store struct {
 	mu           sync.RWMutex
 	pointers     map[string]pointerEntry
-	entities     map[string]*opentivec.BanRecord
+	entities     map[string]*banEntity
 	index        map[string]map[string]struct{}
 	history      map[string]counterEntry
 	releaseMarks map[string]releaseEntry
@@ -116,7 +122,7 @@ type Store struct {
 func New() *Store {
 	return &Store{
 		pointers:     make(map[string]pointerEntry),
-		entities:     make(map[string]*opentivec.BanRecord),
+		entities:     make(map[string]*banEntity),
 		index:        make(map[string]map[string]struct{}),
 		history:      make(map[string]counterEntry),
 		releaseMarks: make(map[string]releaseEntry),
@@ -160,7 +166,7 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 		return "", nil
 	}
 
-	var existing *opentivec.BanRecord
+	var existing *banEntity
 	for _, id := range localIDs {
 		ptr, ok := s.pointers[ptrKey(scope, id)]
 		if !ok || !now.Before(ptr.expiresAt) {
@@ -180,6 +186,7 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 		createdAt time.Time
 		expiresMs int64
 		level     int
+		owners    []string
 	)
 	if existing != nil {
 		entityID = existing.ID
@@ -187,6 +194,7 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 		createdAt = existing.CreatedAt
 		expiresMs = existing.ExpiresAt.UnixMilli()
 		level = existing.Level
+		owners = existing.owners
 		if ban.Reason == "" {
 			ban.Reason = existing.Reason
 		}
@@ -202,6 +210,10 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 	}
 	if level < 1 {
 		level = 1
+	}
+
+	if !slices.Contains(owners, owner) {
+		owners = append(owners, owner)
 	}
 
 	nowMs := now.UnixMilli()
@@ -224,17 +236,20 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 			expiresAt: time.UnixMilli(nowMs + id.TTLMs),
 		}
 	}
-	s.entities[entityID] = &opentivec.BanRecord{
-		ID:          entityID,
-		Scope:       scope,
-		Host:        host,
-		Tenant:      ban.Tenant,
-		Source:      ban.Source,
-		Reason:      ban.Reason,
-		Level:       level,
-		CreatedAt:   createdAt,
-		ExpiresAt:   time.UnixMilli(expiresMs),
-		Identifiers: merged,
+	s.entities[entityID] = &banEntity{
+		BanRecord: opentivec.BanRecord{
+			ID:          entityID,
+			Scope:       scope,
+			Host:        host,
+			Tenant:      ban.Tenant,
+			Source:      ban.Source,
+			Reason:      ban.Reason,
+			Level:       level,
+			CreatedAt:   createdAt,
+			ExpiresAt:   time.UnixMilli(expiresMs),
+			Identifiers: merged,
+		},
+		owners: owners,
 	}
 	if s.index[scope] == nil {
 		s.index[scope] = make(map[string]struct{})
@@ -361,8 +376,9 @@ func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to open
 }
 
 // LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
-// and writes a 10-minute release mark for its identifiers. Identifiers that a later ban
-// reassigned to another entity are left untouched.
+// and writes a 10-minute release mark for its identifiers. History and edges are removed for
+// every owner that banned the entity. Identifiers that a later ban reassigned to another
+// entity are left untouched.
 func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -379,7 +395,6 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 	if entScope == "" {
 		entScope = scope
 	}
-	owner := opentivec.Owner(ent.Host, ent.Tenant)
 	site := opentivec.SiteScope(ent.Host)
 	nowMs := now.UnixMilli()
 	relExp := now.Add(releaseTTL)
@@ -390,8 +405,10 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 			continue
 		}
 		delete(s.pointers, pk)
-		delete(s.history, histKey(owner, id))
-		delete(s.edges, edgeKey(owner, id))
+		for _, owner := range ent.owners {
+			delete(s.history, histKey(owner, id))
+			delete(s.edges, edgeKey(owner, id))
+		}
 		if site != "" {
 			s.releaseMarks[releaseKey(site, id)] = releaseEntry{
 				tsMs:      nowMs,
@@ -428,7 +445,7 @@ func (s *Store) ListBans(_ context.Context, scope string, now time.Time) ([]open
 			delete(set, entityID)
 			continue
 		}
-		rec := *ent
+		rec := ent.BanRecord
 		rec.Identifiers = slices.Clone(ent.Identifiers)
 		out = append(out, rec)
 	}

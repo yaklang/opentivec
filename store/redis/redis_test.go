@@ -1703,3 +1703,67 @@ func TestLateGraceKeySuppressesNewEntity(t *testing.T) {
 		})
 	}
 }
+
+func TestLiftEntityClearsEveryOwner(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			s, _ := newTestStore(t, redis.WithClusterHashTags(tagged))
+			now := time.Unix(1_800_000_000, 0)
+			dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+			sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "s"}
+			tenants := []string{"north", "south", ""}
+			entity := ""
+			for _, tenant := range tenants {
+				if err := s.Link(ctx, opentivec.Owner("example.com", tenant), dev, sub, time.Hour, false, now); err != nil {
+					t.Fatalf("Link: %v", err)
+				}
+				id, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com", Tenant: tenant}, []opentivec.Identifier{dev}, now)
+				if err != nil || (entity != "" && id != entity) {
+					t.Fatalf("PutBan(%q): id=%q err=%v, want %q", tenant, id, err, entity)
+				}
+				entity = id
+			}
+			if err := s.LiftEntity(ctx, opentivec.SiteScope("example.com"), entity, now); err != nil {
+				t.Fatalf("LiftEntity: %v", err)
+			}
+			for _, tenant := range tenants {
+				if flagged, err := s.Flagged(ctx, "example.com", tenant, dev, now); err != nil || flagged {
+					t.Errorf("tenant %q: flagged=%t err=%v after lift", tenant, flagged, err)
+				}
+				if linked, err := s.Linked(ctx, opentivec.Owner("example.com", tenant), []opentivec.Identifier{dev}, nil, now); err != nil || len(linked) != 0 {
+					t.Errorf("tenant %q: linked=%+v err=%v after lift", tenant, linked, err)
+				}
+			}
+		})
+	}
+}
+
+// Entities stored without the "owners" field belong to the owner of their host and tenant.
+func TestLiftEntityStoredWithoutOwners(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t)
+	now := time.Unix(1_800_000_000, 0)
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+	put := func(tenant string) string {
+		t.Helper()
+		id, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com", Tenant: tenant}, []opentivec.Identifier{dev}, now)
+		if err != nil {
+			t.Fatalf("PutBan: %v", err)
+		}
+		return id
+	}
+	entity := put("north")
+	if owners := mr.HGet(s.EntityKey(entity), "owners"); owners != "" {
+		t.Fatalf("a single-owner entity must keep its stored layout, got owners=%q", owners)
+	}
+	if id := put("south"); id != entity {
+		t.Fatalf("extension: got %q, want %q", id, entity)
+	}
+	if err := s.LiftEntity(ctx, opentivec.SiteScope("example.com"), entity, now); err != nil {
+		t.Fatalf("LiftEntity: %v", err)
+	}
+	if key := s.HistoryKey(opentivec.TenantScope("north"), dev); mr.Exists(key) {
+		t.Fatal("lift left the first owner's history behind")
+	}
+}
