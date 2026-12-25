@@ -261,12 +261,16 @@ func (s *recoveryFailStore) Flagged(ctx context.Context, host, tenant string, id
 
 func TestRecoveryLookupErrorIssuesNoIdentity(t *testing.T) {
 	const otherNetwork = "198.51.100.7:1234"
-	for _, tc := range []struct{ failing, user, remoteAddr string }{
-		{"RecoverFingerprint", "", ""},
-		{"Flagged", "", ""},
-		{"Linked", "alice", otherNetwork},
+	for _, tc := range []struct {
+		name, failing, user, remoteAddr string
+		banned                          bool
+	}{
+		{"RecoverFingerprint", "RecoverFingerprint", "", "", true},
+		{"Flagged", "Flagged", "", "", true},
+		{"Linked", "Linked", "alice", otherNetwork, true},
+		{"Linked with unflagged network match", "Linked", "alice", "", false},
 	} {
-		t.Run(tc.failing, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 			st := &recoveryFailStore{Store: memory.New()}
 			eng := newHardeningEngine(t, st, &now, nil)
@@ -282,8 +286,10 @@ func TestRecoveryLookupErrorIssuesNoIdentity(t *testing.T) {
 			if _, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest(tc.user, deviceCookie(recA))); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := eng.BanVisitor(context.Background(), hardeningRequest(tc.user, deviceCookie(recA)), "test", "abuse", time.Hour); err != nil {
-				t.Fatal(err)
+			if tc.banned {
+				if _, err := eng.BanVisitor(context.Background(), hardeningRequest(tc.user, deviceCookie(recA)), "test", "abuse", time.Hour); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			returning := func() *http.Request {

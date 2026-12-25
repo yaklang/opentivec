@@ -1393,13 +1393,16 @@ func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner 
 		return RecoverMatch{}, err
 	}
 	if len(match.ID) != deviceIDHexLen {
-		// Without the account's devices, "no match" is inconclusive.
+		// Without the account's devices, a lookup that recovers nothing is inconclusive.
 		return RecoverMatch{}, linkErr
 	}
 	if !match.Account {
 		flagged, err := e.store.Flagged(ctx, r.Host, e.tenant(r), Identifier{Kind: KindDevice, Digest: match.Device}, now)
-		if err != nil || !flagged {
+		if err != nil {
 			return RecoverMatch{}, err
+		}
+		if !flagged {
+			return RecoverMatch{}, linkErr
 		}
 	}
 	return match, nil
