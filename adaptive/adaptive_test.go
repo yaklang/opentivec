@@ -508,10 +508,10 @@ func TestOnlineAndOfflineReplayProduceIdenticalSamplesAndPredictions(t *testing.
 		f2 := makeScopedFP(dev, map[string]string{"sc": "s2"})
 		stream = append(stream,
 			telemetry.Event{ID: "mf1-" + dev, Kind: telemetry.KindFinger, Time: evalNow.Add(-3 * time.Hour), Owner: "example.com", Finger: &telemetry.FingerEvent{
-				DeviceDigest: dev, TokenDigest: tok, Source: "fresh", Features: f1,
+				DeviceDigest: dev, TokenDigest: tok, Source: "cookie", FirstSeen: t0.Add(-time.Hour), Features: f1,
 			}},
 			telemetry.Event{ID: "mf2-" + dev, Kind: telemetry.KindFinger, Time: evalNow.Add(-2 * time.Hour), Owner: "example.com", Finger: &telemetry.FingerEvent{
-				DeviceDigest: dev, TokenDigest: tok, Source: "cookie", Features: f2,
+				DeviceDigest: dev, TokenDigest: tok, Source: "cookie", FirstSeen: t0.Add(-time.Hour), Features: f2,
 			}},
 		)
 	}
@@ -522,7 +522,7 @@ func TestOnlineAndOfflineReplayProduceIdenticalSamplesAndPredictions(t *testing.
 			ID: fmt.Sprintf("mflood-%03d", i), Kind: telemetry.KindFinger,
 			Time: evalNow.Add(-90*time.Minute + time.Duration(i)*time.Second), Owner: "example.com",
 			Finger: &telemetry.FingerEvent{
-				DeviceDigest: "m-flood-bot", TokenDigest: "mtok-flood", Source: "cookie", Features: floodFP,
+				DeviceDigest: "m-flood-bot", TokenDigest: "mtok-flood", Source: "cookie", FirstSeen: t0.Add(-time.Hour), Features: floodFP,
 			},
 		})
 	}

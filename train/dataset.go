@@ -34,6 +34,8 @@ const (
 	DefaultValidationRatio                    = 0.25
 	DefaultSplitSeed                   uint64 = 0x4f54565f5631
 	DefaultMaxObservationsPerDevice           = 2
+	DefaultMaxObservationsPerNetwork          = 8
+	DefaultMinDeviceAge                       = 24 * time.Hour
 	DefaultMaxEntityWeight                    = 4.0
 	DefaultMaxEntityHardNegativeWeight        = 1.0
 )
@@ -50,6 +52,9 @@ type PairSample struct {
 	A                fingerprint.Features
 	B                fingerprint.Features
 	Time             time.Time
+	// uncalibrated marks positive pairs that must not enter stability estimation.
+	uncalibrated bool
+	network      string
 }
 
 // Trajectory groups chronological fingerprint observations for a single (Owner, DeviceDigest, TokenDigest).
@@ -76,6 +81,13 @@ type DatasetOptions struct {
 	// fleet distinctiveness (Shannon entropy) estimation, and how many StabilityPairs it
 	// contributes to same-device stability estimation. 0 means unlimited.
 	MaxObservationsPerDevice int
+	// MinDeviceAge limits feature-weight calibration to observations made at least this long
+	// after the device was first seen. Both sides of a stability pair must qualify. Matcher
+	// samples are not affected. 0 means no limit.
+	MinDeviceAge time.Duration
+	// MaxObservationsPerNetwork applies the limits of MaxObservationsPerDevice to each
+	// NetworkDigest. Observations without a digest are not limited. 0 means unlimited.
+	MaxObservationsPerNetwork int
 	// MaxEntityPositiveWeight caps the total PairWeakPositive sample weight contributed
 	// by a single (Owner, DeviceDigest). 0 means unlimited.
 	MaxEntityPositiveWeight float64
@@ -104,8 +116,55 @@ type Dataset struct {
 	UnlabeledRecovers int
 	AmbiguousRecovers int
 	Deduplicated      int
-	maxObsPerDevice   int
+	calibration       calibrationPolicy
 	probationTTL      time.Duration
+}
+
+// calibrationPolicy decides which observations and stability pairs calibrate feature weights.
+type calibrationPolicy struct {
+	minAge        time.Duration
+	maxPerDevice  int
+	maxPerNetwork int
+	firstSeen     map[string]time.Time // by owner and device
+}
+
+func (p *calibrationPolicy) seen(device string, times ...time.Time) {
+	for _, t := range times {
+		if first, ok := p.firstSeen[device]; !t.IsZero() && (!ok || t.Before(first)) {
+			p.firstSeen[device] = t
+		}
+	}
+}
+
+// mature reports whether an observation at t is old enough to count.
+func (p *calibrationPolicy) mature(device string, t time.Time) bool {
+	if p.minAge <= 0 {
+		return true
+	}
+	first, ok := p.firstSeen[device]
+	return ok && !t.IsZero() && t.Sub(first) >= p.minAge
+}
+
+// calibrationQuota counts what each device and network has contributed.
+type calibrationQuota struct {
+	policy            *calibrationPolicy
+	devices, networks map[string]int
+}
+
+func (p *calibrationPolicy) quota() calibrationQuota {
+	return calibrationQuota{policy: p, devices: make(map[string]int), networks: make(map[string]int)}
+}
+
+func (q calibrationQuota) take(device, network string) bool {
+	if q.policy.maxPerDevice > 0 && q.devices[device] >= q.policy.maxPerDevice {
+		return false
+	}
+	if network != "" && q.policy.maxPerNetwork > 0 && q.networks[network] >= q.policy.maxPerNetwork {
+		return false
+	}
+	q.devices[device]++
+	q.networks[network]++
+	return true
 }
 
 type credKey struct {
@@ -218,9 +277,14 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 
 	ordered, dups := CanonicalizeEvents(events)
 	ds := &Dataset{
-		Deduplicated:    dups,
-		maxObsPerDevice: opts.MaxObservationsPerDevice,
-		probationTTL:    probTTL,
+		Deduplicated: dups,
+		calibration: calibrationPolicy{
+			minAge:        opts.MinDeviceAge,
+			maxPerDevice:  opts.MaxObservationsPerDevice,
+			maxPerNetwork: opts.MaxObservationsPerNetwork,
+			firstSeen:     make(map[string]time.Time),
+		},
+		probationTTL: probTTL,
 	}
 	trajIndex := make(map[credKey]int)
 	recovers := make(map[credKey]*recoverRecord)
@@ -252,6 +316,7 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 				device: ev.Recover.DeviceDigest,
 				token:  ev.Recover.TokenDigest,
 			}
+			ds.calibration.seen(k.owner+"\x00"+k.device, ev.Time)
 			tr := ensureTraj(k)
 			tr.Recovered = true
 			if tr.RecoverTime.IsZero() || (!ev.Time.IsZero() && ev.Time.Before(tr.RecoverTime)) {
@@ -297,6 +362,7 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 				device: ev.Finger.DeviceDigest,
 				token:  ev.Finger.TokenDigest,
 			}
+			ds.calibration.seen(k.owner+"\x00"+k.device, ev.Time, ev.Finger.FirstSeen)
 			tr := ensureTraj(k)
 			if ev.Finger.Source == "recover" {
 				tr.Recovered = true
@@ -367,8 +433,8 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 
 	// Pass 3: Extract fleet observations and clean same-credential stability / weak-positive pairs.
 	var anchorReps []Trajectory
-	deviceObsCount := make(map[string]int)
-	devicePairCount := make(map[string]int)
+	obsQuota := ds.calibration.quota()
+	pairQuota := ds.calibration.quota()
 	posIndicesByDevice := make(map[string][]int)
 
 	for i := range ds.Trajectories {
@@ -407,12 +473,10 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 			continue
 		}
 
-		for _, obs := range cleanObs {
-			if opts.MaxObservationsPerDevice > 0 && deviceObsCount[devKey] >= opts.MaxObservationsPerDevice {
-				break
+		for j, obs := range cleanObs {
+			if ds.calibration.mature(devKey, cleanTimes[j]) && obsQuota.take(devKey, obs.NetworkDigest) {
+				ds.Observations = append(ds.Observations, obs.Features)
 			}
-			ds.Observations = append(ds.Observations, obs.Features)
-			deviceObsCount[devKey]++
 		}
 
 		rep := *tr
@@ -430,9 +494,10 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 			if common < prof.MinCommon {
 				continue
 			}
-			if opts.MaxObservationsPerDevice <= 0 || devicePairCount[devKey] < opts.MaxObservationsPerDevice {
+			network := cleanObs[j].NetworkDigest
+			calibrated := ds.calibration.mature(devKey, cleanTimes[j-1]) && ds.calibration.mature(devKey, cleanTimes[j])
+			if calibrated && pairQuota.take(devKey, network) {
 				ds.StabilityPairs = append(ds.StabilityPairs, [2]fingerprint.Features{prev, curr})
-				devicePairCount[devKey]++
 			}
 			sampleIdx := len(ds.Samples)
 			ds.Samples = append(ds.Samples, PairSample{
@@ -444,6 +509,8 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 				A:            prev,
 				B:            curr,
 				Time:         cleanTimes[j],
+				uncalibrated: !calibrated,
+				network:      network,
 			})
 			posIndicesByDevice[devKey] = append(posIndicesByDevice[devKey], sampleIdx)
 			ds.WeakPositives++
@@ -545,17 +612,17 @@ func SplitDatasetByEntity(ds *Dataset, valRatio float64, seed uint64) (trainDS, 
 		probTTL = defaultProbationTTL
 	}
 	trainDS.Deduplicated = ds.Deduplicated
-	trainDS.maxObsPerDevice = ds.maxObsPerDevice
+	trainDS.calibration = ds.calibration
 	trainDS.probationTTL = probTTL
-	valDS.maxObsPerDevice = ds.maxObsPerDevice
+	valDS.calibration = ds.calibration
 	valDS.probationTTL = probTTL
 
 	isValDevice := func(owner, device string) bool {
 		return entityHoldoutSelected("matcher:"+owner+"\x00"+device, valRatio, seed)
 	}
 
-	trainObsCount := make(map[string]int)
-	valObsCount := make(map[string]int)
+	trainObsQuota := ds.calibration.quota()
+	valObsQuota := ds.calibration.quota()
 	splitDevices := make(map[string]bool)
 	for _, tr := range ds.Trajectories {
 		if tr.Split {
@@ -566,10 +633,10 @@ func SplitDatasetByEntity(ds *Dataset, valRatio float64, seed uint64) (trainDS, 
 	for _, tr := range ds.Trajectories {
 		valSide := isValDevice(tr.Owner, tr.DeviceDigest)
 		dst := trainDS
-		obsCount := trainObsCount
+		obsQuota := trainObsQuota
 		if valSide {
 			dst = valDS
-			obsCount = valObsCount
+			obsQuota = valObsQuota
 		}
 		dst.Trajectories = append(dst.Trajectories, tr)
 		devKey := tr.Owner + "\x00" + tr.DeviceDigest
@@ -577,12 +644,12 @@ func SplitDatasetByEntity(ds *Dataset, valRatio float64, seed uint64) (trainDS, 
 			continue
 		}
 		for j, obs := range tr.Observations {
+			var obsTime time.Time
+			if j < len(tr.ObsTimes) {
+				obsTime = tr.ObsTimes[j]
+			}
 			inProb := obs.Probation || obs.Source == "recover"
 			if !inProb && tr.Recovered {
-				var obsTime time.Time
-				if j < len(tr.ObsTimes) {
-					obsTime = tr.ObsTimes[j]
-				}
 				if tr.RecoverTime.IsZero() || obsTime.IsZero() || obsTime.Sub(tr.RecoverTime) < probTTL {
 					inProb = true
 				}
@@ -590,23 +657,24 @@ func SplitDatasetByEntity(ds *Dataset, valRatio float64, seed uint64) (trainDS, 
 			if inProb {
 				continue
 			}
-			if ds.maxObsPerDevice > 0 && obsCount[devKey] >= ds.maxObsPerDevice {
-				continue
+			if ds.calibration.mature(devKey, obsTime) && obsQuota.take(devKey, obs.NetworkDigest) {
+				dst.Observations = append(dst.Observations, obs.Features)
 			}
-			dst.Observations = append(dst.Observations, obs.Features)
-			obsCount[devKey]++
 		}
 	}
 
-	pairCount := make(map[string]int)
+	trainPairQuota := ds.calibration.quota()
+	valPairQuota := ds.calibration.quota()
 	for _, s := range ds.Samples {
 		valSide := isValDevice(s.Owner, s.DeviceDigest)
 		if s.Kind == PairWeakNegative && (s.PeerDeviceDigest == "" || valSide != isValDevice(s.Owner, s.PeerDeviceDigest)) {
 			continue
 		}
 		dst := trainDS
+		pairQuota := trainPairQuota
 		if valSide {
 			dst = valDS
+			pairQuota = valPairQuota
 		}
 		dst.Samples = append(dst.Samples, s)
 		switch s.Kind {
@@ -615,9 +683,8 @@ func SplitDatasetByEntity(ds *Dataset, valRatio float64, seed uint64) (trainDS, 
 		case PairWeakPositive:
 			dst.WeakPositives++
 			devKey := s.Owner + "\x00" + s.DeviceDigest
-			if ds.maxObsPerDevice <= 0 || pairCount[devKey] < ds.maxObsPerDevice {
+			if !s.uncalibrated && pairQuota.take(devKey, s.network) {
 				dst.StabilityPairs = append(dst.StabilityPairs, [2]fingerprint.Features{s.A, s.B})
-				pairCount[devKey]++
 			}
 		case PairWeakNegative:
 			dst.WeakNegatives++

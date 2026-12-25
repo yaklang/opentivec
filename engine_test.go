@@ -542,6 +542,47 @@ func TestRecoveryRegistrationFailureIssuesOnlyFreshCredential(t *testing.T) {
 	}
 }
 
+func TestFingerTelemetryCarriesIssueTimeAndNetwork(t *testing.T) {
+	now := time.Date(2026, 12, 14, 6, 0, 0, 0, time.UTC)
+	issued := now
+	var fingers []*telemetry.FingerEvent
+	eng, err := NewEngine(Config{
+		Secret: "secret", Store: &stubStore{}, Now: func() time.Time { return now },
+		Telemetry: telemetry.SinkFunc(func(_ context.Context, ev telemetry.Event) { fingers = append(fingers, ev.Finger) }),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cookie *http.Cookie
+	for _, ip := range []string{"203.0.113.9", "203.0.113.10", "198.51.100.9"} {
+		req := httptest.NewRequest(http.MethodPost, "https://example.com/otv/report", nil)
+		req.RemoteAddr = ip + ":1234"
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		if _, _, _, _, err := eng.ProcessFingerReport(rec, req, "", fingerprint.Features{"gl": "aaaaaaaaaaaaaaaa"}); err != nil {
+			t.Fatal(err)
+		}
+		if cookie == nil {
+			cookie = rec.Result().Cookies()[0]
+		}
+		now = now.Add(48 * time.Hour)
+	}
+	if len(fingers) != 3 {
+		t.Fatalf("got %d finger events, want 3", len(fingers))
+	}
+	for i, f := range fingers {
+		if !f.FirstSeen.Equal(issued) {
+			t.Errorf("event %d: first seen %v, want %v", i, f.FirstSeen, issued)
+		}
+	}
+	a, b, c := fingers[0].NetworkDigest, fingers[1].NetworkDigest, fingers[2].NetworkDigest
+	if a != IdentityDigest("secret", "network", "203.0.113.0") || b != a || c == a {
+		t.Errorf("network digests = %q, %q, %q, want one per /24", a, b, c)
+	}
+}
+
 func TestRecordFingerprintAndReportSignal(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 	st := &stubStore{churnResult: 3}

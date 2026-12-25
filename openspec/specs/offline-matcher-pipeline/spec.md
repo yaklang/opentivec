@@ -53,3 +53,17 @@ The matcher training pipeline SHALL deduplicate replayed events by idempotency k
 
 - **WHEN** a single `(Owner, DeviceDigest)` submits thousands of consecutive fingerprint reports alongside normal fleet devices
 - **THEN** per-device distinctiveness capping prevents fleet Shannon entropy collapse while per-entity sample-weight capping bounds that device's total positive weight in `TrainMatcher`
+
+### Requirement: Feature weights are calibrated from returning devices
+
+`otv-train matcher` and `adaptive.Learner` SHALL calibrate feature weights only from observations made at least 24 hours after the device was first seen, taking the earliest of `FirstSeen` and the device's recorded events. A stability pair counts only when both observations qualify. Each `NetworkDigest` SHALL contribute at most 8 observations and 8 stability pairs. Matcher samples are not affected. `BuildDataset` applies these limits when `MinDeviceAge` and `MaxObservationsPerNetwork` are set.
+
+#### Scenario: Device seen on a single day
+
+- **WHEN** all observations of a device fall within 24 hours of its first appearance
+- **THEN** none of them affects feature weights, however old they become
+
+#### Scenario: Many devices return from one network
+
+- **WHEN** several hundred devices sharing one `NetworkDigest` return after 24 hours with their credentials
+- **THEN** at most 8 of their observations enter feature-weight calibration
