@@ -76,10 +76,6 @@ type DatasetOptions struct {
 	// fleet distinctiveness (Shannon entropy) estimation, and how many StabilityPairs it
 	// contributes to same-device stability estimation. 0 means unlimited.
 	MaxObservationsPerDevice int
-	// ExcludeFreshObservations keeps observations that came with a newly issued credential
-	// (Source "fresh") out of fleet distinctiveness estimation, so a device counts only once
-	// it has returned with its credential. Pairs still include them.
-	ExcludeFreshObservations bool
 	// MaxEntityPositiveWeight caps the total PairWeakPositive sample weight contributed
 	// by a single (Owner, DeviceDigest). 0 means unlimited.
 	MaxEntityPositiveWeight float64
@@ -109,7 +105,6 @@ type Dataset struct {
 	AmbiguousRecovers int
 	Deduplicated      int
 	maxObsPerDevice   int
-	excludeFresh      bool
 	probationTTL      time.Duration
 }
 
@@ -225,7 +220,6 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 	ds := &Dataset{
 		Deduplicated:    dups,
 		maxObsPerDevice: opts.MaxObservationsPerDevice,
-		excludeFresh:    opts.ExcludeFreshObservations,
 		probationTTL:    probTTL,
 	}
 	trajIndex := make(map[credKey]int)
@@ -417,9 +411,6 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 			if opts.MaxObservationsPerDevice > 0 && deviceObsCount[devKey] >= opts.MaxObservationsPerDevice {
 				break
 			}
-			if opts.ExcludeFreshObservations && obs.Source == "fresh" {
-				continue
-			}
 			ds.Observations = append(ds.Observations, obs.Features)
 			deviceObsCount[devKey]++
 		}
@@ -555,10 +546,8 @@ func SplitDatasetByEntity(ds *Dataset, valRatio float64, seed uint64) (trainDS, 
 	}
 	trainDS.Deduplicated = ds.Deduplicated
 	trainDS.maxObsPerDevice = ds.maxObsPerDevice
-	trainDS.excludeFresh = ds.excludeFresh
 	trainDS.probationTTL = probTTL
 	valDS.maxObsPerDevice = ds.maxObsPerDevice
-	valDS.excludeFresh = ds.excludeFresh
 	valDS.probationTTL = probTTL
 
 	isValDevice := func(owner, device string) bool {
@@ -598,7 +587,7 @@ func SplitDatasetByEntity(ds *Dataset, valRatio float64, seed uint64) (trainDS, 
 					inProb = true
 				}
 			}
-			if inProb || (ds.excludeFresh && obs.Source == "fresh") {
+			if inProb {
 				continue
 			}
 			if ds.maxObsPerDevice > 0 && obsCount[devKey] >= ds.maxObsPerDevice {

@@ -606,48 +606,6 @@ func TestAntiPoisoningCapsAndEntityDisjointHoldoutSplit(t *testing.T) {
 	}
 }
 
-func TestDistinctivenessCountsReturningDevices(t *testing.T) {
-	const returning = 30
-	ts := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
-	var events []telemetry.Event
-	report := func(dev, source string, at time.Time, fp fingerprint.Features) {
-		events = append(events, telemetry.Event{
-			Kind: telemetry.KindFinger, Time: at, Owner: "example.com",
-			Finger: &telemetry.FingerEvent{DeviceDigest: dev, TokenDigest: dev, Source: source, Features: fp},
-		})
-	}
-	for i := range returning {
-		dev := fmt.Sprintf("returning-%02d", i)
-		report(dev, "fresh", ts, makeTestFP(dev, nil))
-		report(dev, "cookie", ts.Add(time.Minute), makeTestFP(dev, nil))
-	}
-	// Devices seen only once share one gl value.
-	for i := range 10 * returning {
-		dev := fmt.Sprintf("once-%03d", i)
-		report(dev, "fresh", ts, makeTestFP(dev, map[string]string{"gl": "shared"}))
-	}
-
-	all := train.BuildDataset(events, train.DatasetOptions{})
-	if got, want := len(all.Observations), 12*returning; got != want {
-		t.Fatalf("observations by default = %d, want %d", got, want)
-	}
-	ds := train.BuildDataset(events, train.DatasetOptions{ExcludeFreshObservations: true})
-	if got := len(ds.Observations); got != returning {
-		t.Fatalf("observations = %d, want %d", got, returning)
-	}
-	if len(ds.StabilityPairs) != len(all.StabilityPairs) || ds.WeakPositives != all.WeakPositives {
-		t.Fatalf("pairs = %d/%d, want %d/%d", len(ds.StabilityPairs), ds.WeakPositives, len(all.StabilityPairs), all.WeakPositives)
-	}
-	_, reports := train.CalibrateFeatureWeights(ds, train.WeightConfig{})
-	if got := reports["gl"].Distinctiveness; got < 0.99 {
-		t.Fatalf("gl distinctiveness = %.3f, want >= 0.99", got)
-	}
-	fit, holdout := train.SplitDatasetByEntity(ds, 0.25, 42)
-	if got := len(fit.Observations) + len(holdout.Observations); got != returning {
-		t.Fatalf("observations after split = %d, want %d", got, returning)
-	}
-}
-
 func TestStabilityPairsRespectPerDeviceCap(t *testing.T) {
 	const (
 		normalDevices = 30
