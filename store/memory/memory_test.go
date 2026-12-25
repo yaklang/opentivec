@@ -1263,3 +1263,25 @@ func TestListBansOmitsEntityWithoutBannedIdentifiers(t *testing.T) {
 		t.Errorf("listed bans = %+v, err=%v, want only %s", recs, err, joined)
 	}
 }
+
+func TestListBansOmitsReassignedIdentifiers(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	now := time.Unix(1_800_000_000, 0)
+	const host = "example.com"
+	put := func(ids ...opentivec.Identifier) string {
+		t.Helper()
+		entity, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entity
+	}
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	first := put(device("a", time.Hour), device("b", 10*time.Minute))
+	now = now.Add(20 * time.Minute)
+	second := put(device("b", time.Hour))
+	checkBans(t, s, host, map[string][]string{first: {"a"}, second: {"b"}}, now)
+}

@@ -489,14 +489,21 @@ func (s *Store) ListBans(_ context.Context, scope string, now time.Time) ([]open
 			delete(set, entityID)
 			continue
 		}
-		if !slices.ContainsFunc(ent.Identifiers, func(id opentivec.Identifier) bool {
+		// An expired identifier can have been banned again under another entity.
+		banned := false
+		var ids []opentivec.Identifier
+		for _, id := range ent.Identifiers {
 			current, _ := s.activeBanLocked(scope, id, now)
-			return current == ent
-		}) {
+			banned = banned || current == ent
+			if current == ent || current == nil {
+				ids = append(ids, id)
+			}
+		}
+		if !banned {
 			continue
 		}
 		rec := ent.BanRecord
-		rec.Identifiers = slices.Clone(ent.Identifiers)
+		rec.Identifiers = ids
 		out = append(out, rec)
 	}
 	return out, nil
