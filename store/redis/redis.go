@@ -668,6 +668,15 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 	return nil
 }
 
+// A later ban can reassign an identifier to another entity, so a pointer is
+// deleted only while it still references the entity being lifted.
+var deletePointerScript = goredis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
 // LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
 // and writes a 10-minute release mark for its identifiers.
 func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time.Time) error {
@@ -703,7 +712,7 @@ func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time
 	_, err = s.commitBan(ctx, entityID, fields["ids"], "", func(hash, refs goredis.Pipeliner) {
 		hash.Del(ctx, s.entityKey(entityID))
 		for _, id := range ids {
-			refs.Del(ctx, s.idKey(entScope, id))
+			deletePointerScript.Eval(ctx, refs, []string{s.idKey(entScope, id)}, entityID)
 			refs.Del(ctx, s.historyKey(owner, id))
 			refs.Del(ctx, s.edgeKey(owner, id))
 			if site != "" {

@@ -410,6 +410,63 @@ func TestFlaggedInheritAndLift(t *testing.T) {
 	}
 }
 
+func TestLiftEntityKeepsReassignedPointers(t *testing.T) {
+	for _, clusterHashTags := range []bool{false, true} {
+		t.Run(fmt.Sprintf("clusterHashTags=%t", clusterHashTags), func(t *testing.T) {
+			ctx := context.Background()
+			s, _ := newTestStore(t, redis.WithClusterHashTags(clusterHashTags))
+			now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+			ban := opentivec.Ban{Host: "a.com", Source: "test"}
+			device := func(digest string) opentivec.Identifier {
+				return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: time.Hour.Milliseconds()}
+			}
+			put := func(ids ...opentivec.Identifier) string {
+				t.Helper()
+				entity, err := s.PutBan(ctx, ban, ids, now)
+				if err != nil {
+					t.Fatalf("PutBan: %v", err)
+				}
+				return entity
+			}
+			owner := func(id opentivec.Identifier) string {
+				t.Helper()
+				hits, _, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{id}, now)
+				if err != nil {
+					t.Fatalf("LookupBans: %v", err)
+				}
+				if len(hits) == 0 {
+					return ""
+				}
+				return hits[0].Entity
+			}
+
+			own, shared, other := device("own"), device("shared"), device("other")
+			previous := put(shared, own)
+			current := put(other)
+			if got := put(other, shared); got != current || owner(shared) != current {
+				t.Fatalf("shared identifier was not reassigned to %q: extended %q, owner %q", current, got, owner(shared))
+			}
+
+			if err := s.LiftEntity(ctx, ban.Scope(), previous, now); err != nil {
+				t.Fatalf("LiftEntity(previous): %v", err)
+			}
+			if got := owner(shared); got != current {
+				t.Fatalf("shared identifier owner = %q after lifting its previous entity, want %q", got, current)
+			}
+			if got := owner(own); got != "" {
+				t.Fatalf("lifted identifier still belongs to %q", got)
+			}
+
+			if err := s.LiftEntity(ctx, ban.Scope(), current, now); err != nil {
+				t.Fatalf("LiftEntity(current): %v", err)
+			}
+			if got := owner(shared); got != "" {
+				t.Fatalf("shared identifier still belongs to %q after its entity was lifted", got)
+			}
+		})
+	}
+}
+
 func TestLinkSpreadAndCap(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newTestStore(t)
