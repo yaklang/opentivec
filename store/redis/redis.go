@@ -1515,68 +1515,16 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 		}
 		if isolated {
 			pfpk := s.probFPKey(owner, deviceDigest, tokenDigest)
-			prevFields, err := s.client.HGetAll(ctx, pfpk).Result()
+			churn, err := s.replaceFeatures(ctx, pfpk, fpk, s.probChurnKey(owner, deviceDigest, tokenDigest), "", features, twinWatch, now, matcher)
 			if err != nil {
-				return 0, false, err
-			}
-			if len(prevFields) == 0 {
-				prevFields, err = s.client.HGetAll(ctx, fpk).Result()
-				if err != nil {
-					return 0, false, err
-				}
-				delete(prevFields, "_id")
-			}
-			churn := 0
-			if len(prevFields) > 0 && matcher.Churned(fingerprint.Features(prevFields), features) {
-				c, err := s.addChurn(ctx, s.probChurnKey(owner, deviceDigest, tokenDigest), now)
-				if err != nil {
-					return 0, false, err
-				}
-				churn = c
-			}
-			pValues := make(map[string]any, len(features))
-			for code, digest := range features {
-				pValues[code] = digest
-			}
-			pipe := s.client.TxPipeline()
-			pipe.Del(ctx, pfpk)
-			pipe.HSet(ctx, pfpk, pValues)
-			pipe.Expire(ctx, pfpk, twinWatch)
-			if _, err := pipe.Exec(ctx); err != nil {
 				return 0, false, err
 			}
 			return churn, true, nil
 		}
 	}
 
-	churn := 0
-	prevFields, err := s.client.HGetAll(ctx, fpk).Result()
+	churn, err := s.replaceFeatures(ctx, fpk, "", s.churnKey(owner, deviceDigest), deviceID, features, fingerprintTTL, now, matcher)
 	if err != nil {
-		return 0, false, err
-	}
-	if len(prevFields) > 0 {
-		delete(prevFields, "_id")
-		if matcher.Churned(fingerprint.Features(prevFields), features) {
-			c, err := s.addChurn(ctx, s.churnKey(owner, deviceDigest), now)
-			if err != nil {
-				return 0, false, err
-			}
-			churn = c
-		}
-	}
-
-	values := make(map[string]any, len(features)+1)
-	values["_id"] = deviceID
-	for code, digest := range features {
-		values[code] = digest
-	}
-
-	// MULTI keeps readers from observing the emptied hash between DEL and HSET.
-	tx := s.client.TxPipeline()
-	tx.Del(ctx, fpk)
-	tx.HSet(ctx, fpk, values)
-	tx.Expire(ctx, fpk, fingerprintTTL)
-	if _, err := tx.Exec(ctx); err != nil {
 		return 0, false, err
 	}
 	if network == "" {
@@ -1782,20 +1730,151 @@ func (s *Store) CheckTwin(ctx context.Context, owner, deviceDigest, tokenDigest 
 		"check", tokenDigest, now.Unix(), int64(twinWatch/time.Second), issued.Unix()).Bool()
 }
 
-// addChurn records a churn at now in the sorted set at key and returns the churns within the
-// last churnWindow. Counting event times keeps the window from sliding forward on every churn.
-func (s *Store) addChurn(ctx context.Context, key string, now time.Time) (int, error) {
+// replaceFeaturesScript atomically verifies the fingerprint snapshot in KEYS[1] (and optional
+// fallback baseline in KEYS[3]), replaces KEYS[1], and records the churn event in KEYS[2] when
+// ARGV[2] == "1". All keys share the owner:deviceDigest hash tag.
+//
+// Returns -1 when a snapshot changed concurrently (caller must retry), 0 when replaced without
+// churn, or the post-update churn count within the window when churn was recorded.
+//
+// ARGV layout:
+//
+//	[1] ttlMs                 [2] recordChurn (0|1)   [3] nowMs
+//	[4] cutoffMs              [5] churnMember         [6] maxChurnEvents
+//	[7] churnWindowMs         [8] expectedCount       [9] fallbackExpectedCount
+//	[10 .. 10+2*expected-1]   expected fields of KEYS[1] (excluding "_id")
+//	[.. +2*fallback-1]        expected fields of KEYS[3] (excluding "_id")
+//	[remaining]               new fields for KEYS[1]
+var replaceFeaturesScript = goredis.NewScript(`
+local function matchesHash(key, startIdx, count)
+	local current = {}
+	local stored = redis.call("HGETALL", key)
+	for i = 1, #stored, 2 do
+		current[stored[i]] = stored[i + 1]
+	end
+	current["_id"] = nil
+	local stopIdx = startIdx + 2 * count - 1
+	for i = startIdx, stopIdx, 2 do
+		if current[ARGV[i]] ~= ARGV[i + 1] then
+			return false
+		end
+		current[ARGV[i]] = nil
+	end
+	return next(current) == nil
+end
+
+local ttlMs = ARGV[1]
+local recordChurn = tonumber(ARGV[2])
+local nowMs = ARGV[3]
+local cutoffMs = ARGV[4]
+local churnMember = ARGV[5]
+local maxChurn = tonumber(ARGV[6])
+local churnTTLMs = ARGV[7]
+local expCount = tonumber(ARGV[8])
+local fbCount = tonumber(ARGV[9])
+
+local expStart = 10
+local fbStart = expStart + 2 * expCount
+local newStart = fbStart + 2 * fbCount
+
+if recordChurn == 1 then
+	local t = redis.call("TYPE", KEYS[2]).ok
+	if t ~= "none" and t ~= "zset" then
+		return redis.error_reply("WRONGTYPE Operation against a key holding the wrong kind of value")
+	end
+end
+
+if not matchesHash(KEYS[1], expStart, expCount) then
+	return -1
+end
+if #KEYS >= 3 and not matchesHash(KEYS[3], fbStart, fbCount) then
+	return -1
+end
+
+redis.call("DEL", KEYS[1])
+for i = newStart, #ARGV, 2 do
+	redis.call("HSET", KEYS[1], ARGV[i], ARGV[i + 1])
+end
+redis.call("PEXPIRE", KEYS[1], ttlMs)
+
+if recordChurn == 1 then
+	redis.call("ZREMRANGEBYSCORE", KEYS[2], "-inf", cutoffMs)
+	redis.call("ZADD", KEYS[2], nowMs, churnMember)
+	redis.call("ZREMRANGEBYRANK", KEYS[2], 0, -(maxChurn + 1))
+	redis.call("PEXPIRE", KEYS[2], churnTTLMs)
+	return redis.call("ZCARD", KEYS[2])
+end
+return 0
+`)
+
+// replaceFeatures atomically stores features at key and records churn in churnKey when features
+// churned from the previous ones at key (or fallback when key is empty). If either snapshot
+// changed concurrently, it re-reads and compares again so concurrent reports behave strictly as
+// if they had arrived in serial order.
+func (s *Store) replaceFeatures(ctx context.Context, key, fallback, churnKey, deviceID string, features fingerprint.Features, ttl time.Duration, now time.Time, matcher fingerprint.Matcher) (int, error) {
 	ms := now.UnixMilli()
-	pipe := s.client.TxPipeline()
-	pipe.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(ms-churnWindow.Milliseconds(), 10))
-	pipe.ZAdd(ctx, key, goredis.Z{Score: float64(ms), Member: rand.Text()})
-	pipe.ZRemRangeByRank(ctx, key, 0, -(maxChurnEvents + 1))
-	pipe.PExpire(ctx, key, churnWindow)
-	count := pipe.ZCard(ctx, key)
-	if _, err := pipe.Exec(ctx); err != nil {
-		return 0, err
+	cutoff := ms - churnWindow.Milliseconds()
+	for {
+		stored, err := s.readFeatures(ctx, key)
+		if err != nil {
+			return 0, err
+		}
+		previous := stored
+		var fallbackSnapshot fingerprint.Features
+		keys := []string{key, churnKey}
+		if len(previous) == 0 && fallback != "" {
+			if fallbackSnapshot, err = s.readFeatures(ctx, fallback); err != nil {
+				return 0, err
+			}
+			previous = fallbackSnapshot
+			keys = append(keys, fallback)
+		}
+		churned := len(previous) > 0 && matcher.Churned(previous, features)
+		recordChurn := 0
+		churnMember := ""
+		if churned {
+			recordChurn = 1
+			churnMember = rand.Text()
+		}
+
+		args := make([]any, 0, 9+2*len(stored)+2*len(fallbackSnapshot)+2*(len(features)+1))
+		args = append(args,
+			ttl.Milliseconds(),
+			recordChurn,
+			ms,
+			cutoff,
+			churnMember,
+			maxChurnEvents,
+			churnWindow.Milliseconds(),
+			len(stored),
+			len(fallbackSnapshot),
+		)
+		for code, digest := range stored {
+			args = append(args, code, digest)
+		}
+		for code, digest := range fallbackSnapshot {
+			args = append(args, code, digest)
+		}
+		if deviceID != "" {
+			args = append(args, "_id", deviceID)
+		}
+		for code, digest := range features {
+			args = append(args, code, digest)
+		}
+		res, err := replaceFeaturesScript.Run(ctx, s.client, keys, args...).Int()
+		if err != nil {
+			return 0, err
+		}
+		if res >= 0 {
+			return res, nil
+		}
 	}
-	return int(count.Val()), nil
+}
+
+func (s *Store) readFeatures(ctx context.Context, key string) (fingerprint.Features, error) {
+	fields, err := s.client.HGetAll(ctx, key).Result()
+	delete(fields, "_id")
+	return fields, err
 }
 
 // RecordDeviceSignal remembers that the credential reported signal at now, for 24 hours.

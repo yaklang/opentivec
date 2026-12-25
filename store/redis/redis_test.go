@@ -1469,11 +1469,20 @@ func TestCheckTwinTokenlessMarksEveryNewerProbation(t *testing.T) {
 type pipelineRecorder struct {
 	mu      sync.Mutex
 	batches [][]string
+	scripts int // Successful scripts that take a fingerprint.
 }
 
 func (h *pipelineRecorder) DialHook(next goredis.DialHook) goredis.DialHook { return next }
 func (h *pipelineRecorder) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
-	return next
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		err := next(ctx, cmd)
+		if err == nil && strings.HasPrefix(cmd.Name(), "eval") && strings.Contains(cmd.String(), "fp:") {
+			h.mu.Lock()
+			h.scripts++
+			h.mu.Unlock()
+		}
+		return err
+	}
 }
 func (h *pipelineRecorder) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []goredis.Cmder) error {
@@ -1507,18 +1516,237 @@ func TestStoreFingerprintRewritesBaselineAtomically(t *testing.T) {
 	if _, _, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "", makeFeatures("b"), "net", nil, now); err != nil {
 		t.Fatal(err)
 	}
-	dels := 0
 	for _, batch := range rec.batches {
-		if !slices.Contains(batch, "DEL") {
-			continue
-		}
-		dels++
-		if batch[0] != "MULTI" || batch[len(batch)-1] != "EXEC" || slices.Contains(batch, "ZADD") {
-			t.Fatalf("DEL+HSET batch %v is not a single-slot MULTI/EXEC", batch)
+		if slices.Contains(batch, "DEL") || slices.Contains(batch, "HSET") {
+			t.Fatalf("batch %v rewrites a fingerprint outside the script", batch)
 		}
 	}
-	if dels != 2 {
-		t.Fatalf("DEL batches = %d (%v), want baseline and probation rewrites", dels, rec.batches)
+	if rec.scripts != 2 {
+		t.Fatalf("fingerprint scripts = %d, want baseline and probation rewrites", rec.scripts)
+	}
+}
+
+// fingerprintBarrier holds each client's first fingerprint read until every client has
+// finished its own.
+type fingerprintBarrier struct {
+	once    sync.Once
+	pending *sync.WaitGroup
+}
+
+func (b *fingerprintBarrier) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+func (b *fingerprintBarrier) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		err := next(ctx, cmd)
+		if cmd.Name() == "hgetall" {
+			b.once.Do(func() {
+				b.pending.Done()
+				b.pending.Wait()
+			})
+		}
+		return err
+	}
+}
+func (b *fingerprintBarrier) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
+}
+
+// stepMatcher reports churn when the single-letter "v" feature moves by more than one step.
+type stepMatcher struct{}
+
+func (stepMatcher) Same(a, b fingerprint.Features) bool { return a["v"] == b["v"] }
+func (stepMatcher) Churned(prev, next fingerprint.Features) bool {
+	diff := int(prev["v"][0]) - int(next["v"][0])
+	return diff > 1 || diff < -1
+}
+
+func TestConcurrentFingerprintsCountChurnOnce(t *testing.T) {
+	tests := []struct {
+		name    string
+		reports []string // Concurrent reports after "c"; any order yields one churn.
+	}{
+		{"same_change", []string{"e", "e", "e"}},
+		{"changes_apart", []string{"b", "d"}},
+	}
+	for _, tagged := range []bool{false, true} {
+		for _, isolated := range []bool{false, true} {
+			for _, tt := range tests {
+				t.Run(fmt.Sprintf("cluster_tags=%t/isolated=%t/%s", tagged, isolated, tt.name), func(t *testing.T) {
+					for range 30 {
+						testConcurrentFingerprints(t, tagged, isolated, tt.reports)
+					}
+				})
+			}
+		}
+	}
+}
+
+func testConcurrentFingerprints(t *testing.T, tagged, isolated bool, reports []string) {
+	t.Helper()
+	ctx := t.Context()
+	opts := []redis.Option{redis.WithClusterHashTags(tagged), redis.WithTimeout(10 * time.Second)}
+	s, mr := newTestStore(t, opts...)
+	now := time.Unix(1_800_000_000, 0)
+	store := func(s *redis.Store, value string) error {
+		_, got, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "tok", fingerprint.Features{"v": value}, "", stepMatcher{}, now)
+		if err == nil && got != isolated {
+			err = fmt.Errorf("isolated = %t, want %t", got, isolated)
+		}
+		return err
+	}
+	if isolated {
+		if err := s.MarkRecovered(ctx, "o", "dev", "tok", now, now.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store(s, "c"); err != nil {
+		t.Fatal(err)
+	}
+
+	errs := make([]error, len(reports))
+	var wg, pending sync.WaitGroup
+	pending.Add(len(reports))
+	for i, value := range reports {
+		client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+		defer func() { _ = client.Close() }()
+		client.AddHook(&fingerprintBarrier{pending: &pending})
+		wg.Go(func() { errs[i] = store(redis.New(client, opts...), value) })
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		t.Fatal(err)
+	}
+	risk, err := s.DeviceRisk(ctx, "o", "dev", "tok", now)
+	if err != nil || risk.Churn != 1 {
+		t.Fatalf("churn = %d, err=%v, want 1", risk.Churn, err)
+	}
+}
+
+type anyChangeMatcher struct{}
+
+func (anyChangeMatcher) Same(a, b fingerprint.Features) bool    { return a["v"] == b["v"] }
+func (anyChangeMatcher) Churned(a, b fingerprint.Features) bool { return a["v"] != b["v"] }
+
+type pauseAfterEvalHook struct {
+	once    sync.Once
+	paused  chan struct{}
+	release chan struct{}
+	cancel  context.CancelFunc
+}
+
+func (h *pauseAfterEvalHook) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+func (h *pauseAfterEvalHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
+}
+func (h *pauseAfterEvalHook) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		err := next(ctx, cmd)
+		name := strings.ToLower(cmd.Name())
+		if err == nil && (name == "evalsha" || name == "eval") {
+			if args := cmd.Args(); len(args) >= 3 {
+				if nkeys, ok := args[2].(int); ok && nkeys >= 2 {
+					h.once.Do(func() {
+						close(h.paused)
+						<-h.release
+						if h.cancel != nil {
+							h.cancel()
+						}
+					})
+				}
+			}
+		}
+		return err
+	}
+}
+
+func TestStoreFingerprintAtomicChurnOrderAndCancel(t *testing.T) {
+	for _, isolated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("isolated=%t", isolated), func(t *testing.T) {
+			ctx := t.Context()
+			opts := []redis.Option{redis.WithClusterHashTags(true), redis.WithTimeout(10 * time.Second)}
+			s, mr := newTestStore(t, opts...)
+			now := time.Unix(1_800_000_000, 0)
+			if isolated {
+				if err := s.MarkRecovered(ctx, "o", "dev", "tok", now, now.Add(time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Seed initial fingerprint "A".
+			if churn, _, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "tok", fingerprint.Features{"v": "A"}, "", anyChangeMatcher{}, now); err != nil || churn != 0 {
+				t.Fatalf("seed A: churn=%d err=%v", churn, err)
+			}
+
+			// 1. Interleaving: pause B right after its atomic Lua commits while C commits;
+			// B must still return 1 and C must return 2 (never inverted).
+			hook := &pauseAfterEvalHook{paused: make(chan struct{}), release: make(chan struct{})}
+			clientB := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = clientB.Close() })
+			clientB.AddHook(hook)
+			storeB := redis.New(clientB, opts...)
+
+			var churnB int
+			var errB error
+			doneB := make(chan struct{})
+			go func() {
+				defer close(doneB)
+				churnB, _, errB = storeB.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "tok", fingerprint.Features{"v": "B"}, "", anyChangeMatcher{}, now)
+			}()
+			<-hook.paused
+
+			churnC, _, errC := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "tok", fingerprint.Features{"v": "C"}, "", anyChangeMatcher{}, now)
+			close(hook.release)
+			<-doneB
+
+			if errB != nil || errC != nil {
+				t.Fatalf("interleaved errors: errB=%v errC=%v", errB, errC)
+			}
+			if churnB != 1 || churnC != 2 {
+				t.Fatalf("expected serial order churnB=1 churnC=2, got churnB=%d churnC=%d", churnB, churnC)
+			}
+			risk, err := s.DeviceRisk(ctx, "o", "dev", "tok", now)
+			if err != nil || risk.Churn != 2 {
+				t.Fatalf("DeviceRisk.Churn = %d, err=%v, want 2", risk.Churn, err)
+			}
+
+			// 2. Post-commit cancellation: even if caller's ctx cancels right after Lua commits,
+			// the churn event was already recorded atomically alongside the new hash.
+			ctxD, cancelD := context.WithCancel(ctx)
+			hookD := &pauseAfterEvalHook{paused: make(chan struct{}), release: make(chan struct{}), cancel: cancelD}
+			clientD := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = clientD.Close() })
+			clientD.AddHook(hookD)
+			storeD := redis.New(clientD, opts...)
+
+			doneD := make(chan struct{})
+			go func() {
+				defer close(doneD)
+				_, _, _ = storeD.StoreFingerprintWithStatus(ctxD, "o", "dev", "id", "tok", fingerprint.Features{"v": "D"}, "", anyChangeMatcher{}, now)
+			}()
+			<-hookD.paused
+			close(hookD.release)
+			<-doneD
+
+			riskAfterCancel, err := s.DeviceRisk(ctx, "o", "dev", "tok", now)
+			if err != nil || riskAfterCancel.Churn != 3 {
+				t.Fatalf("churn must not be lost after post-commit cancel: got %d err=%v, want 3", riskAfterCancel.Churn, err)
+			}
+		})
+	}
+}
+
+func TestStoreFingerprintWrongTypeChurnNoHalfWrite(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t, redis.WithClusterHashTags(true))
+	now := time.Unix(1_800_000_000, 0)
+	if _, _, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "tok", fingerprint.Features{"v": "A"}, "", anyChangeMatcher{}, now); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt churn key with wrong type (string); writing "B" must fail before modifying fp hash.
+	_ = mr.Set("otv:dev:churnlog:{o:dev}", "not-a-zset")
+	if _, _, err := s.StoreFingerprintWithStatus(ctx, "o", "dev", "id", "tok", fingerprint.Features{"v": "B"}, "", anyChangeMatcher{}, now); err == nil {
+		t.Fatal("expected WRONGTYPE error on corrupted churn key")
+	}
+	if got := mr.HGet("otv:dev:fp:{o:dev}", "v"); got != "A" {
+		t.Fatalf("fp hash was half-written on churn WRONGTYPE: got %q, want %q", got, "A")
 	}
 }
 
