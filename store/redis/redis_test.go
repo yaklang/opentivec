@@ -3257,3 +3257,283 @@ func TestHitOfEntityStoredWithoutIdentifierStarts(t *testing.T) {
 		}
 	}
 }
+
+func TestLinkMixedTTLAndOutOfOrderMonotonicity(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t)
+	t0 := time.Unix(1_800_000_000, 0).UTC()
+	owner := opentivec.Owner("example.com", "")
+	asset := opentivec.Identifier{Kind: "asset", Digest: "asset-1", Label: "asset-1"}
+	short := opentivec.Identifier{Kind: "short", Digest: "short-1", Label: "short-1"}
+	long := opentivec.Identifier{Kind: "long", Digest: "long-1", Label: "long-1"}
+	spreads := map[string][]string{"asset": {"short", "long"}}
+
+	// Link short (4m) and long (30m) at t=0.
+	if err := s.Link(ctx, owner, asset, short, 4*time.Minute, false, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Link(ctx, owner, asset, long, 30*time.Minute, false, t0); err != nil {
+		t.Fatal(err)
+	}
+	// Advance to t=2m and renew short (4m -> expires at t=6m). Must not cut long (30m) short.
+	mr.FastForward(2 * time.Minute)
+	if err := s.Link(ctx, owner, asset, short, 4*time.Minute, false, t0.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance to t=6m: short expired, long must remain alive.
+	mr.FastForward(4 * time.Minute)
+	linked, err := s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t0.Add(6*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 1 || linked[0].Kind != "long" || linked[0].Digest != "long-1" {
+		t.Fatalf("at t=6m linked = %+v, want only [long:long-1]", linked)
+	}
+
+	// Out-of-order write: newer t=7m write completes before delayed t=6m write; expiry stays t=11m.
+	if err := s.Link(ctx, owner, asset, short, 4*time.Minute, false, t0.Add(7*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Link(ctx, owner, asset, short, 4*time.Minute, false, t0.Add(6*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	linked, err = s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t0.Add(10*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(linked, func(id opentivec.Identifier) bool { return id.Kind == "short" }) {
+		t.Fatalf("stale write shortened newer expiry: at t=10m linked = %+v", linked)
+	}
+	linked, err = s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t0.Add(11*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 1 || linked[0].Kind != "long" {
+		t.Fatalf("at t=11m linked = %+v, want short expired and long kept", linked)
+	}
+}
+
+func TestLinkUpgradeCompatibilityWithLegacyObservedScores(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t)
+	t0 := time.Unix(1_800_000_000, 0).UTC()
+	owner := opentivec.Owner("example.com", "")
+	asset := opentivec.Identifier{Kind: "asset", Digest: "asset-u", Label: "asset-u"}
+	legacySub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "b", Label: "b"}
+	newShort := opentivec.Identifier{Kind: opentivec.KindSession, Digest: "d", Label: "d"}
+	newLong := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "e", Label: "e"}
+	spreads := map[string][]string{"asset": {opentivec.KindSubject, opentivec.KindSession, opentivec.KindDevice}}
+	edgeKey := s.EdgeKey(owner, asset)
+
+	// 1. Seed a legacy 30m edge (score = observedAt ms, PTTL = 30m).
+	if _, err := mr.ZAdd(edgeKey, float64(t0.UnixMilli()), legacySub.Kind+"|"+legacySub.Digest+"|"+legacySub.Label); err != nil {
+		t.Fatal(err)
+	}
+	mr.SetTTL(edgeKey, 30*time.Minute)
+
+	// Advance 1m (PTTL = 29m): new Linked must still read the legacy member.
+	mr.FastForward(1 * time.Minute)
+	t1 := t0.Add(1 * time.Minute)
+	linked, err := s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 1 || linked[0].Digest != "b" {
+		t.Fatalf("legacy read after 1m = %+v, want [subject:b]", linked)
+	}
+
+	// 2. First new write (4m) to the same source must migrate legacy member in-place,
+	// keep both readable, and preserve the ~29m PTTL instead of cutting it to 4m.
+	if err := s.Link(ctx, owner, asset, newShort, 4*time.Minute, false, t1); err != nil {
+		t.Fatal(err)
+	}
+	if ttl := mr.TTL(edgeKey); ttl < 28*time.Minute {
+		t.Fatalf("edge key TTL after 4m write = %v, want ~29m preserved", ttl)
+	}
+	linked, err = s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 2 {
+		t.Fatalf("after first new write linked = %+v, want 2 members [b, d]", linked)
+	}
+	// Old readers run ZRANGE 0 -1 and must also see both members during rolling upgrade.
+	rawMembers, err := mr.ZMembers(edgeKey)
+	if err != nil || len(rawMembers) != 2 {
+		t.Fatalf("rolling-upgrade old reader ZRANGE = %v err=%v, want 2 members", rawMembers, err)
+	}
+
+	// Advance to t=6m: newShort (exp t=5m) expired, migrated legacySub (exp t=30m) remains.
+	mr.FastForward(5 * time.Minute)
+	t6 := t0.Add(6 * time.Minute)
+	linked, err = s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 1 || linked[0].Digest != "b" {
+		t.Fatalf("at t=6m linked = %+v, want only migrated legacy [b]", linked)
+	}
+
+	// 3. Writing a longer 60m edge at t=6m extends key PTTL to 60m without over-extending legacySub beyond t=30m.
+	if err := s.Link(ctx, owner, asset, newLong, 60*time.Minute, false, t6); err != nil {
+		t.Fatal(err)
+	}
+	mr.FastForward(25 * time.Minute)
+	t31 := t0.Add(31 * time.Minute)
+	linked, err = s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t31)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 1 || linked[0].Digest != "e" {
+		t.Fatalf("at t=31m linked = %+v, want legacy [b] expired and [e] kept", linked)
+	}
+
+	// 4. Rolling upgrade: an old node writes a legacy 4m edge and truncates PTTL to 4m;
+	// new Linked still sees both, and the next new write self-heals key PTTL for surviving long edge [e].
+	if _, err := mr.ZAdd(edgeKey, float64(t31.UnixMilli()), newShort.Kind+"|"+newShort.Digest+"|"+newShort.Label); err != nil {
+		t.Fatal(err)
+	}
+	mr.SetTTL(edgeKey, 4*time.Minute)
+	linked, err = s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t31)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 2 {
+		t.Fatalf("rolling mixed read = %+v, want [e, d]", linked)
+	}
+	// Another new 4m write at t=32m heals key PTTL back to ~34m (for [e] expiring at t=66m).
+	mr.FastForward(1 * time.Minute)
+	t32 := t0.Add(32 * time.Minute)
+	extra := opentivec.Identifier{Kind: opentivec.KindSession, Digest: "f", Label: "f"}
+	if err := s.Link(ctx, owner, asset, extra, 4*time.Minute, false, t32); err != nil {
+		t.Fatal(err)
+	}
+	if ttl := mr.TTL(edgeKey); ttl < 33*time.Minute {
+		t.Fatalf("key TTL after rolling-upgrade self-heal = %v, want >= 33m", ttl)
+	}
+
+	// 5. Persistent legacy key (no TTL, PTTL == -1): readable before write and preserved across write.
+	assetNoTTL := opentivec.Identifier{Kind: "asset", Digest: "asset-nottl", Label: "asset-nottl"}
+	noTTLKey := s.EdgeKey(owner, assetNoTTL)
+	if _, err := mr.ZAdd(noTTLKey, float64(t32.UnixMilli()), legacySub.Kind+"|"+legacySub.Digest+"|"+legacySub.Label); err != nil {
+		t.Fatal(err)
+	}
+	linked, err = s.Linked(ctx, owner, []opentivec.Identifier{assetNoTTL}, spreads, t32)
+	if err != nil || len(linked) != 1 || linked[0].Digest != "b" {
+		t.Fatalf("no-TTL legacy read = %+v err=%v, want [b]", linked, err)
+	}
+	if err := s.Link(ctx, owner, assetNoTTL, newShort, 4*time.Minute, false, t32); err != nil {
+		t.Fatal(err)
+	}
+	if ttl := mr.TTL(noTTLKey); ttl <= 0 {
+		t.Fatalf("no-TTL legacy key after write should gain positive TTL, got %v", ttl)
+	}
+	linked, err = s.Linked(ctx, owner, []opentivec.Identifier{assetNoTTL}, spreads, t32)
+	if err != nil || len(linked) != 2 {
+		t.Fatalf("no-TTL legacy after write = %+v err=%v, want 2 members", linked, err)
+	}
+}
+
+func TestLinkFullCapRollingUpgradeHealsPTTLAndReadsAtomically(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t)
+	t0 := time.Unix(1_800_000_000, 0).UTC()
+	owner := opentivec.Owner("example.com", "")
+	asset := opentivec.Identifier{Kind: "asset", Digest: "asset-cap", Label: "asset-cap"}
+	spreads := map[string][]string{"asset": {opentivec.KindSubject, opentivec.KindSession}}
+	edgeKey := s.EdgeKey(owner, asset)
+
+	// Fill to maxEdges (64) with 30m long edges.
+	for i := range 64 {
+		id := opentivec.Identifier{
+			Kind:   opentivec.KindSubject,
+			Digest: fmt.Sprintf("long-%02d", i),
+			Label:  fmt.Sprintf("long-%02d", i),
+		}
+		if err := s.Link(ctx, owner, asset, id, 30*time.Minute, false, t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate an old node writing a 4m legacy edge at t=1m:
+	// old ZADD + ZREMRANGEBYRANK evicts its own lowest-score legacy entry, leaving
+	// 64 new-format entries (#legacy == 0), then old PEXPIRE truncates TTL to 4m.
+	mr.FastForward(1 * time.Minute)
+	mr.SetTTL(edgeKey, 4*time.Minute)
+
+	// At t=2m, a new node writes a short 4m edge (evicted by cap, #legacy == 0).
+	// PTTL must still heal back to >= 28m for the surviving 64 long edges.
+	mr.FastForward(1 * time.Minute)
+	t2 := t0.Add(2 * time.Minute)
+	shortNew := opentivec.Identifier{Kind: opentivec.KindSession, Digest: "short-new", Label: "short-new"}
+	if err := s.Link(ctx, owner, asset, shortNew, 4*time.Minute, false, t2); err != nil {
+		t.Fatal(err)
+	}
+	if ttl := mr.TTL(edgeKey); ttl < 28*time.Minute {
+		t.Fatalf("after short write at cap, TTL = %v, want >= 28m", ttl)
+	}
+
+	// Truncate again and verify a duplicate write (no score change) also heals PTTL.
+	mr.SetTTL(edgeKey, 4*time.Minute)
+	dupLong := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "long-00", Label: "long-00"}
+	if err := s.Link(ctx, owner, asset, dupLong, 4*time.Minute, false, t2); err != nil {
+		t.Fatal(err)
+	}
+	if ttl := mr.TTL(edgeKey); ttl < 28*time.Minute {
+		t.Fatalf("after duplicate write at cap, TTL = %v, want >= 28m", ttl)
+	}
+
+	// Advance to t=6m: all 64 long edges must still survive.
+	mr.FastForward(4 * time.Minute)
+	linked, err := s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t0.Add(6*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 64 {
+		t.Fatalf("at t=6m linked count = %d, want 64", len(linked))
+	}
+
+	// Verify Linked issues exactly 1 Redis command (ZRANGE WITHSCORES) per source key,
+	// providing a single-command atomic snapshot across concurrent legacy migration.
+	client := goredis.NewClient(&goredis.Options{
+		Addr:            mr.Addr(),
+		PoolSize:        1,
+		DisableIdentity: true,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	var cmdNames []string
+	client.AddHook(pipelineCmdCounterHook{onPipeline: func(cmds []goredis.Cmder) {
+		for _, c := range cmds {
+			cmdNames = append(cmdNames, c.Name())
+		}
+	}})
+	hookStore := redis.New(client)
+	got, err := hookStore.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t0.Add(6*time.Minute))
+	if err != nil || len(got) != 64 {
+		t.Fatalf("hooked Linked = %d err=%v, want 64", len(got), err)
+	}
+	if len(cmdNames) != 1 || cmdNames[0] != "zrange" {
+		t.Fatalf("Linked issued commands %v for 1 key, want [zrange]", cmdNames)
+	}
+}
+
+type pipelineCmdCounterHook struct {
+	onPipeline func([]goredis.Cmder)
+}
+
+func (pipelineCmdCounterHook) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+func (pipelineCmdCounterHook) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return next
+}
+func (h pipelineCmdCounterHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		if h.onPipeline != nil {
+			h.onPipeline(cmds)
+		}
+		return next(ctx, cmds)
+	}
+}

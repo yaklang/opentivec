@@ -55,7 +55,7 @@ The `telemetry` package SHALL provide a bounded non-blocking `ChannelSink` (and 
 #### Scenario: Saturated consumer drops events without blocking caller and records drop window
 
 - **WHEN** a `ChannelSink` buffer is full and `Emit` is called concurrently from request goroutines
-- **THEN** `Emit` returns immediately without blocking, increments the per-kind dropped counter, and records the dropped event timestamp inside the corresponding observation or feedback loss interval
+- **THEN** `Emit` returns immediately without blocking, increments the per-kind dropped counter, and records the dropped event timestamp inside the corresponding observation or feedback loss interval. Only dropped `ban`, `lift` and `feedback` events are also recorded in the risk feedback loss interval
 
 #### Scenario: Flush and close under continuous feedback
 

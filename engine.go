@@ -41,6 +41,7 @@ const (
 	egressDedupWindow = time.Hour
 	// linkDedupWindow must not exceed the time stores keep a release mark. Otherwise a link
 	// cached before a lift on another replica could outlive the mark that invalidates it.
+	// Links with a short TTL use a shorter window, see recordObservations.
 	linkDedupWindow = 10 * time.Minute
 	maxCacheSize    = 4096
 )
@@ -452,7 +453,8 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	}
 
 	e.evaluateSignals(ctx, r, owner, tenant, deviceID, subject, ip, ids, now, &dec)
-	risk := e.deviceRisk(ctx, owner, claims, now)
+	risk, riskErr := e.deviceRisk(ctx, owner, claims, now)
+	dec.SignalsUnknown = riskErr != nil
 	for _, sig := range e.rememberedSignals(risk) {
 		if !slices.Contains(dec.Signals, sig) {
 			dec.Signals = append(dec.Signals, sig)
@@ -503,12 +505,12 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 		}
 	}
 	if len(hits) > 0 || dec.TwinSplit {
-		dec.Trust = AssessTrust(TrustInput{ActiveBan: len(hits) > 0, TwinSplit: dec.TwinSplit, Signals: dec.Signals}, e.trustCfg)
+		dec.Trust = AssessTrust(TrustInput{ActiveBan: len(hits) > 0, TwinSplit: dec.TwinSplit, Signals: dec.Signals, SignalsUnknown: dec.SignalsUnknown}, e.trustCfg)
 		e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, risk, now, &dec)
 		return dec, nil
 	}
 
-	dec.Trust = e.assessRequestTrust(ctx, r.Host, tenant, subject, deviceID, issued, dec.Signals, now)
+	dec.Trust = e.assessRequestTrust(ctx, r.Host, tenant, subject, deviceID, issued, dec.Signals, dec.SignalsUnknown, now)
 	e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, risk, now, &dec)
 
 	if len(ids) > 0 {
@@ -517,7 +519,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	return dec, nil
 }
 
-func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, deviceID string, issued time.Time, signals []string, now time.Time) TrustAssessment {
+func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, deviceID string, issued time.Time, signals []string, signalsUnknown bool, now time.Time) TrustAssessment {
 	var deviceAge time.Duration
 	if deviceID != "" && !issued.IsZero() && now.After(issued) {
 		deviceAge = now.Sub(issued)
@@ -528,6 +530,7 @@ func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, 
 		DeviceAge:          deviceAge,
 		CleanHistoryAge:    deviceAge,
 		Signals:            signals,
+		SignalsUnknown:     signalsUnknown,
 	}
 	// Fast path: if already vetoed by signals or lacking strong identity, skip store Flagged checks.
 	prelim := AssessTrust(in, e.trustCfg)
@@ -574,7 +577,7 @@ func (e *Engine) BanVisitor(ctx context.Context, r *http.Request, source, reason
 		TenantScope: e.tenantScopeBan,
 	}
 	busyEgress := sharedReason == SharedReasonBusyEgress
-	risk := e.deviceRisk(ctx, owner, claims, now)
+	risk, _ := e.deviceRisk(ctx, owner, claims, now) // the snapshot is best effort
 	_, trigger := buildDecisionRisk(&Decision{
 		DeviceID:    deviceID,
 		Identifiers: ids,
@@ -1256,17 +1259,13 @@ func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner str
 }
 
 // deviceRisk loads what the store remembers about the request's credential. It returns the
-// zero value when the store does not implement DeviceRiskStore or the lookup fails.
-func (e *Engine) deviceRisk(ctx context.Context, owner string, claims DeviceTokenClaims, now time.Time) DeviceRisk {
+// zero value when the store does not implement DeviceRiskStore.
+func (e *Engine) deviceRisk(ctx context.Context, owner string, claims DeviceTokenClaims, now time.Time) (DeviceRisk, error) {
 	rs, ok := e.store.(DeviceRiskStore)
 	if !ok || claims.DeviceID == "" {
-		return DeviceRisk{}
+		return DeviceRisk{}, nil
 	}
-	risk, err := rs.DeviceRisk(ctx, owner, IdentityDigest(e.secret, KindDevice, claims.DeviceID), e.tokenDigest(claims.TokenID), now)
-	if err != nil {
-		return DeviceRisk{}
-	}
-	return risk
+	return rs.DeviceRisk(ctx, owner, IdentityDigest(e.secret, KindDevice, claims.DeviceID), e.tokenDigest(claims.TokenID), now)
 }
 
 // rememberedSignals lists the device's recent browser signals, plus fingerprint_churn
@@ -1488,12 +1487,6 @@ func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner 
 }
 
 func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Identifier, issued time.Time, sharedReason string, releasedMs int64, now time.Time) {
-	// Links cached up to the latest lift of these identifiers no longer exist in the store.
-	// Stores truncate the release time to milliseconds, so the whole millisecond counts as before it.
-	validAt := now
-	if stale := time.UnixMilli(releasedMs + 1).Add(linkDedupWindow); stale.After(now) {
-		validAt = stale
-	}
 	byKind := make(map[string][]Identifier, len(ids))
 	for _, id := range ids {
 		byKind[id.Kind] = append(byKind[id.Kind], id)
@@ -1505,6 +1498,14 @@ func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Ide
 		}
 		if rule.SkipIfSharedNet && sharedReason != "" {
 			continue
+		}
+		// Renewing a link halfway through its TTL keeps it alive while its identifiers stay active.
+		window := min(linkDedupWindow, rule.TTL/2)
+		// Links cached up to the latest lift of these identifiers no longer exist in the store.
+		// Stores truncate the release time to milliseconds, so the whole millisecond counts as before it.
+		validAt := now
+		if stale := time.UnixMilli(releasedMs + 1).Add(window); stale.After(now) {
+			validAt = stale
 		}
 		froms := byKind[rule.From]
 		tos := byKind[rule.To]
@@ -1518,7 +1519,7 @@ func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Ide
 					continue
 				}
 				if e.store.Link(ctx, owner, a, b, rule.TTL, rule.BothWays, now) == nil {
-					e.linkCache.set(key, now, linkDedupWindow)
+					e.linkCache.set(key, now, window)
 				}
 			}
 		}

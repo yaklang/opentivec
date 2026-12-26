@@ -331,3 +331,53 @@ func TestChannelDecisionDropAllocations(t *testing.T) {
 		t.Fatal("missing dropped decision identities")
 	}
 }
+
+func TestDroppedCredentialEventsDoNotTaintRiskSamples(t *testing.T) {
+	at := time.Unix(1_800_000_000, 0)
+	for _, tc := range []struct {
+		kind    telemetry.EventKind
+		tainted int
+	}{
+		{telemetry.KindRecover, 0},
+		{telemetry.KindTwinSplit, 0},
+		{telemetry.KindBan, 1},
+		{telemetry.KindLift, 1},
+		{telemetry.KindFeedback, 1},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			e, err := opentivec.NewEngine(opentivec.Config{Secret: "test", Store: memory.New()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			l, err := Attach(e, Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			l.Ingest(telemetry.Event{ID: "ban", Kind: telemetry.KindBan, Owner: "a", Time: at,
+				Ban: &telemetry.BanEvent{Scope: "a", EntityID: "b", Trigger: &telemetry.RiskFeatures{ProtoTamper: true}}}, "")
+			// A closed channel drops every event.
+			if err := l.channelSink.Close(); err != nil {
+				t.Fatal(err)
+			}
+			l.channelSink.Emit(t.Context(), telemetry.Event{Kind: tc.kind, Owner: "b", Time: at})
+
+			now := at.Add(time.Hour)
+			if len(l.FeedbackLosses(now)) != 1 {
+				t.Fatal("dropped event is missing from the reported losses")
+			}
+			restored, err := FromCheckpoint(l.Checkpoint(), Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restored.Close()
+			for _, source := range []*Learner{l, restored} {
+				_, window := source.ExportWindowEvents(now)
+				ds := train.BuildRiskDataset(window, source.ExportRiskDatasetOptions(now))
+				if ds.LossTaintedBans != tc.tainted || ds.Positives != 1-tc.tainted {
+					t.Fatalf("positives=%d tainted=%d, want tainted=%d", ds.Positives, ds.LossTaintedBans, tc.tainted)
+				}
+			}
+		})
+	}
+}

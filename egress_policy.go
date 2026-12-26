@@ -113,6 +113,7 @@ type EgressEvaluationInput struct {
 	Risk                 RiskSnapshot
 	Certainty            EvidenceCertainty
 	Signals              []string
+	SignalsUnknown       bool // true when Signals may be incomplete because a lookup failed
 	TwinSplit            bool // true when the request credential conflicted as a cloned twin
 	EntityFlagged        bool // true when the entity's strong identity (subject/device) has recent ban history
 	EntityBanHit         bool // true when a strong entity identifier (device/subject/session) matched an active ban
@@ -162,6 +163,7 @@ func EgressInputFromDecision(dec Decision, risk RiskSnapshot, certainty Evidence
 		Risk:               risk,
 		Certainty:          certainty,
 		Signals:            dec.Signals,
+		SignalsUnknown:     dec.SignalsUnknown,
 		TwinSplit:          dec.TwinSplit,
 		EntityFlagged:      dec.Trust.VetoReason == "recent_ban_history",
 		EntityBanHit:       len(dec.Hits) > 0 && !ipHitOnly,
@@ -403,6 +405,9 @@ func effectiveTrustForEgress(in EgressEvaluationInput, shared, hasAdversarialSig
 	}
 	if in.EntityFlagged {
 		return TrustAssessment{Level: TrustNone, VetoReason: "recent_ban_history"}
+	}
+	if in.SignalsUnknown {
+		return TrustAssessment{Level: TrustNone, VetoReason: "signals_unknown"}
 	}
 	// On a shared egress where Engine only matched a collateral IP ban (e.g. static corporate NAT
 	// CIDR not spared by busy-egress), Engine marks Decision.Trust as active_ban. Re-evaluate the

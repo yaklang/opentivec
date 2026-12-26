@@ -79,6 +79,7 @@ type TrustInput struct {
 	Flagged            bool // banned now or within the last 7 days
 	TwinSplit          bool
 	Signals            []string // cross-layer, anti-fingerprint, or cadence anomaly signals
+	SignalsUnknown     bool     // true when Signals may be incomplete because a lookup failed
 }
 
 // TrustAssessment is the explainable, fail-closed trust score for a visitor entity.
@@ -109,7 +110,7 @@ var vetoSignals = map[string]bool{
 //
 // Invariants:
 //  1. Any active ban, 7-day ban history (Flagged), twin split, or adversarial/cross-layer signal
-//     immediately vetoes trust to 0 (TrustNone).
+//     immediately vetoes trust to 0 (TrustNone). So does a failed signal lookup (SignalsUnknown).
 //  2. Visitors without a verified subject or an established device token (age >= MinDeviceAge)
 //     always receive 0 (TrustNone); IP-only or weak-signal entities never accumulate trust.
 func AssessTrust(in TrustInput, cfg TrustConfig) TrustAssessment {
@@ -128,6 +129,9 @@ func AssessTrust(in TrustInput, cfg TrustConfig) TrustAssessment {
 		if vetoSignals[sig] {
 			return TrustAssessment{Level: TrustNone, VetoReason: "signal:" + sig}
 		}
+	}
+	if in.SignalsUnknown {
+		return TrustAssessment{Level: TrustNone, VetoReason: "signals_unknown"}
 	}
 
 	establishedDevice := in.HasDeviceIdentity && in.DeviceAge >= cfg.MinDeviceAge

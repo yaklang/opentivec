@@ -81,7 +81,9 @@ type ChannelStats struct {
 	EmittedByKind       map[EventKind]uint64 `json:"emitted_by_kind"`
 	DroppedByKind       map[EventKind]uint64 `json:"dropped_by_kind"`
 	FeedbackLosses      []TimeRange          `json:"feedback_losses,omitempty"`
-	ObservationLosses   []TimeRange          `json:"observation_losses,omitempty"`
+	// RiskFeedbackLosses covers only the dropped feedback that labels risk samples (ban, lift, feedback).
+	RiskFeedbackLosses []TimeRange `json:"risk_feedback_losses,omitempty"`
+	ObservationLosses  []TimeRange `json:"observation_losses,omitempty"`
 }
 
 var channelKinds = [...]EventKind{KindFinger, KindRecover, KindTwinSplit, KindDecision, KindBan, KindLift, KindFeedback}
@@ -115,12 +117,13 @@ type ChannelSink struct {
 	droppedFeedback     atomic.Uint64
 	droppedObservations atomic.Uint64
 
-	mu                sync.RWMutex
-	closed            bool
-	emittedByKind     kindCounters
-	droppedByKind     kindCounters
-	feedbackLosses    *lossLog
-	observationLosses *lossLog
+	mu                 sync.RWMutex
+	closed             bool
+	emittedByKind      kindCounters
+	droppedByKind      kindCounters
+	feedbackLosses     *lossLog
+	riskFeedbackLosses *lossLog
+	observationLosses  *lossLog
 }
 
 // NewChannelSink creates and starts a background-draining ChannelSink.
@@ -139,15 +142,16 @@ func NewChannelSink(cfg ChannelConfig) *ChannelSink {
 	}
 
 	cs := &ChannelSink{
-		target:            cfg.Target,
-		onDrop:            cfg.OnDrop,
-		feedbackCh:        make(chan Event, fbCap),
-		obsCh:             make(chan Event, obsCap),
-		flushCh:           make(chan chan struct{}),
-		stopCh:            make(chan struct{}),
-		doneCh:            make(chan struct{}),
-		feedbackLosses:    newLossLog(maxRanges),
-		observationLosses: newLossLog(maxRanges),
+		target:             cfg.Target,
+		onDrop:             cfg.OnDrop,
+		feedbackCh:         make(chan Event, fbCap),
+		obsCh:              make(chan Event, obsCap),
+		flushCh:            make(chan chan struct{}),
+		stopCh:             make(chan struct{}),
+		doneCh:             make(chan struct{}),
+		feedbackLosses:     newLossLog(maxRanges),
+		riskFeedbackLosses: newLossLog(maxRanges),
+		observationLosses:  newLossLog(maxRanges),
 	}
 	go cs.loop()
 	return cs
@@ -198,6 +202,9 @@ func (cs *ChannelSink) Emit(_ context.Context, ev Event) {
 	if isFeedback {
 		cs.droppedFeedback.Add(1)
 		cs.feedbackLosses.record(ts)
+		if ev.Kind != KindRecover && ev.Kind != KindTwinSplit {
+			cs.riskFeedbackLosses.record(ts)
+		}
 	} else {
 		cs.droppedObservations.Add(1)
 		cs.observationLosses.record(ts)
@@ -365,6 +372,7 @@ func (cs *ChannelSink) Stats() ChannelStats {
 		EmittedByKind:       cs.emittedByKind.snapshot(),
 		DroppedByKind:       cs.droppedByKind.snapshot(),
 		FeedbackLosses:      cs.feedbackLosses.snapshot(),
+		RiskFeedbackLosses:  cs.riskFeedbackLosses.snapshot(),
 		ObservationLosses:   cs.observationLosses.snapshot(),
 	}
 }

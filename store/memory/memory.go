@@ -537,16 +537,30 @@ func (s *Store) Link(_ context.Context, owner string, a, b opentivec.Identifier,
 	defer s.mu.Unlock()
 	s.sweepLocked(now)
 
+	exp := now.Add(ttl)
+	expNano := exp.UnixNano()
+	nowNano := now.UnixNano()
+
 	add := func(from, to opentivec.Identifier) {
 		k := edgeKey(owner, from)
 		es := s.edges[k]
 		if es == nil || !now.Before(es.expiresAt) {
 			es = &edgeSet{items: make(map[string]int64)}
 			s.edges[k] = es
+		} else {
+			for m, mExp := range es.items {
+				if mExp <= nowNano {
+					delete(es.items, m)
+				}
+			}
 		}
 		member := to.Kind + "|" + to.Digest + "|" + to.Label
-		es.items[member] = now.UnixMilli()
-		es.expiresAt = now.Add(ttl)
+		if existing, ok := es.items[member]; !ok || expNano > existing {
+			es.items[member] = expNano
+		}
+		if exp.After(es.expiresAt) {
+			es.expiresAt = exp
+		}
 		evictOldest(es.items, maxEdges)
 	}
 	add(a, b)
@@ -571,6 +585,7 @@ func (s *Store) Linked(_ context.Context, owner string, ids []opentivec.Identifi
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	nowNano := now.UnixNano()
 	var out []opentivec.Identifier
 	for _, id := range ids {
 		allowed := spreads[id.Kind]
@@ -581,7 +596,10 @@ func (s *Store) Linked(_ context.Context, owner string, ids []opentivec.Identifi
 		if es == nil || !now.Before(es.expiresAt) {
 			continue
 		}
-		for member := range es.items {
+		for member, mExp := range es.items {
+			if mExp <= nowNano {
+				continue
+			}
 			parts := strings.SplitN(member, "|", 3)
 			if len(parts) != 3 || !slices.Contains(allowed, parts[0]) || seen[parts[0]+":"+parts[1]] {
 				continue
