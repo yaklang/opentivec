@@ -1413,7 +1413,7 @@ func (e *Engine) issueDeviceClaims(w http.ResponseWriter, r *http.Request, claim
 		}
 		// A token stays valid through its expiry second, and http.Cookie omits a zero MaxAge.
 		maxAge := max(1, int(sealed.ExpiresAt.Sub(now).Seconds()))
-		http.SetCookie(w, &http.Cookie{
+		cookie := http.Cookie{
 			Name:     e.cookieName,
 			Value:    token,
 			Path:     "/",
@@ -1422,7 +1422,16 @@ func (e *Engine) issueDeviceClaims(w http.ResponseWriter, r *http.Request, claim
 			HttpOnly: true,
 			Secure:   secure,
 			SameSite: http.SameSiteLaxMode,
-		})
+		}
+		if domain != "" && len(r.CookiesNamed(e.cookieName)) > 0 {
+			// Browsers keep a host-only cookie next to the parent domain cookie and send the older
+			// one first. Remove it before setting the new cookie, since some clients store both
+			// under one key.
+			hostOnly := cookie
+			hostOnly.Value, hostOnly.Domain, hostOnly.MaxAge = "", "", -1
+			http.SetCookie(w, &hostOnly)
+		}
+		http.SetCookie(w, &cookie)
 	}
 	return token, sealed
 }
