@@ -26,6 +26,7 @@ const (
 	defaultMaxCandidatesPerBan = 32
 	defaultMaxSeenKeys         = 65536
 	maxRiskNamespaces          = defaultMaxSeenKeys
+	defaultMaxCredentials      = defaultMaxSeenKeys
 	defaultDecisionBuckets     = 64
 )
 
@@ -214,6 +215,7 @@ type rollingWindow struct {
 	maxFeedbackEvents   int
 	maxTriggerDecisions int
 	maxSeenKeys         int
+	maxCredentials      int // Applies to knownRecovered and knownSplit separately.
 
 	matcherFeedback    eventRing
 	triggerDecisions   keyedEventRing
@@ -270,6 +272,7 @@ func newRollingWindow(cfg normalizedConfig) *rollingWindow {
 		maxFeedbackEvents:   cfg.MaxFeedbackEvents,
 		maxTriggerDecisions: defaultMaxTriggerDecisions,
 		maxSeenKeys:         defaultMaxSeenKeys,
+		maxCredentials:      defaultMaxCredentials,
 		matcherFeedback:     newEventRing(cfg.MaxFeedbackEvents),
 		triggerDecisions:    newKeyedEventRing(defaultMaxTriggerDecisions),
 		overflowCandidates:  newDedupEventRing(min(cfg.MaxFeedbackEvents, defaultMaxTriggerDecisions)),
@@ -292,6 +295,20 @@ func (w *rollingWindow) candidateCap() int {
 		return 0
 	}
 	return min(defaultMaxCandidatesPerBan, w.maxFeedbackEvents)
+}
+
+// trimCredentials drops the oldest entries of m once it exceeds limit. It frees an eighth of the
+// limit at a time, so that a steady stream of new credentials does not sort m for each of them.
+func trimCredentials(m map[string]time.Time, limit int) {
+	if len(m) <= limit {
+		return
+	}
+	keys := slices.SortedFunc(maps.Keys(m), func(a, b string) int {
+		return cmp.Or(m[a].Compare(m[b]), cmp.Compare(a, b))
+	})
+	for _, key := range keys[:len(keys)-limit+limit/8] {
+		delete(m, key)
+	}
 }
 
 func windowCredKey(owner, deviceDigest, tokenDigest string) string {
@@ -959,6 +976,7 @@ func (w *rollingWindow) ingest(ev telemetry.Event, key string) {
 			ck := windowCredKey(ev.Owner, ev.Recover.DeviceDigest, ev.Recover.TokenDigest)
 			if prev, ok := w.knownRecovered[ck]; !ok || (!ev.Time.IsZero() && ev.Time.Before(prev)) {
 				w.knownRecovered[ck] = ev.Time
+				trimCredentials(w.knownRecovered, w.maxCredentials)
 			}
 		}
 		w.matcherFeedback.push(ev)
@@ -966,6 +984,7 @@ func (w *rollingWindow) ingest(ev telemetry.Event, key string) {
 	case telemetry.KindTwinSplit:
 		ck := windowCredKey(ev.Owner, ev.TwinSplit.OldDeviceDigest, ev.TwinSplit.OldTokenDigest)
 		w.knownSplit[ck] = ev.Time
+		trimCredentials(w.knownSplit, w.maxCredentials)
 		w.matcherFeedback.push(ev)
 
 	case telemetry.KindFinger:
@@ -973,6 +992,7 @@ func (w *rollingWindow) ingest(ev telemetry.Event, key string) {
 			ck := windowCredKey(ev.Owner, ev.Finger.DeviceDigest, ev.Finger.TokenDigest)
 			if _, ok := w.knownRecovered[ck]; !ok {
 				w.knownRecovered[ck] = ev.Time
+				trimCredentials(w.knownRecovered, w.maxCredentials)
 			}
 			ev.Finger.Probation = true
 		}
@@ -1287,6 +1307,8 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 	for k, v := range snap.KnownSplit {
 		w.knownSplit[k] = v
 	}
+	trimCredentials(w.knownRecovered, w.maxCredentials)
+	trimCredentials(w.knownSplit, w.maxCredentials)
 	rebinned := w.decisionReservoir.restoreBuckets(snap.DecisionBuckets, w.retainDecisionRef)
 	if len(snap.DecisionBuckets) > 0 {
 		if seedSeenFromEvents {
