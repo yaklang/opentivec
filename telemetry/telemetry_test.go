@@ -3,6 +3,7 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -413,5 +414,28 @@ func TestFeedbackEventChannelPriority(t *testing.T) {
 	stats := cs.Stats()
 	if delivered != len(fixtures) || stats.EmittedByKind[KindFeedback] != uint64(len(fixtures)) {
 		t.Fatalf("unexpected KindFeedback channel stats: delivered=%d stats=%+v", delivered, stats)
+	}
+}
+
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestJSONLWriterKeepsFirstError(t *testing.T) {
+	writeErr := errors.New("write failed")
+	unmarshalable := Event{Time: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}
+
+	jw := NewJSONLWriter(failingWriter{writeErr})
+	jw.Emit(t.Context(), Event{})
+	jw.Emit(t.Context(), unmarshalable)
+	if err := jw.Err(); !errors.Is(err, writeErr) {
+		t.Errorf("write error first: Err() = %v, want %v", err, writeErr)
+	}
+
+	jw = NewJSONLWriter(failingWriter{writeErr})
+	jw.Emit(t.Context(), unmarshalable)
+	jw.Emit(t.Context(), Event{})
+	if err := jw.Err(); err == nil || errors.Is(err, writeErr) {
+		t.Errorf("serialization error first: Err() = %v", err)
 	}
 }

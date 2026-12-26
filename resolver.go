@@ -369,6 +369,32 @@ type baselineRecord struct {
 	DriftHits int           `json:"drift_hits,omitempty"`
 }
 
+// maxRetainedBytes caps each string the resolver keeps. Ordinary values are far shorter.
+const maxRetainedBytes = 128
+
+// retained returns the form in which the resolver keeps s: a copy, so that a short substring
+// does not keep the header it came from alive, or a digest when s is oversized, so that
+// distinct values stay distinct.
+func retained(s string) string {
+	if len(s) <= maxRetainedBytes {
+		return strings.Clone(s)
+	}
+	sum := sha256.Sum256([]byte(s))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// retained returns p with every string in the form the resolver keeps.
+func (p ClientProfile) retained() ClientProfile {
+	p.JA4Stable = retained(p.JA4Stable)
+	p.H2Fingerprint = retained(p.H2Fingerprint)
+	p.BrowserFamily = retained(p.BrowserFamily)
+	p.OSFamily = retained(p.OSFamily)
+	p.OSMajor = retained(p.OSMajor)
+	p.PrimaryLang = retained(p.PrimaryLang)
+	p.CHPlatform = retained(p.CHPlatform)
+	return p
+}
+
 // EntityResolver disambiguates visitors into distinct entities with two mechanisms:
 //  1. Strong-ID anchoring with real-time cross-stack drift/hijack detection.
 //  2. Cookieless soft-entity clustering per IP bucket using compatibility matching over
@@ -398,6 +424,7 @@ func (er *EntityResolver) Resolve(owner, ip string, sharedIP bool, strongID stri
 	if now.IsZero() {
 		now = time.Now()
 	}
+	profile = profile.retained()
 
 	er.mu.Lock()
 	defer er.mu.Unlock()
@@ -409,7 +436,7 @@ func (er *EntityResolver) Resolve(owner, ip string, sharedIP bool, strongID stri
 }
 
 func (er *EntityResolver) resolveStrongLocked(owner, strongID string, profile ClientProfile, now time.Time) ResolvedEntity {
-	key := owner + "\x00" + strongID
+	key := retained(owner + "\x00" + strongID)
 	res := ResolvedEntity{
 		EntityKey: "strong:" + strongID,
 		Anchor:    AnchorStrong,
@@ -443,7 +470,8 @@ func (er *EntityResolver) storeStrongLocked(key string, base *strongBaseline, no
 // resolveStrongShared resolves a strong identity against the baseline kept in store. The local
 // baseline follows the shared one, and stands in for it when store has no usable record.
 func (er *EntityResolver) resolveStrongShared(ctx context.Context, store IdentityBaselineStore, owner, strongID string, profile ClientProfile, now time.Time) (ResolvedEntity, error) {
-	key := owner + "\x00" + strongID
+	key := retained(owner + "\x00" + strongID)
+	profile = profile.retained()
 	initial := strongBaseline{profile: profile}
 	er.mu.Lock()
 	if base, ok := er.strong[key]; ok && now.Sub(base.lastSeen) <= er.cfg.Window {
@@ -457,7 +485,7 @@ func (er *EntityResolver) resolveStrongShared(ctx context.Context, store Identit
 		next = initial
 		var rec baselineRecord
 		if json.Unmarshal(prev, &rec) == nil && rec.Version == baselineRecordVersion {
-			next = strongBaseline{profile: rec.Profile, driftHits: rec.DriftHits}
+			next = strongBaseline{profile: rec.Profile.retained(), driftHits: rec.DriftHits}
 		}
 		reason = next.observe(profile, er.cfg.DriftConfirmHits)
 		// Strings and integers always marshal.
@@ -482,7 +510,7 @@ func (er *EntityResolver) resolveStrongShared(ctx context.Context, store Identit
 }
 
 func (er *EntityResolver) resolveSoftLocked(owner, ip string, sharedIP bool, profile ClientProfile, now time.Time) ResolvedEntity {
-	bucketKey := owner + "\x00" + ip
+	bucketKey := retained(owner + "\x00" + ip)
 	bucket, ok := er.buckets[bucketKey]
 	if !ok || now.Sub(bucket.lastSeen) > er.cfg.Window {
 		if len(er.buckets) >= er.cfg.MaxBuckets {

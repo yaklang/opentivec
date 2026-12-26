@@ -2,6 +2,7 @@ package opentivec_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -120,5 +121,82 @@ func TestTwinCredentialFollowsReplacementBan(t *testing.T) {
 	now = now.Add(4 * time.Hour)
 	if dec := evaluate(); !dec.Allowed || dec.DeviceID != first.DeviceID {
 		t.Fatalf("replacement ban outlived its TTL: %+v", dec)
+	}
+}
+
+// twinCheckStore fails CheckTwin while failing is set.
+type twinCheckStore struct {
+	opentivec.Store
+	failing bool
+}
+
+var errTwinCheck = errors.New("twin lookup unavailable")
+
+func (s *twinCheckStore) CheckTwin(ctx context.Context, owner, deviceDigest, tokenDigest string, issued, now time.Time) (bool, error) {
+	if s.failing {
+		return false, errTwinCheck
+	}
+	return s.Store.CheckTwin(ctx, owner, deviceDigest, tokenDigest, issued, now)
+}
+
+func TestFailedTwinCheckIsNotTreatedAsNoTwin(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	st := &twinCheckStore{Store: memory.New()}
+	eng := newHardeningEngine(t, st, &now, nil)
+	_, twin, _ := twinCredentials(t, eng, &now)
+
+	st.failing = true
+	rec := httptest.NewRecorder()
+	dec, err := eng.Evaluate(rec, hardeningRequest("", twin))
+	if !errors.Is(err, errTwinCheck) {
+		t.Errorf("Evaluate error = %v, want %v", err, errTwinCheck)
+	}
+	if dec.Trust.Level == opentivec.TrustLow || dec.Trust.Level == opentivec.TrustHigh || deviceCookie(rec) != nil {
+		t.Errorf("credential trusted without a twin check: %+v", dec)
+	}
+	for name, tc := range map[string]struct {
+		cookie  *http.Cookie
+		restore string
+	}{
+		"cookie":  {cookie: twin},
+		"restore": {restore: twin.Value},
+	} {
+		rec := httptest.NewRecorder()
+		token, claims, source := eng.EnsureDeviceClaims(rec, hardeningRequest("", tc.cookie), tc.restore, nil)
+		if token != "" || claims.DeviceID != "" || source != opentivec.SourceRecoverDenied || deviceCookie(rec) != nil {
+			t.Errorf("%s: source=%q claims=%+v, want no identity", name, source, claims)
+		}
+	}
+
+	st.failing = false
+	if dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", twin)); err != nil || !dec.TwinSplit {
+		t.Fatalf("after the store recovered: twinSplit=%v err=%v", dec.TwinSplit, err)
+	}
+}
+
+func TestBansHoldWhenTwinCheckFails(t *testing.T) {
+	for _, banned := range []string{"original", "replacement"} {
+		t.Run(banned, func(t *testing.T) {
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			st := &twinCheckStore{Store: memory.New()}
+			eng := newHardeningEngine(t, st, &now, nil)
+			_, twin, deviceID := twinCredentials(t, eng, &now)
+			if banned == "replacement" {
+				dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", twin))
+				if err != nil || !dec.TwinSplit {
+					t.Fatalf("split: twinSplit=%v err=%v", dec.TwinSplit, err)
+				}
+				deviceID = dec.DeviceID
+			}
+			if _, err := eng.BanIdentifiers(t.Context(), opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(deviceID)}, false, false, time.Hour); err != nil {
+				t.Fatal(err)
+			}
+
+			st.failing = true
+			dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", twin))
+			if err != nil || dec.Allowed || len(dec.Hits) != 1 || dec.Trust.Level != opentivec.TrustNone {
+				t.Fatalf("ban not applied: allowed=%v hits=%d trust=%+v err=%v", dec.Allowed, len(dec.Hits), dec.Trust, err)
+			}
+		})
 	}
 }
