@@ -569,7 +569,7 @@ func (l *Learner) externalFeedbackLossesLocked(now time.Time) []telemetry.TimeRa
 	merged.restore(l.persistedLosses.export())
 	if l.channelSink != nil {
 		csStats := l.channelSink.Stats()
-		for _, sp := range csStats.FeedbackLosses {
+		for _, sp := range csStats.RiskFeedbackLosses {
 			merged.record(sp)
 		}
 	}
@@ -580,6 +580,11 @@ func (l *Learner) allFeedbackLossesLocked(now time.Time) []telemetry.TimeRange {
 	l.stats.UntrackedRiskEvents += l.window.drainDecisionDrops()
 	var merged lossTracker
 	merged.restore(l.externalFeedbackLossesLocked(now))
+	if l.channelSink != nil {
+		for _, sp := range l.channelSink.Stats().FeedbackLosses {
+			merged.record(sp)
+		}
+	}
 	for _, sp := range l.window.allOverflowLosses(now) {
 		merged.record(sp)
 	}
