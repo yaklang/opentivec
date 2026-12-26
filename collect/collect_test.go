@@ -113,4 +113,12 @@ func TestParseReportStandalone(t *testing.T) {
 	if _, c, _ := ParseReport(r400, prof, "s", nil); c != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", c)
 	}
+	rNil, err := http.NewRequest(http.MethodPost, "https://example.com/otv/report", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rNil.Header.Set("Content-Type", "application/json")
+	if _, c, err := ParseReport(rNil, prof, "s", nil); c != http.StatusBadRequest || err == nil {
+		t.Fatalf("nil body: expected 400 and an error, got %d, err=%v", c, err)
+	}
 }
