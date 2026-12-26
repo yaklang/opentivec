@@ -629,6 +629,23 @@ test("collector.js collects window.__otv_probes, hashes to 8 hex chars, and isol
   }
 });
 
+const pending = () => new Promise(() => {});
+for (const [code, hang] of [
+  ["au", (sandbox) => { sandbox.OfflineAudioContext.prototype.startRendering = pending; }],
+  ["sq", (sandbox) => { sandbox.navigator.storage.estimate = pending; }],
+  ["x1", (sandbox) => { sandbox.__otv_probes = { x1: pending, x2: () => "value" }; }],
+]) {
+  test(`collector.js reports the other features when ${code} never settles`, async () => {
+    const env = createMockEnv({ customProbes: { x2: () => "value" }, webdriver: true });
+    hang(env.sandbox);
+    env.sandbox.setTimeout = (fn, ms) => setTimeout(fn, ms / 100);
+    await runInEnv(source, env);
+    assert.deepEqual(env.posts.map((p) => p.body.type), ["finger", "abnormal"]);
+    const codes = env.posts[0].body.data.f.split(",").map((pair) => pair.split(":")[0]);
+    assert.deepEqual(codes.sort(), [...EXPECTED_FEATURES, "x2"].filter((c) => c !== code).sort());
+  });
+}
+
 test("collector.js reports proto_tamper when native APIs are replaced, and stays silent when native", async () => {
   const nativeFn = (() => {}).bind();
 
