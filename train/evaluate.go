@@ -6,8 +6,8 @@ import (
 )
 
 // EvalMetrics summarizes pairwise matching accuracy on positive and hard-negative samples.
-// HardNegativeFPR and BalancedAccuracy weigh hard negatives by PairSample.Weight, while
-// HardNegativeCorrect and HardNegativeTotal count them.
+// PositiveRecall, HardNegativeFPR and BalancedAccuracy weigh samples by PairSample.Weight,
+// while the Correct and Total fields count them.
 type EvalMetrics struct {
 	PositiveRecall      float64 `json:"positive_recall"`
 	HardNegativeFPR     float64 `json:"hard_negative_fpr"`
@@ -33,13 +33,16 @@ func EvaluateMatcher(ds *Dataset, m fingerprint.Matcher) EvalMetrics {
 	if ds == nil || m == nil {
 		return out
 	}
-	var correctWeight, totalWeight float64
+	var recalledWeight, positiveWeight, correctWeight, totalWeight float64
 	for _, s := range ds.Samples {
 		switch s.Kind {
 		case PairWeakPositive:
+			w := positiveOr(s.Weight, 1.0)
 			out.PositiveTotal++
+			positiveWeight += w
 			if m.Same(s.A, s.B) {
 				out.PositiveCorrect++
+				recalledWeight += w
 			}
 		case PairHardNegative:
 			w := positiveOr(s.Weight, 1.0)
@@ -52,7 +55,7 @@ func EvaluateMatcher(ds *Dataset, m fingerprint.Matcher) EvalMetrics {
 		}
 	}
 	if out.PositiveTotal > 0 {
-		out.PositiveRecall = float64(out.PositiveCorrect) / float64(out.PositiveTotal)
+		out.PositiveRecall = recalledWeight / positiveWeight
 	}
 	var tnr float64
 	if out.HardNegativeTotal > 0 {
@@ -65,6 +68,18 @@ func EvaluateMatcher(ds *Dataset, m fingerprint.Matcher) EvalMetrics {
 		out.BalancedAccuracy = out.PositiveRecall
 	}
 	return out
+}
+
+// sufficientPositives reports whether the weak positives of ds weigh at least minPositives, so
+// repeated observations of one device count only up to its weight cap.
+func sufficientPositives(ds *Dataset, minPositives int) bool {
+	var total float64
+	for _, s := range ds.Samples {
+		if s.Kind == PairWeakPositive {
+			total += positiveOr(s.Weight, 1.0)
+		}
+	}
+	return total+1e-9 >= float64(minPositives)
 }
 
 // hardNegativeDevices counts the devices that contributed hard negatives, so repeated
@@ -81,7 +96,8 @@ func hardNegativeDevices(ds *Dataset) int {
 
 // EvaluateMatcherGate compares a learned candidate matcher against the calibrated profile-threshold
 // baseline and rejects learned parameters when evidence is sparse or regresses on hard negatives.
-// minHardNegatives is the number of distinct devices with hard negatives.
+// minPositives is the total PairSample.Weight of weak positives, which is their number unless
+// weights are capped. minHardNegatives is the number of distinct devices with hard negatives.
 func EvaluateMatcherGate(
 	ds *Dataset,
 	candidate *infer.Matcher,
@@ -96,7 +112,7 @@ func EvaluateMatcherGate(
 		candMetrics = EvaluateMatcher(ds, candidate)
 	}
 
-	if ds == nil || ds.WeakPositives < minPositives {
+	if ds == nil || !sufficientPositives(ds, minPositives) {
 		return GateVerdict{
 			Admitted:  false,
 			Reason:    "insufficient_positives",

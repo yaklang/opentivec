@@ -32,7 +32,7 @@ type MatcherTrainConfig struct {
 	L2                float64
 	Threshold         float64
 	ChurnThreshold    float64
-	MinPositives      int
+	MinPositives      int // Total weight of weak positives.
 	MinHardNegatives  int // Distinct devices with hard negatives.
 	MinPositiveRecall float64
 	MinWeightSamples  int
@@ -119,7 +119,7 @@ func TrainMatcher(ds *Dataset, cfg MatcherTrainConfig) (*MatcherTrainReport, err
 		AmbiguousRecovers: ds.AmbiguousRecovers,
 	}
 
-	if ds.WeakPositives < minPos || hardNegativeDevices(ds) < minHardNeg {
+	if !sufficientPositives(ds, minPos) || hardNegativeDevices(ds) < minHardNeg {
 		report.Gate = EvaluateMatcherGate(ds, nil, baselineMatcher, minPos, minHardNeg, minRecall)
 		return report, nil
 	}

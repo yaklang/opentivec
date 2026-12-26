@@ -75,9 +75,9 @@ type Config struct {
 	ValidationRatio          float64
 	SplitSeed                uint64
 
-	MinTrainPositives     int
+	MinTrainPositives     int // Total weight of weak positives.
 	MinTrainHardNegatives int // Distinct devices with hard negatives.
-	MinValPositives       int
+	MinValPositives       int // Total weight of weak positives.
 	MinValHardNegatives   int // Distinct devices with hard negatives.
 	MinPositiveRecall     float64
 	MinWeightSamples      int
