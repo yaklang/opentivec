@@ -1129,7 +1129,8 @@ func (e *Engine) sharedNetworkReason(ctx context.Context, r *http.Request, owner
 		}
 	}
 	ipDigest := IdentityDigest(e.secret, KindIP, ClientNetwork(ip))
-	if busy, err := e.store.IsBusyEgress(ctx, owner, ipDigest, now); err == nil && busy {
+	// An unknown state counts as busy, so that a failed lookup cannot expose established devices to IP bans.
+	if busy, err := e.store.IsBusyEgress(ctx, owner, ipDigest, now); err != nil || busy {
 		return SharedReasonBusyEgress
 	}
 	return ""
@@ -1140,7 +1141,11 @@ func (e *Engine) spareEstablishedDevices(busyEgress bool, deviceID string, issue
 		return hits
 	}
 	return slices.DeleteFunc(slices.Clone(hits), func(hit Hit) bool {
-		return hit.MatchedKind == KindIP && issued.Before(hit.Created)
+		since := hit.Since
+		if since.IsZero() {
+			since = hit.Created
+		}
+		return hit.MatchedKind == KindIP && issued.Before(since)
 	})
 }
 

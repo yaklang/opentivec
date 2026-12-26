@@ -42,6 +42,7 @@ var (
 
 type pointerEntry struct {
 	entityID  string
+	since     time.Time // Start of the identifier's current ban, under any entity.
 	expiresAt time.Time
 }
 
@@ -213,11 +214,13 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 	nowMs := now.UnixMilli()
 	for i := range localIDs {
 		localIDs[i].TTLMs = scaleTTL(localIDs[i].TTLMs, level)
+		since := s.bannedSinceLocked(scope, localIDs[i], now)
 		left, others := s.takeOverLocked(scope, localIDs[i], entityID, now)
 		localIDs[i].TTLMs = max(localIDs[i].TTLMs, left.Milliseconds())
 		owners = addOwners(owners, others)
 		s.pointers[ptrKey(scope, localIDs[i])] = pointerEntry{
 			entityID:  entityID,
+			since:     since,
 			expiresAt: time.UnixMilli(nowMs + localIDs[i].TTLMs),
 		}
 		expiresMs = max(expiresMs, nowMs+localIDs[i].TTLMs)
@@ -265,6 +268,14 @@ func (s *Store) activeBanLocked(scope string, id opentivec.Identifier, now time.
 		return nil, 0
 	}
 	return ent, ptr.expiresAt.Sub(now)
+}
+
+// bannedSinceLocked returns when id's active ban began, or now if it has none.
+func (s *Store) bannedSinceLocked(scope string, id opentivec.Identifier, now time.Time) time.Time {
+	if ent, _ := s.activeBanLocked(scope, id, now); ent != nil {
+		return s.pointers[ptrKey(scope, id)].since
+	}
+	return time.UnixMilli(now.UnixMilli())
 }
 
 // takeOverLocked prepares id to point to entityID. If id is banned under another entity, it is
@@ -345,6 +356,9 @@ func (s *Store) LookupBans(_ context.Context, host, tenant string, ids []opentiv
 			if idx, exists := seen[ent.ID]; exists {
 				if kindRank(id.Kind) < kindRank(hits[idx].MatchedKind) {
 					hits[idx].MatchedKind = id.Kind
+					hits[idx].Since = ptr.since
+				} else if id.Kind == hits[idx].MatchedKind && ptr.since.Before(hits[idx].Since) {
+					hits[idx].Since = ptr.since
 				}
 				continue
 			}
@@ -355,6 +369,7 @@ func (s *Store) LookupBans(_ context.Context, host, tenant string, ids []opentiv
 				Left:        ent.ExpiresAt.Sub(now),
 				Created:     ent.CreatedAt,
 				MatchedKind: id.Kind,
+				Since:       ptr.since,
 			})
 		}
 	}
@@ -400,6 +415,7 @@ func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to open
 		if left <= 0 {
 			continue
 		}
+		since := s.bannedSinceLocked(scope, to, now)
 		toLeft, others := s.takeOverLocked(scope, to, ent.ID, now)
 		until := ptr.expiresAt
 		if toLeft > left {
@@ -415,6 +431,7 @@ func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to open
 		ent.Identifiers, _ = mergeIdentifiers(ent.Identifiers, []opentivec.Identifier{toCopy})
 		s.pointers[ptrKey(scope, toCopy)] = pointerEntry{
 			entityID:  ent.ID,
+			since:     since,
 			expiresAt: until,
 		}
 	}

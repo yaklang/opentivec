@@ -3128,3 +3128,132 @@ func TestSiteAndTenantStateIsSeparate(t *testing.T) {
 		})
 	}
 }
+
+func TestHitReportsStartOfIdentifierBan(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) { testHitReportsStartOfIdentifierBan(t, tagged) })
+	}
+}
+
+func testHitReportsStartOfIdentifierBan(t *testing.T, tagged bool) {
+	ctx := t.Context()
+	s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+	start := time.Unix(1_800_000_000, 0)
+	now := start
+	advance := func(d time.Duration) {
+		now = now.Add(d)
+		mr.FastForward(d)
+	}
+	const host = "example.com"
+	id := func(kind, digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: kind, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	device := id(opentivec.KindDevice, "a", 10*time.Hour)
+	ip := id(opentivec.KindIP, "ip", time.Hour)
+	put := func(ids ...opentivec.Identifier) {
+		t.Helper()
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(created, since time.Duration, ids ...opentivec.Identifier) {
+		t.Helper()
+		hits, _, err := s.LookupBans(ctx, host, "", ids, now)
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("hits=%+v err=%v", hits, err)
+		}
+		if !hits[0].Created.Equal(start.Add(created)) || !hits[0].Since.Equal(start.Add(since)) {
+			t.Errorf("created=%v since=%v, want %v and %v", hits[0].Created.Sub(start), hits[0].Since.Sub(start), created, since)
+		}
+	}
+
+	put(device)
+	check(0, 0, device)
+	advance(30 * time.Minute)
+	put(device, ip)
+	check(0, 30*time.Minute, ip)
+	check(0, 0, device, ip)
+
+	// Extending an active ban does not restart it.
+	advance(30 * time.Minute)
+	put(device, ip)
+	check(0, 30*time.Minute, ip)
+
+	// A ban that ran out does restart.
+	advance(2 * time.Hour)
+	put(device, ip)
+	check(0, 3*time.Hour, ip)
+
+	// Several identifiers of one kind count from the first of them.
+	advance(10 * time.Minute)
+	other := id(opentivec.KindIP, "other", time.Hour)
+	put(device, other)
+	check(0, 3*time.Hour+10*time.Minute, other)
+	check(0, 3*time.Hour, other, ip)
+
+	// Moving to another entity continues the ban.
+	second := id(opentivec.KindDevice, "b", 10*time.Hour)
+	put(second)
+	advance(10 * time.Minute)
+	put(second, ip)
+	check(3*time.Hour+10*time.Minute, 3*time.Hour, ip)
+
+	// An inherited ban starts when it is inherited.
+	heir := id(opentivec.KindDevice, "heir", 0)
+	for range 2 {
+		if err := s.InheritBan(ctx, host, "", second, heir, now); err != nil {
+			t.Fatal(err)
+		}
+		check(3*time.Hour+10*time.Minute, 3*time.Hour+20*time.Minute, heir)
+		advance(time.Minute)
+	}
+
+	// Identifiers of another kind do not affect the reported kind's start, even at equal strength.
+	third := id(opentivec.KindDevice, "c", 10*time.Hour)
+	customA := id("custom_a", "a", time.Hour)
+	customB := id("custom_b", "b", time.Hour)
+	created := now.Sub(start)
+	put(third)
+	advance(10 * time.Minute)
+	put(third, customB)
+	advance(10 * time.Minute)
+	put(third, customA)
+	check(created, created+20*time.Minute, customA, customB)
+	check(created, created+10*time.Minute, customB, customA)
+
+	pipeline, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{Host: host, IDs: []opentivec.Identifier{ip}, Now: now})
+	if err != nil || len(pipeline.Hits) != 1 || !pipeline.Hits[0].Since.Equal(start.Add(3*time.Hour)) {
+		t.Errorf("pipeline hits=%+v err=%v", pipeline.Hits, err)
+	}
+	pipeline, err = s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{Host: host, IDs: []opentivec.Identifier{customA, customB}, Now: now})
+	if err != nil || len(pipeline.Hits) != 1 || pipeline.Hits[0].MatchedKind != customA.Kind || !pipeline.Hits[0].Since.Equal(now) {
+		t.Errorf("pipeline hits=%+v err=%v, want the start of %s", pipeline.Hits, err, customA.Kind)
+	}
+}
+
+func TestHitOfEntityStoredWithoutIdentifierStarts(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t)
+	now := time.Unix(1_800_000_000, 0)
+	device := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "a", TTLMs: time.Hour.Milliseconds()}
+	ip := opentivec.Identifier{Kind: opentivec.KindIP, Digest: "ip", TTLMs: time.Hour.Milliseconds()}
+	entity, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com"}, []opentivec.Identifier{device}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(time.Minute)
+	if _, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com"}, []opentivec.Identifier{device, ip}, later); err != nil {
+		t.Fatal(err)
+	}
+	mr.HDel(s.EntityKey(entity), "since")
+
+	for range 2 {
+		hits, _, err := s.LookupBans(ctx, "example.com", "", []opentivec.Identifier{ip}, later)
+		if err != nil || len(hits) != 1 || !hits[0].Since.Equal(now) {
+			t.Fatalf("hits=%+v err=%v, want the start of the entity", hits, err)
+		}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com"}, []opentivec.Identifier{ip}, later); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
