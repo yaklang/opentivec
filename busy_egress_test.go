@@ -123,3 +123,38 @@ func TestSparingUsesStartOfIPBan(t *testing.T) {
 		}
 	}
 }
+
+func TestBusyEgressStaysActiveWithShortWindow(t *testing.T) {
+	for _, window := range []time.Duration{10 * time.Minute, time.Hour, 24 * time.Hour} {
+		t.Run(window.String(), func(t *testing.T) {
+			start := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			now := start
+			eng, err := opentivec.NewEngine(opentivec.Config{
+				Secret:              "hardening-secret",
+				Store:               memory.New(),
+				BusyEgressThreshold: 2,
+				BusyEgressWindow:    window,
+				Now:                 func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cookies := []*http.Cookie{
+				issuedDeviceCookie(t, opentivec.NewDeviceID(), start.Add(-2*time.Hour)),
+				issuedDeviceCookie(t, opentivec.NewDeviceID(), start.Add(-2*time.Hour)),
+			}
+			step := window / 5
+			for ; now.Before(start.Add(3 * window)); now = now.Add(step) {
+				for _, cookie := range cookies {
+					dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", cookie))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if now.After(start) && !dec.BusyEgress {
+						t.Fatalf("address with two active devices is not a busy egress after %v", now.Sub(start))
+					}
+				}
+			}
+		})
+	}
+}

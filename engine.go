@@ -38,6 +38,7 @@ const (
 	defaultBusyEgressDeviceAge = time.Hour
 	defaultChurnLimit          = 3
 
+	// Shorter busy egress windows use a shorter one, see recordBusyEgress.
 	egressDedupWindow = time.Hour
 	// linkDedupWindow must not exceed the time stores keep a release mark. Otherwise a link
 	// cached before a lift on another replica could outlive the mark that invalidates it.
@@ -1555,7 +1556,8 @@ func (e *Engine) recordBusyEgress(ctx context.Context, owner, deviceDigest, ipDi
 		return
 	}
 	if _, err := e.store.RecordEgressDevice(ctx, owner, ipDigest, deviceDigest, e.busyEgressWindow, e.busyEgressThreshold, now); err == nil {
-		e.egressCache.set(key, now, egressDedupWindow)
+		// Renewing halfway through the window keeps the egress busy while its devices stay active.
+		e.egressCache.set(key, now, min(egressDedupWindow, e.busyEgressWindow/2))
 	}
 }
 
