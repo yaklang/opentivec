@@ -49,6 +49,11 @@
       return Array.from(new Uint8Array(bytes), (item) => (item + 256).toString(16).slice(1)).join("");
     }
 
+    // Resolves to undefined when a probe has not settled in time, so it cannot hold up the report.
+    function settle(probe) {
+      return Promise.race([probe, new Promise((resolve) => setTimeout(resolve, 2000))]);
+    }
+
     async function canvasFingerprint() {
       const canvas = document.createElement("canvas");
       canvas.width = 240;
@@ -76,7 +81,8 @@
         oscillator.connect(compressor);
         compressor.connect(context.destination);
         oscillator.start(0);
-        const buffer = await context.startRendering();
+        const buffer = await settle(context.startRendering());
+        if (!buffer) return "";
         return digest(Array.from(buffer.getChannelData(0).slice(4000, 4096)).join(","));
       } catch (_) {
         return "";
@@ -215,7 +221,7 @@
       try {
         const estimate =
           navigator.storage && navigator.storage.estimate
-            ? await navigator.storage.estimate()
+            ? await settle(navigator.storage.estimate())
             : null;
         if (estimate && estimate.quota) {
           probes.sq = () => Math.round(Math.log2(estimate.quota));
@@ -244,7 +250,7 @@
               continue;
             }
             try {
-              const value = await probe();
+              const value = await settle(probe());
               if (value === undefined || value === null || value === "") continue;
               out.push(`${code}:${(await digest(String(value))).slice(0, 8)}`);
             } catch (_) {}
@@ -463,7 +469,7 @@
           open.onsuccess = guard(() => {
             const db = open.result;
             const tx = db.transaction(IDB_STORE, mode);
-            const request = work(tx.objectStore(IDB_STORE));
+            const request = work(tx.objectStore(IDB_STORE), settled);
             tx.oncomplete = () => {
               try {
                 db.close();
@@ -507,9 +513,11 @@
         } catch (_) {}
       }
       const stored = readLocal() === token;
-      await idb("readwrite", (store) => {
+      await idb("readwrite", (store, late) => {
         // Without a lock, an overlapping run may have changed localStorage since.
         const latest = stored ? readLocal() : token;
+        // After the timeout the lock is released, so only a token still in localStorage is current.
+        if (late && !(stored && latest)) return undefined;
         return latest ? store.put(latest, IDB_RECORD_KEY) : store.delete(IDB_RECORD_KEY);
       });
     }

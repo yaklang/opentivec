@@ -47,7 +47,7 @@ type RequestObservation struct {
 	TLSMismatchReason    string   `json:"tls_mismatch_reason,omitempty"`
 }
 
-// IsEmpty reports whether the observation holds no request, transport, or UA data.
+// IsEmpty reports whether the observation holds no request, transport, UA, or mismatch data.
 func (o RequestObservation) IsEmpty() bool {
 	return o.HTTP.Method == "" &&
 		o.HTTP.Proto == "" &&
@@ -56,10 +56,27 @@ func (o RequestObservation) IsEmpty() bool {
 		len(o.HTTP.HeaderNames) == 0 &&
 		len(o.HTTP.HeaderOrder) == 0 &&
 		o.HTTP.UserAgent == "" &&
+		o.HTTP.Accept == "" &&
+		o.HTTP.AcceptLanguage == "" &&
+		o.HTTP.AcceptEncoding == "" &&
+		o.HTTP.SecCHUA == "" &&
+		o.HTTP.SecCHUAPlatform == "" &&
+		o.HTTP.SecCHUAMobile == "" &&
+		o.HTTP.SecFetchSite == "" &&
+		o.HTTP.SecFetchMode == "" &&
+		o.HTTP.SecFetchDest == "" &&
+		o.HTTP.SecFetchUser == "" &&
+		o.HTTP.XRequestedWith == "" &&
+		!o.HTTP.UpgradeInsecureRequests &&
+		!o.HTTP.HasCookie &&
+		!o.HTTP.HasReferer &&
+		!o.HTTP.HasOrigin &&
 		o.UA.Raw == "" &&
 		o.JA4 == "" &&
 		o.H2 == "" &&
-		(o.TCP == nil || !o.TCP.HasData())
+		(o.TCP == nil || !o.TCP.HasData()) &&
+		!o.HeaderMismatch &&
+		!o.TLSMismatch
 }
 
 // RequestOption attaches optional L4/TLS/header-order context during ObserveRequest.

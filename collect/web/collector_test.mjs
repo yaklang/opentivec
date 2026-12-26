@@ -445,7 +445,7 @@ test("collector.js restores the latest token after a failed localStorage write",
 });
 
 // Runs the collector twice at once; the first run's IndexedDB write lands after the second's.
-async function runOverlapping(env, tokens) {
+async function runOverlapping(env, tokens, delays = [30, 0]) {
   const responses = [...tokens];
   env.sandbox.fetch = async () => {
     const d = responses.shift();
@@ -453,7 +453,6 @@ async function runOverlapping(env, tokens) {
   };
   // Browsers round the clock, so both runs may see the same time.
   env.sandbox.performance = { timeOrigin: Date.now(), now: () => 5 };
-  const delays = [30, 0];
   const { indexedDB } = env.sandbox;
   env.sandbox.indexedDB = {
     open(...args) {
@@ -573,6 +572,26 @@ test("collector.js still stores both copies when the lock is never granted", asy
   assert.equal(env.idbStores.get("k").get("d"), "new_token");
 });
 
+// The first run's IndexedDB opens only after its (shortened) timeout released the lock.
+for (const tokens of [["first_token", "second_token"], ["", "second_token"]]) {
+  test(`collector.js keeps the newer token when an older write is late: ${JSON.stringify(tokens)}`, async () => {
+    const env = createMockEnv({ initialLocalStorage: { _otv_k: "old_token" } });
+    failLocalWrites(env);
+    env.sandbox.setTimeout = (fn, ms) => setTimeout(fn, ms / 50);
+    await runOverlapping(env, tokens, [50, 0]);
+    assert.equal(env.localMap.has("_otv_k"), false);
+    assert.equal(env.idbStores.get("k").get("d"), "second_token");
+  });
+}
+
+test("collector.js completes a late IndexedDB write from localStorage", async () => {
+  const env = createMockEnv({ initialLocalStorage: { _otv_k: "old_token" } });
+  env.sandbox.setTimeout = (fn, ms) => setTimeout(fn, ms / 50);
+  await runOverlapping(env, ["first_token", "second_token"], [0, 50]);
+  assert.equal(env.localMap.get("_otv_k"), "second_token");
+  assert.equal(env.idbStores.get("k").get("d"), "second_token");
+});
+
 test("collector.js reports canvas_noise and env_mismatch abnormal signals", async () => {
   const env = await runCollector(source, {
     canvasNoise: true,
@@ -628,6 +647,23 @@ test("collector.js collects window.__otv_probes, hashes to 8 hex chars, and isol
     assert.match(map.get(code), /^[0-9a-f]{8}$/, `missing built-in feature ${code}`);
   }
 });
+
+const pending = () => new Promise(() => {});
+for (const [code, hang] of [
+  ["au", (sandbox) => { sandbox.OfflineAudioContext.prototype.startRendering = pending; }],
+  ["sq", (sandbox) => { sandbox.navigator.storage.estimate = pending; }],
+  ["x1", (sandbox) => { sandbox.__otv_probes = { x1: pending, x2: () => "value" }; }],
+]) {
+  test(`collector.js reports the other features when ${code} never settles`, async () => {
+    const env = createMockEnv({ customProbes: { x2: () => "value" }, webdriver: true });
+    hang(env.sandbox);
+    env.sandbox.setTimeout = (fn, ms) => setTimeout(fn, ms / 100);
+    await runInEnv(source, env);
+    assert.deepEqual(env.posts.map((p) => p.body.type), ["finger", "abnormal"]);
+    const codes = env.posts[0].body.data.f.split(",").map((pair) => pair.split(":")[0]);
+    assert.deepEqual(codes.sort(), [...EXPECTED_FEATURES, "x2"].filter((c) => c !== code).sort());
+  });
+}
 
 test("collector.js reports proto_tamper when native APIs are replaced, and stays silent when native", async () => {
   const nativeFn = (() => {}).bind();
