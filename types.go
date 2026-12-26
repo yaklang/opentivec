@@ -93,6 +93,9 @@ type Hit struct {
 	Left        time.Duration `json:"left"`
 	Created     time.Time     `json:"created"`
 	MatchedKind string        `json:"matched_kind,omitempty"`
+	// Since is when the matched identifier's own ban began, which can be later than Created if
+	// it joined an existing entity. Stores that do not track it leave it zero.
+	Since time.Time `json:"since,omitzero"`
 }
 
 // RecoverMatch is a known device matched by fingerprint recovery.

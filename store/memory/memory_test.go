@@ -1453,3 +1453,74 @@ func TestSiteAndTenantStateIsSeparate(t *testing.T) {
 		t.Errorf("PutBan with an active grace key: id=%q err=%v, want it suppressed", entity, err)
 	}
 }
+
+func TestHitReportsStartOfIdentifierBan(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	start := time.Unix(1_800_000_000, 0)
+	now := start
+	advance := func(d time.Duration) { now = now.Add(d) }
+	const host = "example.com"
+	id := func(kind, digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: kind, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	device := id(opentivec.KindDevice, "a", 10*time.Hour)
+	ip := id(opentivec.KindIP, "ip", time.Hour)
+	put := func(ids ...opentivec.Identifier) {
+		t.Helper()
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(created, since time.Duration, ids ...opentivec.Identifier) {
+		t.Helper()
+		hits, _, err := s.LookupBans(ctx, host, "", ids, now)
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("hits=%+v err=%v", hits, err)
+		}
+		if !hits[0].Created.Equal(start.Add(created)) || !hits[0].Since.Equal(start.Add(since)) {
+			t.Errorf("created=%v since=%v, want %v and %v", hits[0].Created.Sub(start), hits[0].Since.Sub(start), created, since)
+		}
+	}
+
+	put(device)
+	check(0, 0, device)
+	advance(30 * time.Minute)
+	put(device, ip)
+	check(0, 30*time.Minute, ip)
+	check(0, 0, device, ip)
+
+	// Extending an active ban does not restart it.
+	advance(30 * time.Minute)
+	put(device, ip)
+	check(0, 30*time.Minute, ip)
+
+	// A ban that ran out does restart.
+	advance(2 * time.Hour)
+	put(device, ip)
+	check(0, 3*time.Hour, ip)
+
+	// Several identifiers of one kind count from the first of them.
+	advance(10 * time.Minute)
+	other := id(opentivec.KindIP, "other", time.Hour)
+	put(device, other)
+	check(0, 3*time.Hour+10*time.Minute, other)
+	check(0, 3*time.Hour, other, ip)
+
+	// Moving to another entity continues the ban.
+	second := id(opentivec.KindDevice, "b", 10*time.Hour)
+	put(second)
+	advance(10 * time.Minute)
+	put(second, ip)
+	check(3*time.Hour+10*time.Minute, 3*time.Hour, ip)
+
+	// An inherited ban starts when it is inherited.
+	heir := id(opentivec.KindDevice, "heir", 0)
+	for range 2 {
+		if err := s.InheritBan(ctx, host, "", second, heir, now); err != nil {
+			t.Fatal(err)
+		}
+		check(3*time.Hour+10*time.Minute, 3*time.Hour+20*time.Minute, heir)
+		advance(time.Minute)
+	}
+}

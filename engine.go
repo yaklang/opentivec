@@ -1141,7 +1141,11 @@ func (e *Engine) spareEstablishedDevices(busyEgress bool, deviceID string, issue
 		return hits
 	}
 	return slices.DeleteFunc(slices.Clone(hits), func(hit Hit) bool {
-		return hit.MatchedKind == KindIP && issued.Before(hit.Created)
+		since := hit.Since
+		if since.IsZero() {
+			since = hit.Created
+		}
+		return hit.MatchedKind == KindIP && issued.Before(since)
 	})
 }
 

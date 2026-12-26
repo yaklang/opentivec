@@ -376,6 +376,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	var known []opentivec.Identifier
 	var recorded, owners []string
 	createdMs, expiresMs, level := nowMs, int64(0), 1
+	since := make(map[string]int64)
 	if entity != "" {
 		if err := json.Unmarshal([]byte(fields["ids"]), &known); err != nil {
 			return "", "", err
@@ -385,6 +386,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 		}
 		owners = addOwners(recorded, []string{owner})
 		createdMs, _ = strconv.ParseInt(fields["created_ms"], 10, 64)
+		maps.Copy(since, active[entity].since)
 		expiresMs = nowMs + active[entity].leftMs
 		level, _ = strconv.Atoi(fields["level"])
 		if ban.Reason == "" {
@@ -424,6 +426,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 		localIDs[i].TTLMs = scaleTTL(localIDs[i].TTLMs, level)
 		source, _ := pointed[i].(string)
 		current := active[source]
+		setSince(since, localIDs[i], current.bannedSince(localIDs[i], nowMs), createdMs)
 		localIDs[i].TTLMs = max(localIDs[i].TTLMs, current.pointerLeftMs(lasts[i]))
 		limits[i] = max(lasts[i], time.Duration(localIDs[i].TTLMs)*time.Millisecond)
 		if current.leftMs > 0 && source != target {
@@ -457,6 +460,10 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 		if len(owners) > len(recorded) {
 			encoded, _ := json.Marshal(owners)
 			pipe.HSet(ctx, s.entityKey(entity), "owners", string(encoded))
+		}
+		if !maps.Equal(since, active[target].since) {
+			encoded, _ := json.Marshal(since)
+			pipe.HSet(ctx, s.entityKey(entity), "since", string(encoded))
 		}
 		pipe.PExpire(ctx, s.entityKey(entity), entityTTL)
 	}
@@ -493,6 +500,50 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 type activeBan struct {
 	fields map[string]string
 	leftMs int64
+	since  map[string]int64
+}
+
+// bannedSince returns when id's ban through b began, or nowMs if b is inactive.
+func (b activeBan) bannedSince(id opentivec.Identifier, nowMs int64) int64 {
+	if b.leftMs <= 0 {
+		return nowMs
+	}
+	return earliestSince(b.fields, b.since, id)
+}
+
+// entitySince decodes when identifiers of an entity were banned, in Unix milliseconds. The
+// "since" field lists only those whose ban did not begin with the entity.
+func entitySince(fields map[string]string) (map[string]int64, error) {
+	raw := fields["since"]
+	if raw == "" {
+		return nil, nil
+	}
+	var since map[string]int64
+	err := json.Unmarshal([]byte(raw), &since)
+	return since, err
+}
+
+func setSince(since map[string]int64, id opentivec.Identifier, ms, createdMs int64) {
+	key := id.Kind + ":" + id.Digest
+	if ms == createdMs {
+		delete(since, key)
+		return
+	}
+	since[key] = ms
+}
+
+// earliestSince returns when the first of ids was banned under the entity stored in fields.
+func earliestSince(fields map[string]string, since map[string]int64, ids ...opentivec.Identifier) int64 {
+	createdMs, _ := strconv.ParseInt(fields["created_ms"], 10, 64)
+	earliest := int64(math.MaxInt64)
+	for _, id := range ids {
+		ms, ok := since[id.Kind+":"+id.Digest]
+		if !ok {
+			ms = createdMs
+		}
+		earliest = min(earliest, ms)
+	}
+	return earliest
 }
 
 func (s *Store) readActiveBan(ctx context.Context, entity string, nowMs int64) (activeBan, error) {
@@ -504,7 +555,11 @@ func (s *Store) readActiveBan(ctx context.Context, entity string, nowMs int64) (
 	if expiresMs <= nowMs {
 		return activeBan{}, nil
 	}
-	return activeBan{fields, expiresMs - nowMs}, nil
+	since, err := entitySince(fields)
+	if err != nil {
+		return activeBan{}, err
+	}
+	return activeBan{fields, expiresMs - nowMs, since}, nil
 }
 
 // pointerLeftMs returns how long an identifier stays banned through a pointer that lasts for
@@ -980,7 +1035,7 @@ func (s *Store) LookupBans(ctx context.Context, host, tenant string, ids []opent
 		}
 	}
 
-	entities, matchedKinds, values, err := s.lookupPointers(ctx, scopes, ordered, marks...)
+	entities, matched, values, err := s.lookupPointers(ctx, scopes, ordered, marks...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1018,31 +1073,33 @@ func (s *Store) LookupBans(ctx context.Context, host, tenant string, ids []opent
 			continue
 		}
 		createdMs, _ := strconv.ParseInt(fields["created_ms"], 10, 64)
+		since, _ := entitySince(fields)
 		hits = append(hits, opentivec.Hit{
 			Entity:      entity,
 			Source:      fields["source"],
 			Left:        left,
 			Created:     time.UnixMilli(createdMs),
-			MatchedKind: matchedKinds[entity],
+			MatchedKind: matched[entity][0].Kind,
+			Since:       time.UnixMilli(earliestSince(fields, since, matched[entity]...)),
 		})
 	}
 	return hits, releasedMs, nil
 }
 
-func (s *Store) lookupPointers(ctx context.Context, scopes []string, ids []opentivec.Identifier, extra ...string) ([]string, map[string]string, []any, error) {
+func (s *Store) lookupPointers(ctx context.Context, scopes []string, ids []opentivec.Identifier, extra ...string) ([]string, map[string][]opentivec.Identifier, []any, error) {
 	keys := make([]string, 0, len(scopes)*len(ids)+len(extra))
-	kinds := make([]string, 0, len(scopes)*len(ids))
+	pointerIDs := make([]opentivec.Identifier, 0, len(scopes)*len(ids))
 	for _, scope := range scopes {
 		for _, id := range ids {
 			keys = append(keys, s.idKey(scope, id))
-			kinds = append(kinds, id.Kind)
+			pointerIDs = append(pointerIDs, id)
 		}
 	}
 	pointerCount := len(keys)
 	keys = append(keys, extra...)
 
 	if len(keys) == 0 {
-		return nil, map[string]string{}, nil, nil
+		return nil, nil, nil, nil
 	}
 	pipe := s.client.Pipeline()
 	cmds := make([]*goredis.StringCmd, len(keys))
@@ -1066,22 +1123,27 @@ func (s *Store) lookupPointers(ctx context.Context, scopes []string, ids []opent
 	}
 
 	var entities []string
-	matchedKind := make(map[string]string)
+	matched := make(map[string][]opentivec.Identifier)
 	for i, val := range values[:pointerCount] {
-		entity, ok := val.(string)
-		if !ok || entity == "" {
-			continue
+		if entity, ok := val.(string); ok && entity != "" {
+			entities = addMatch(entities, matched, entity, pointerIDs[i])
 		}
-		if prevKind, exists := matchedKind[entity]; exists {
-			if kindRank(kinds[i]) < kindRank(prevKind) {
-				matchedKind[entity] = kinds[i]
-			}
-			continue
-		}
-		entities = append(entities, entity)
-		matchedKind[entity] = kinds[i]
 	}
-	return entities, matchedKind, values[pointerCount:], nil
+	return entities, matched, values[pointerCount:], nil
+}
+
+// addMatch records that id references entity. matched keeps each entity's strongest identifiers.
+func addMatch(entities []string, matched map[string][]opentivec.Identifier, entity string, id opentivec.Identifier) []string {
+	known := matched[entity]
+	if len(known) == 0 {
+		entities = append(entities, entity)
+	} else if order := cmp.Compare(kindRank(id.Kind), kindRank(known[0].Kind)); order > 0 {
+		return entities
+	} else if order < 0 {
+		known = nil
+	}
+	matched[entity] = append(known, id)
+	return entities
 }
 
 // Flagged reports whether id is currently banned on the site/tenant or was banned within the last 7 days.
@@ -1184,6 +1246,14 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 		toCopy.Linked = true
 		merged, _ := mergeIdentifiers(known, []opentivec.Identifier{toCopy})
 		encoded, _ := json.Marshal(merged)
+		createdMs, _ := strconv.ParseInt(fields["created_ms"], 10, 64)
+		since := make(map[string]int64)
+		maps.Copy(since, ban.since)
+		sinceMs := nowMs
+		if source != "" {
+			sinceMs = current.bannedSince(to, nowMs)
+		}
+		setSince(since, to, sinceMs, createdMs)
 
 		limit := max(lasts[0], left)
 		if moving {
@@ -1206,6 +1276,10 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 			if len(owners) > len(recorded) {
 				encodedOwners, _ := json.Marshal(owners)
 				hash.HSet(ctx, s.entityKey(entity), "owners", string(encodedOwners))
+			}
+			if !maps.Equal(since, ban.since) {
+				encodedSince, _ := json.Marshal(since)
+				hash.HSet(ctx, s.entityKey(entity), "since", string(encodedSince))
 			}
 			if leftMs > ban.leftMs {
 				hash.HSet(ctx, s.entityKey(entity), "expires_ms", nowMs+leftMs)

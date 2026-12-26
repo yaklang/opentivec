@@ -83,3 +83,43 @@ func TestUnknownEgressStateSparesEstablishedDevices(t *testing.T) {
 		}
 	}
 }
+
+func TestSparingUsesStartOfIPBan(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	st := memory.New()
+	eng := newHardeningEngine(t, st, &now, nil)
+	ctx := t.Context()
+	bannedID := opentivec.NewDeviceID()
+	banned := issuedDeviceCookie(t, bannedID, now)
+	if _, err := eng.BanIdentifiers(ctx, opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(bannedID)}, false, false, 12*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(10 * time.Minute)
+	before := issuedDeviceCookie(t, opentivec.NewDeviceID(), now)
+	now = now.Add(2 * time.Hour)
+	markBusyEgress(t, st, now)
+	if _, err := eng.BanVisitor(ctx, hardeningRequest("", banned), "test", "abuse", 12*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Minute)
+	after := issuedDeviceCookie(t, opentivec.NewDeviceID(), now)
+	now = now.Add(2 * time.Hour)
+
+	for name, tc := range map[string]struct {
+		cookie *http.Cookie
+		want   bool
+	}{
+		"issued before the IP ban": {before, true},
+		"issued after the IP ban":  {after, false},
+		"banned device":            {banned, false},
+	} {
+		dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", tc.cookie))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec.Allowed != tc.want || !dec.BusyEgress {
+			t.Errorf("%s: allowed=%t busy=%t, want allowed=%t", name, dec.Allowed, dec.BusyEgress, tc.want)
+		}
+	}
+}

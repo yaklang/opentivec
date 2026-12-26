@@ -733,14 +733,14 @@ type pipelineQuotaCmds struct {
 }
 
 type ledgerPipelineCmds struct {
-	links       []goredis.Cmder
-	pointers    []*goredis.StringCmd
-	pointerKind []string
-	releases    []*goredis.StringCmd
-	profiles    map[string]*goredis.MapStringStringCmd
-	probations  map[string]*goredis.MapStringStringCmd
-	holds       map[string]*goredis.MapStringStringCmd
-	quotas      map[string]pipelineQuotaCmds
+	links      []goredis.Cmder
+	pointers   []*goredis.StringCmd
+	pointerIDs []opentivec.Identifier
+	releases   []*goredis.StringCmd
+	profiles   map[string]*goredis.MapStringStringCmd
+	probations map[string]*goredis.MapStringStringCmd
+	holds      map[string]*goredis.MapStringStringCmd
+	quotas     map[string]pipelineQuotaCmds
 }
 
 // EvalLookupLedgerPipeline executes link writes, ban pointer + release reads, and optional
@@ -775,7 +775,7 @@ func (s *Store) EvalLookupLedgerPipeline(ctx context.Context, req LedgerPipeline
 		return LedgerPipelineResult{}, err
 	}
 	res := LedgerPipelineResult{LinksOK: true}
-	entities, matchedKinds, releasedMs := decodeBanPointers(cmds)
+	entities, matched, releasedMs := decodeBanPointers(cmds)
 	res.ReleasedMs = releasedMs
 
 	if hasScoringPipelineErr(cmds) {
@@ -790,7 +790,7 @@ func (s *Store) EvalLookupLedgerPipeline(ctx context.Context, req LedgerPipeline
 		return LedgerPipelineResult{}, execErr
 	}
 	if len(entities) > 0 {
-		hits, err := s.fetchEntityHits(ctx, entities, matchedKinds, now)
+		hits, err := s.fetchEntityHits(ctx, entities, matched, now)
 		if err != nil {
 			return LedgerPipelineResult{}, err
 		}
@@ -818,7 +818,7 @@ func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner,
 	for _, scope := range scopes {
 		for _, id := range ordered {
 			c.pointers = append(c.pointers, pipe.Get(ctx, s.idKey(scope, id)))
-			c.pointerKind = append(c.pointerKind, id.Kind)
+			c.pointerIDs = append(c.pointerIDs, id)
 			c.releases = append(c.releases, pipe.Get(ctx, s.releaseKey(scope, id)))
 		}
 	}
@@ -927,22 +927,15 @@ func hasScoringPipelineErr(c ledgerPipelineCmds) bool {
 	return false
 }
 
-func decodeBanPointers(c ledgerPipelineCmds) ([]string, map[string]string, int64) {
+func decodeBanPointers(c ledgerPipelineCmds) ([]string, map[string][]opentivec.Identifier, int64) {
 	var entities []string
-	matchedKind := make(map[string]string)
+	matched := make(map[string][]opentivec.Identifier)
 	for i, cmd := range c.pointers {
 		entity, err := cmd.Result()
 		if err != nil || entity == "" {
 			continue
 		}
-		if prevKind, exists := matchedKind[entity]; exists {
-			if kindRank(c.pointerKind[i]) < kindRank(prevKind) {
-				matchedKind[entity] = c.pointerKind[i]
-			}
-			continue
-		}
-		entities = append(entities, entity)
-		matchedKind[entity] = c.pointerKind[i]
+		entities = addMatch(entities, matched, entity, c.pointerIDs[i])
 	}
 	var releasedMs int64
 	for _, cmd := range c.releases {
@@ -951,7 +944,7 @@ func decodeBanPointers(c ledgerPipelineCmds) ([]string, map[string]string, int64
 			releasedMs = max(releasedMs, mark)
 		}
 	}
-	return entities, matchedKind, releasedMs
+	return entities, matched, releasedMs
 }
 
 func populateLedgerResults(res *LedgerPipelineResult, c ledgerPipelineCmds, cfg ledger.PolicyParams) {
@@ -1094,7 +1087,7 @@ func markIncompleteLedger(res *LedgerPipelineResult) {
 	res.ScoringErr = ErrScoringRead
 }
 
-func (s *Store) fetchEntityHits(ctx context.Context, entities []string, matchedKinds map[string]string, now time.Time) ([]opentivec.Hit, error) {
+func (s *Store) fetchEntityHits(ctx context.Context, entities []string, matched map[string][]opentivec.Identifier, now time.Time) ([]opentivec.Hit, error) {
 	pipe := s.client.Pipeline()
 	cmds := make([]*goredis.MapStringStringCmd, len(entities))
 	for i, entity := range entities {
@@ -1116,12 +1109,14 @@ func (s *Store) fetchEntityHits(ctx context.Context, entities []string, matchedK
 			continue
 		}
 		createdMs, _ := strconv.ParseInt(fields["created_ms"], 10, 64)
+		since, _ := entitySince(fields)
 		hits = append(hits, opentivec.Hit{
 			Entity:      entity,
 			Source:      fields["source"],
 			Left:        left,
 			Created:     time.UnixMilli(createdMs),
-			MatchedKind: matchedKinds[entity],
+			MatchedKind: matched[entity][0].Kind,
+			Since:       time.UnixMilli(earliestSince(fields, since, matched[entity]...)),
 		})
 	}
 	return hits, nil
