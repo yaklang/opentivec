@@ -23,3 +23,16 @@ func TestClassifierRecordRequiresObservationOrExactVector(t *testing.T) {
 		t.Fatalf("valid vector could not be read: %v %v", got, err)
 	}
 }
+
+func TestClassifierRecordAcceptsPartialObservation(t *testing.T) {
+	for _, obs := range []string{
+		`{"http":{"accept_language":"en"}}`,
+		`{"http":{"has_cookie":true}}`,
+		`{"header_mismatch":true}`,
+	} {
+		got, err := train.ReadClassifierSamples(strings.NewReader(`{"label":"scanner","observation":` + obs + `}`))
+		if err != nil || len(got) != 1 || got[0].Vector == (vec.EVec128{}) {
+			t.Errorf("observation %s could not be read: %v %v", obs, got, err)
+		}
+	}
+}

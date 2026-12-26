@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -53,6 +54,48 @@ func TestObserveRequestAndJSONRoundTrip(t *testing.T) {
 	}
 	if decoded.JA4 != obs.JA4 || decoded.UA.BrowserFamily != obs.UA.BrowserFamily || decoded.TCP == nil || decoded.TCP.TTL != 120 {
 		t.Fatalf("round-trip observation mismatch: %+v", decoded)
+	}
+}
+
+func TestRequestObservationIsEmpty(t *testing.T) {
+	for _, obs := range []RequestObservation{
+		{},
+		{TCP: &TCPMeta{}},
+		{HTTP: HTTPMeta{HeaderNames: []string{}, HeaderOrder: []string{}}},
+		{HTTP: HTTPMeta{ProtoMinor: 1}}, // meaningless without the major version
+	} {
+		if !obs.IsEmpty() {
+			t.Errorf("expected empty: %+v", obs)
+		}
+	}
+	for _, obs := range []RequestObservation{{HeaderMismatch: true}, {TLSMismatch: true}} {
+		if obs.IsEmpty() {
+			t.Errorf("expected non-empty: %+v", obs)
+		}
+	}
+
+	typ := reflect.TypeFor[HTTPMeta]()
+	for i := range typ.NumField() {
+		name := typ.Field(i).Name
+		if name == "ProtoMinor" {
+			continue
+		}
+		var obs RequestObservation
+		switch f := reflect.ValueOf(&obs.HTTP).Elem().Field(i); f.Kind() {
+		case reflect.String:
+			f.SetString("x")
+		case reflect.Int:
+			f.SetInt(1)
+		case reflect.Bool:
+			f.SetBool(true)
+		case reflect.Slice:
+			f.Set(reflect.ValueOf([]string{"x"}))
+		default:
+			t.Fatalf("unhandled kind %s of HTTPMeta.%s", f.Kind(), name)
+		}
+		if obs.IsEmpty() {
+			t.Errorf("observation with only HTTP.%s reported as empty", name)
+		}
 	}
 }
 
