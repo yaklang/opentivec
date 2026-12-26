@@ -312,7 +312,7 @@ func (s *Store) LookupBans(_ context.Context, host, tenant string, ids []opentiv
 		return nil, 0, nil
 	}
 	ordered := orderByStrength(ids)
-	site := opentivec.SiteScope(host)
+	site := opentivec.Owner(host, "")
 	scopes := []string{site}
 	if tenant != "" {
 		scopes = append(scopes, opentivec.TenantScope(tenant))
@@ -379,7 +379,7 @@ func (s *Store) Flagged(ctx context.Context, host, tenant string, id opentivec.I
 
 // InheritBan copies every active ban on from to to for the remaining TTL.
 func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to opentivec.Identifier, now time.Time) error {
-	scopes := []string{opentivec.SiteScope(host)}
+	scopes := []string{opentivec.Owner(host, "")}
 	if tenant != "" {
 		scopes = append(scopes, opentivec.TenantScope(tenant))
 	}
@@ -987,7 +987,7 @@ func (s *Store) IsBusyEgress(_ context.Context, owner, ipDigest string, now time
 // site also covers lifts in the ban's tenant.
 func (s *Store) graceActiveLocked(ban opentivec.Ban, now time.Time) bool {
 	keys := []string{ban.GraceKey}
-	if id, ok := strings.CutPrefix(ban.GraceKey, opentivec.SiteScope(ban.Host)+"|"); ok && ban.Tenant != "" {
+	if id, ok := strings.CutPrefix(ban.GraceKey, opentivec.Owner(ban.Host, "")+"|"); ok && ban.Tenant != "" {
 		keys = append(keys, opentivec.TenantScope(ban.Tenant)+"|"+id)
 	}
 	return slices.ContainsFunc(keys, func(key string) bool {

@@ -211,7 +211,7 @@ func (s *Store) graceKeys(ban opentivec.Ban) []string {
 		return nil
 	}
 	keys := []string{ban.GraceKey}
-	if id, ok := strings.CutPrefix(ban.GraceKey, s.releasePrefix(opentivec.SiteScope(ban.Host))); ok && ban.Tenant != "" {
+	if id, ok := strings.CutPrefix(ban.GraceKey, s.releasePrefix(opentivec.Owner(ban.Host, ""))); ok && ban.Tenant != "" {
 		keys = append(keys, s.releasePrefix(opentivec.TenantScope(ban.Tenant))+id)
 	}
 	return keys
@@ -259,7 +259,7 @@ func (s *Store) LiftedKey(host, entity string) string {
 }
 
 // ReleaseKey returns the Redis key used for an identifier's post-lift release mark in
-// scope, which is the scope of the lifted ban: SiteScope(host) or TenantScope(tenant).
+// scope, which is the scope of the lifted ban: Owner(host, "") or TenantScope(tenant).
 func (s *Store) ReleaseKey(scope string, id opentivec.Identifier) string {
 	return s.releaseKey(scope, id)
 }
@@ -968,7 +968,7 @@ func (s *Store) LookupBans(ctx context.Context, host, tenant string, ids []opent
 	defer cancel()
 
 	ordered := orderByStrength(ids)
-	site := opentivec.SiteScope(host)
+	site := opentivec.Owner(host, "")
 	scopes := []string{site}
 	if tenant != "" {
 		scopes = append(scopes, opentivec.TenantScope(tenant))
@@ -1113,7 +1113,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 
-	scopes := []string{opentivec.SiteScope(host)}
+	scopes := []string{opentivec.Owner(host, "")}
 	if tenant != "" {
 		scopes = append(scopes, opentivec.TenantScope(tenant))
 	}

@@ -598,6 +598,7 @@ func (s *Store) buildIsolatedBanBase(mode, host, tenant, owner, siteScope string
 		keys = append(keys, pc.Key)
 		args = append(args, string(pc.Op), pc.Field, pc.Expected)
 	}
+	site := opentivec.Owner(host, "")
 	scoredKey := s.IsolatedBanKey(host, tenant, siteScope, id.Kind, id.Digest)
 	pKey := s.ProfileKey(owner, id.Kind, id.Digest)
 	useHold := boolToInt(siteScope != "")
@@ -615,10 +616,10 @@ func (s *Store) buildIsolatedBanBase(mode, host, tenant, owner, siteScope string
 		pKey,
 		scoredKey,
 		s.IsolatedBanLiftKey(host, tenant, siteScope, id.Kind, id.Digest),
-		s.releaseKey(host, id),
+		s.releaseKey(site, id),
 		s.releaseKey(opentivec.Owner(host, tenant), id),
 		holdKey,
-		s.indexKey(host),
+		s.indexKey(site),
 		newEntityKey,
 	)
 	ePrefix, eSuffix := s.entityKeyParts()
@@ -637,7 +638,7 @@ func appendIsolatedEpochArgs(args []any, host, tenant, source, reason string, no
 		sep = ":"
 	}
 	return append(args,
-		host, tenant, source, reason, nowMs, createdAfter,
+		opentivec.Owner(host, ""), host, tenant, source, reason, nowMs, createdAfter,
 		boolToInt(useEpochKey), epochPrefix, epochArg,
 		boolToInt(useHash), epochHashField, sep,
 	)
@@ -809,7 +810,7 @@ func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner,
 			c.links = append(c.links, s.queueLinkEdge(ctx, pipe, lw.Owner, lw.To, lw.From, lw.TTL, now)...)
 		}
 	}
-	site := opentivec.SiteScope(req.Host)
+	site := opentivec.Owner(req.Host, "")
 	scopes := []string{site}
 	if req.Tenant != "" {
 		scopes = append(scopes, opentivec.TenantScope(req.Tenant))

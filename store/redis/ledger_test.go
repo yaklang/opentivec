@@ -896,3 +896,44 @@ func mustHKeys(t *testing.T, mr interface {
 	}
 	return keys
 }
+
+func TestIsolatedSiteBanIsSeparateFromTenant(t *testing.T) {
+	for _, tags := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tags), func(t *testing.T) {
+			ctx := t.Context()
+			s, mr := newTestStore(t, redis.WithClusterHashTags(tags))
+			now := time.Unix(1_800_000_000, 0).UTC()
+			site := opentivec.Ban{Host: "t:443"}
+			tenant := opentivec.TenantScope("443")
+			dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d1"}
+
+			// A release mark of the tenant does not suppress a ban on the site.
+			if err := mr.Set(s.ReleaseKey(tenant, dev), "1"); err != nil {
+				t.Fatal(err)
+			}
+			mr.HSet(s.ProfileKey(site.Scope(), dev.Kind, dev.Digest), "risk", "90", "risk_ts", "1", "risk_hits", "1")
+			hit, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{Host: site.Host, ID: dev, Revision: "1:1", Now: now})
+			if err != nil || hit.Entity == "" {
+				t.Fatalf("PutIsolatedBan = %+v, err=%v", hit, err)
+			}
+			if scope, host := mr.HGet(s.EntityKey(hit.Entity), "scope"), mr.HGet(s.EntityKey(hit.Entity), "host"); scope != site.Scope() || host != site.Host {
+				t.Errorf("entity scope=%q host=%q, want %q and %q", scope, host, site.Scope(), site.Host)
+			}
+			if mr.Exists(s.IndexKey(tenant)) || !mr.Exists(s.IndexKey(site.Scope())) {
+				t.Errorf("the ban is not indexed under the site only: %v", mr.Keys())
+			}
+			if active, err := s.IsIsolatedBanned(ctx, redis.IsolatedBanQuery{Host: site.Host, ID: dev, Now: now}); err != nil || active.Entity != hit.Entity {
+				t.Errorf("IsIsolatedBanned = %+v, err=%v, want %q", active, err, hit.Entity)
+			}
+
+			banned := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d2", TTLMs: 60_000}
+			if _, err := s.PutBan(ctx, opentivec.Ban{Host: "app.example.com", Tenant: "443", TenantScope: true}, []opentivec.Identifier{banned}, now); err != nil {
+				t.Fatal(err)
+			}
+			res, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{Host: site.Host, IDs: []opentivec.Identifier{dev, banned}, Now: now})
+			if err != nil || len(res.Hits) != 0 || res.ReleasedMs != 0 {
+				t.Errorf("EvalLookupLedgerPipeline = %+v, err=%v, want no tenant state", res, err)
+			}
+		})
+	}
+}

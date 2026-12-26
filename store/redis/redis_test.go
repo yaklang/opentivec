@@ -3052,3 +3052,79 @@ func TestProbationFingerprintSurvivesLastMillisecond(t *testing.T) {
 		t.Errorf("features = %v, %v; want the credential's own %v", risk.Features, err, want)
 	}
 }
+
+func TestSiteAndTenantStateIsSeparate(t *testing.T) {
+	for _, tags := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tags), func(t *testing.T) {
+			s, _ := newTestStore(t, redis.WithClusterHashTags(tags))
+			ctx := t.Context()
+			now := time.Unix(1_800_000_000, 0)
+			const siteHost, tenantHost, tenant = "t:443", "app.example.com", "443"
+			site := opentivec.Ban{Host: siteHost}
+			shared := opentivec.Ban{Host: tenantHost, Tenant: tenant, TenantScope: true}
+			siteDev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "site-device", TTLMs: 60_000}
+			tenantDev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "tenant-device", TTLMs: 60_000}
+			copied := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "site-copy"}
+
+			siteEntity, err := s.PutBan(ctx, site, []opentivec.Identifier{siteDev}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.PutBan(ctx, shared, []opentivec.Identifier{tenantDev}, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.InheritBan(ctx, siteHost, "", siteDev, copied, now); err != nil {
+				t.Fatal(err)
+			}
+
+			check := func(host, tenant string, id opentivec.Identifier, want bool) {
+				t.Helper()
+				hits, _, err := s.LookupBans(ctx, host, tenant, []opentivec.Identifier{id}, now)
+				if err != nil || (len(hits) == 1) != want {
+					t.Errorf("LookupBans(%q, %q, %s) = %+v, err=%v, want hit=%t", host, tenant, id.Digest, hits, err, want)
+				}
+				flagged, err := s.Flagged(ctx, host, tenant, id, now)
+				if err != nil || flagged != want {
+					t.Errorf("Flagged(%q, %q, %s) = %t, err=%v, want %t", host, tenant, id.Digest, flagged, err, want)
+				}
+			}
+			check(siteHost, "", siteDev, true)
+			check(siteHost, "", copied, true)
+			check(siteHost, "", tenantDev, false)
+			check(tenantHost, tenant, tenantDev, true)
+			check(tenantHost, tenant, siteDev, false)
+			check(tenantHost, tenant, copied, false)
+
+			for _, ban := range []opentivec.Ban{site, shared} {
+				if recs, err := s.ListBans(ctx, ban.Scope(), now); err != nil || len(recs) != 1 || recs[0].Scope != ban.Scope() || recs[0].Host != ban.Host {
+					t.Errorf("ListBans(%q) = %+v, err=%v", ban.Scope(), recs, err)
+				}
+			}
+
+			// A lift on the site leaves its release mark on the site only, also when used as GraceKey.
+			if err := s.LiftEntity(ctx, site.Scope(), siteEntity, now); err != nil {
+				t.Fatal(err)
+			}
+			check(siteHost, "", siteDev, false)
+			for _, tc := range []struct {
+				host, tenant string
+				want         int64
+			}{{siteHost, "", now.UnixMilli()}, {tenantHost, tenant, 0}} {
+				if _, released, err := s.LookupBans(ctx, tc.host, tc.tenant, []opentivec.Identifier{siteDev}, now); err != nil || released != tc.want {
+					t.Errorf("LookupBans(%q, %q): released=%d err=%v, want %d", tc.host, tc.tenant, released, err, tc.want)
+				}
+			}
+			tenantEntity, err := s.PutBan(ctx, opentivec.Ban{Host: siteHost, Tenant: "north", TenantScope: true}, []opentivec.Identifier{tenantDev}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.LiftEntity(ctx, opentivec.TenantScope("north"), tenantEntity, now); err != nil {
+				t.Fatal(err)
+			}
+			again := opentivec.Ban{Host: siteHost, Tenant: "north", TenantScope: true, GraceKey: s.ReleaseKey(site.Scope(), tenantDev)}
+			if entity, err := s.PutBan(ctx, again, []opentivec.Identifier{tenantDev}, now); err != nil || entity != "" {
+				t.Errorf("PutBan with an active grace key: id=%q err=%v, want it suppressed", entity, err)
+			}
+		})
+	}
+}

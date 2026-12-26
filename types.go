@@ -231,23 +231,31 @@ func H2HeaderResolver(header string) H2FingerprintResolver {
 type SignalHandler func(ctx context.Context, r *http.Request, sig Signal)
 
 // SiteScope normalizes a host into a site scope string, preserving any explicit port
-// (e.g. "App.Example.com:8080" -> "app.example.com:8080").
+// (e.g. "App.Example.com:8080" -> "app.example.com:8080"). Device tokens are bound to this value.
+// For store scopes and owners use Owner(host, "") or Ban.Scope, which never match a tenant scope.
 func SiteScope(host string) string {
 	return strings.ToLower(strings.TrimSpace(host))
 }
 
+const tenantPrefix = "t:"
+
 // TenantScope returns the canonical tenant scope prefix.
 func TenantScope(tenant string) string {
-	return "t:" + tenant
+	return tenantPrefix + tenant
 }
 
 // Owner returns whose history, links, and fingerprints an identifier belongs to:
-// the tenant when set, otherwise the normalized site host.
+// the tenant when set, otherwise the normalized site host. A site host that starts with "t:" is
+// prefixed with "site/", which no valid host contains, to keep it apart from tenant scopes.
 func Owner(host, tenant string) string {
 	if tenant != "" {
 		return TenantScope(tenant)
 	}
-	return SiteScope(host)
+	site := SiteScope(host)
+	if strings.HasPrefix(site, tenantPrefix) {
+		return "site/" + site
+	}
+	return site
 }
 
 // BanScope returns the effective scope of a Ban.
@@ -255,7 +263,7 @@ func (b Ban) Scope() string {
 	if b.TenantScope && b.Tenant != "" {
 		return TenantScope(b.Tenant)
 	}
-	return SiteScope(b.Host)
+	return Owner(b.Host, "")
 }
 
 // IdentityDigest computes a truncated HMAC-SHA256 (24 hex chars / 96 bits) for an identifier.
