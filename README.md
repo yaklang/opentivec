@@ -223,6 +223,8 @@ The browser SDK now lives in `github.com/yaklang/opentivec/collect/web`. The HTT
 
 **Restrict incoming hosts at the gateway.** Accept only configured hosts and ports before requests reach OpenTIVec. When `Config.TenantResolver` is unset or returns an empty string, the learner uses the lowercased HTTP `Host` as the owner, including any explicit port. Site-scoped bans also use the host, even for known tenants. Resolve tenant IDs from trusted routing or account data.
 
+A site host that starts with `t:` (the host `t` with an explicit port) is stored under `site/t:<port>`, separate from the scope `t:<tenant>` of a tenant. Pass `Owner(host, "")` or `Ban.Scope()` as the site scope to `ListBans`, `LiftEntity` and the Redis key helpers. Bans, fingerprints and other state recorded for such a host by earlier versions are no longer read and expire under their existing TTL. Tenant scopes, all other hosts and issued device tokens are unchanged.
+
 Risk training tracks up to 65,536 active owner and ban-scope namespaces per learner. Unrestricted host values can exhaust these slots and prevent new tenants from contributing training data. Loss budgets are independent per namespace, so memory usage grows with active tenant count. Monitor `Stats().UntrackedRiskEvents` for saturation.
 
 A model with both its cold prior and current incumbent blocked pauses training with `no_unblocked_anchor`. Serving and training of the other model continue independently.

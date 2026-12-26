@@ -100,6 +100,7 @@ if mode == 'lift' then
   return { 'LIFTED', oldID or '' }
 end
 
+local scope = nextArg()
 local host = nextArg()
 local tenant = nextArg()
 local source = nextArg()
@@ -208,7 +209,7 @@ if reqHoldLevel > 0 and useHold == 1 then
 end
 
 redis.call('HSET', newEntityKey,
-  'scope', host,
+  'scope', scope,
   'host', host,
   'tenant', tenant,
   'source', source,

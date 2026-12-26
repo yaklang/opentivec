@@ -200,7 +200,7 @@ func main() {
 	root.HandleFunc("/admin/bans", func(w http.ResponseWriter, r *http.Request) {
 		scope := strings.TrimSpace(r.URL.Query().Get("scope"))
 		if scope == "" {
-			scope = opentivec.SiteScope(r.Host)
+			scope = opentivec.Owner(r.Host, "")
 		}
 		records, err := engine.ListBans(r.Context(), scope)
 		if err != nil {
@@ -286,7 +286,7 @@ func main() {
 			if req.Host == "" {
 				req.Host = r.Host
 			}
-			scope = opentivec.SiteScope(req.Host)
+			scope = opentivec.Owner(req.Host, "")
 		}
 		if err := engine.LiftEntity(r.Context(), scope, req.EntityID); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
