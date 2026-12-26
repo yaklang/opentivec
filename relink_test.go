@@ -96,3 +96,53 @@ func TestLiftedVisitorsAreLinkedAgain(t *testing.T) {
 		})
 	}
 }
+
+func TestShortLivedLinksAreRenewedWhileVisitorIsActive(t *testing.T) {
+	for _, ttl := range []time.Duration{5 * time.Minute, 10 * time.Minute, 15 * time.Minute} {
+		t.Run(ttl.String(), func(t *testing.T) {
+			const secret, host = "relink-secret", "a.example"
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			st := memory.New()
+			policy := opentivec.DefaultSpreadPolicy()
+			policy.LinkRules = []opentivec.LinkRule{{From: opentivec.KindDevice, To: opentivec.KindSubject, TTL: ttl, BothWays: true}}
+			eng, err := opentivec.NewEngine(opentivec.Config{
+				Secret:          secret,
+				Store:           st,
+				SpreadPolicy:    &policy,
+				SubjectResolver: func(*http.Request) string { return "alice" },
+				Now:             func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			deviceID := opentivec.NewDeviceID()
+			cookie := &http.Cookie{
+				Name:  opentivec.DefaultDeviceCookieName,
+				Value: opentivec.SealDeviceToken(secret, host, deviceID, now.Add(opentivec.DefaultDeviceLifetime)),
+			}
+			ends := []opentivec.Identifier{
+				{Kind: opentivec.KindDevice, Digest: opentivec.IdentityDigest(secret, opentivec.KindDevice, deviceID)},
+				{Kind: opentivec.KindSubject, Digest: opentivec.IdentityDigest(secret, opentivec.KindSubject, "alice")},
+			}
+			for minute := range 31 {
+				if minute > 0 {
+					for _, id := range ends {
+						linked, err := st.Linked(t.Context(), opentivec.Owner(host, ""), []opentivec.Identifier{id}, nil, now)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if len(linked) != 1 {
+							t.Fatalf("minute %d: %s has links %+v, want one", minute, id.Kind, linked)
+						}
+					}
+				}
+				r := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+				r.AddCookie(cookie)
+				if _, err := eng.Evaluate(httptest.NewRecorder(), r); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(time.Minute)
+			}
+		})
+	}
+}

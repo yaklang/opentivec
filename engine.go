@@ -41,6 +41,7 @@ const (
 	egressDedupWindow = time.Hour
 	// linkDedupWindow must not exceed the time stores keep a release mark. Otherwise a link
 	// cached before a lift on another replica could outlive the mark that invalidates it.
+	// Links with a short TTL use a shorter window, see recordObservations.
 	linkDedupWindow = 10 * time.Minute
 	maxCacheSize    = 4096
 )
@@ -1470,12 +1471,6 @@ func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner 
 }
 
 func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Identifier, issued time.Time, sharedReason string, releasedMs int64, now time.Time) {
-	// Links cached up to the latest lift of these identifiers no longer exist in the store.
-	// Stores truncate the release time to milliseconds, so the whole millisecond counts as before it.
-	validAt := now
-	if stale := time.UnixMilli(releasedMs + 1).Add(linkDedupWindow); stale.After(now) {
-		validAt = stale
-	}
 	byKind := make(map[string][]Identifier, len(ids))
 	for _, id := range ids {
 		byKind[id.Kind] = append(byKind[id.Kind], id)
@@ -1487,6 +1482,14 @@ func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Ide
 		}
 		if rule.SkipIfSharedNet && sharedReason != "" {
 			continue
+		}
+		// Renewing a link halfway through its TTL keeps it alive while its identifiers stay active.
+		window := min(linkDedupWindow, rule.TTL/2)
+		// Links cached up to the latest lift of these identifiers no longer exist in the store.
+		// Stores truncate the release time to milliseconds, so the whole millisecond counts as before it.
+		validAt := now
+		if stale := time.UnixMilli(releasedMs + 1).Add(window); stale.After(now) {
+			validAt = stale
 		}
 		froms := byKind[rule.From]
 		tos := byKind[rule.To]
@@ -1500,7 +1503,7 @@ func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Ide
 					continue
 				}
 				if e.store.Link(ctx, owner, a, b, rule.TTL, rule.BothWays, now) == nil {
-					e.linkCache.set(key, now, linkDedupWindow)
+					e.linkCache.set(key, now, window)
 				}
 			}
 		}
