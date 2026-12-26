@@ -3257,3 +3257,59 @@ func TestHitOfEntityStoredWithoutIdentifierStarts(t *testing.T) {
 		}
 	}
 }
+
+func TestLinkMixedTTLAndOutOfOrderMonotonicity(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t)
+	t0 := time.Unix(1_800_000_000, 0).UTC()
+	owner := opentivec.Owner("example.com", "")
+	asset := opentivec.Identifier{Kind: "asset", Digest: "asset-1", Label: "asset-1"}
+	short := opentivec.Identifier{Kind: "short", Digest: "short-1", Label: "short-1"}
+	long := opentivec.Identifier{Kind: "long", Digest: "long-1", Label: "long-1"}
+	spreads := map[string][]string{"asset": {"short", "long"}}
+
+	// Link short (4m) and long (30m) at t=0.
+	if err := s.Link(ctx, owner, asset, short, 4*time.Minute, false, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Link(ctx, owner, asset, long, 30*time.Minute, false, t0); err != nil {
+		t.Fatal(err)
+	}
+	// Advance to t=2m and renew short (4m -> expires at t=6m). Must not cut long (30m) short.
+	mr.FastForward(2 * time.Minute)
+	if err := s.Link(ctx, owner, asset, short, 4*time.Minute, false, t0.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance to t=6m: short expired, long must remain alive.
+	mr.FastForward(4 * time.Minute)
+	linked, err := s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t0.Add(6*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 1 || linked[0].Kind != "long" || linked[0].Digest != "long-1" {
+		t.Fatalf("at t=6m linked = %+v, want only [long:long-1]", linked)
+	}
+
+	// Out-of-order write: newer t=7m write completes before delayed t=6m write; expiry stays t=11m.
+	if err := s.Link(ctx, owner, asset, short, 4*time.Minute, false, t0.Add(7*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Link(ctx, owner, asset, short, 4*time.Minute, false, t0.Add(6*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	linked, err = s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t0.Add(10*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(linked, func(id opentivec.Identifier) bool { return id.Kind == "short" }) {
+		t.Fatalf("stale write shortened newer expiry: at t=10m linked = %+v", linked)
+	}
+	linked, err = s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t0.Add(11*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 1 || linked[0].Kind != "long" {
+		t.Fatalf("at t=11m linked = %+v, want short expired and long kept", linked)
+	}
+}

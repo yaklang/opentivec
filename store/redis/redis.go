@@ -1494,6 +1494,51 @@ func (s *Store) ListBans(ctx context.Context, scope string, now time.Time) ([]op
 	return out, nil
 }
 
+// linkEdgeLua maintains per-member expiration timestamps in a single-key ZSET:
+// - prunes members whose expiry <= nowMs
+// - monotonically updates member expiry only when the new expMs is greater
+// - enforces maxEdges by evicting the earliest-expiring members
+// - extends the key PTTL only when needed so shorter renewals never cut longer edges short
+const linkEdgeLua = `
+local nowMs = tonumber(ARGV[1])
+local expMs = tonumber(ARGV[2])
+local member = ARGV[3]
+local maxE = tonumber(ARGV[4])
+local ttlMs = tonumber(ARGV[5])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', nowMs)
+local cur = redis.call('ZSCORE', KEYS[1], member)
+if (not cur) or (expMs > tonumber(cur)) then
+	redis.call('ZADD', KEYS[1], expMs, member)
+	local pttl = redis.call('PTTL', KEYS[1])
+	if pttl < ttlMs then
+		redis.call('PEXPIRE', KEYS[1], ttlMs)
+	end
+end
+local card = redis.call('ZCARD', KEYS[1])
+if card > maxE then
+	redis.call('ZREMRANGEBYRANK', KEYS[1], 0, card - maxE - 1)
+end
+return 1
+`
+
+func (s *Store) queueLinkEdgeCmd(ctx context.Context, pipe goredis.Pipeliner, owner string, from, to opentivec.Identifier, ttl time.Duration, now time.Time) goredis.Cmder {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	nowMs := now.UnixMilli()
+	expMs := now.Add(ttl).UnixMilli()
+	ttlMs := ttl.Milliseconds()
+	if ttlMs < 1 {
+		ttlMs = 1
+	}
+	if expMs <= nowMs {
+		expMs = nowMs + 1
+	}
+	key := s.edgeKey(owner, from)
+	member := to.Kind + "|" + to.Digest + "|" + to.Label
+	return pipe.Eval(ctx, linkEdgeLua, []string{key}, nowMs, expMs, member, maxEdges, ttlMs)
+}
+
 // Link records a co-occurrence edge between a and b under owner for ttl.
 func (s *Store) Link(ctx context.Context, owner string, a, b opentivec.Identifier, ttl time.Duration, bothWays bool, now time.Time) error {
 	if s.client == nil {
@@ -1506,18 +1551,9 @@ func (s *Store) Link(ctx context.Context, owner string, a, b opentivec.Identifie
 	defer cancel()
 
 	pipe := s.client.Pipeline()
-	add := func(from, to opentivec.Identifier) {
-		key := s.edgeKey(owner, from)
-		pipe.ZAdd(ctx, key, goredis.Z{
-			Score:  float64(now.UnixMilli()),
-			Member: to.Kind + "|" + to.Digest + "|" + to.Label,
-		})
-		pipe.ZRemRangeByRank(ctx, key, 0, -(maxEdges + 1))
-		pipe.PExpire(ctx, key, ttl)
-	}
-	add(a, b)
+	s.queueLinkEdgeCmd(ctx, pipe, owner, a, b, ttl, now)
 	if bothWays {
-		add(b, a)
+		s.queueLinkEdgeCmd(ctx, pipe, owner, b, a, ttl, now)
 	}
 	_, err := pipe.Exec(ctx)
 	return err
@@ -1525,22 +1561,29 @@ func (s *Store) Link(ctx context.Context, owner string, a, b opentivec.Identifie
 
 // Linked returns identifiers that bans should spread to from ids according to spreads
 // (source kind -> allowed target kinds). When spreads is nil, DefaultSpreadPolicy().Edges is used.
-func (s *Store) Linked(ctx context.Context, owner string, ids []opentivec.Identifier, spreads map[string][]string, _ time.Time) ([]opentivec.Identifier, error) {
+func (s *Store) Linked(ctx context.Context, owner string, ids []opentivec.Identifier, spreads map[string][]string, now time.Time) ([]opentivec.Identifier, error) {
 	if s.client == nil {
 		return nil, opentivec.ErrStoreUnavailable
 	}
 	if spreads == nil {
 		spreads = opentivec.DefaultSpreadPolicy().Edges
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 
+	minScore := "(" + strconv.FormatInt(now.UnixMilli(), 10)
 	pipe := s.client.Pipeline()
 	var reads []*goredis.StringSliceCmd
 	var froms []opentivec.Identifier
 	for _, id := range ids {
 		if len(spreads[id.Kind]) > 0 {
-			reads = append(reads, pipe.ZRange(ctx, s.edgeKey(owner, id), 0, -1))
+			reads = append(reads, pipe.ZRangeByScore(ctx, s.edgeKey(owner, id), &goredis.ZRangeBy{
+				Min: minScore,
+				Max: "+inf",
+			}))
 			froms = append(froms, id)
 		}
 	}

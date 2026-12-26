@@ -866,14 +866,8 @@ func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner,
 }
 
 func (s *Store) queueLinkEdge(ctx context.Context, pipe goredis.Pipeliner, owner string, from, to opentivec.Identifier, ttl time.Duration, now time.Time) []goredis.Cmder {
-	key := s.edgeKey(owner, from)
 	return []goredis.Cmder{
-		pipe.ZAdd(ctx, key, goredis.Z{
-			Score:  float64(now.UnixMilli()),
-			Member: to.Kind + "|" + to.Digest + "|" + to.Label,
-		}),
-		pipe.ZRemRangeByRank(ctx, key, 0, -(maxEdges + 1)),
-		pipe.PExpire(ctx, key, ttl),
+		s.queueLinkEdgeCmd(ctx, pipe, owner, from, to, ttl, now),
 	}
 }
 
