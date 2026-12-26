@@ -16,7 +16,9 @@
 // entity, its pointers and its other cross-slot references commit separately, in that
 // order: pointers are still replaced only if unchanged, and the entity is restored if they
 // are not, but a change to the entity that an identifier leaves is no longer noticed once
-// they are. Until the pointers are settled, other updates of the entity wait. Multi-key ledger
+// they are. Until the pointers are settled, other updates of the entity wait. If PutBan fails
+// after the ban took effect, repeating it completes the ban history, and repeating a failed
+// LiftEntity completes the lift. Multi-key ledger
 // Lua operations require either a standalone Redis instance or all keys in a single
 // Cluster hash slot.
 package redis
@@ -178,6 +180,19 @@ func (s *Store) entityKey(entity string) string {
 // and is used only with cluster hash tags.
 func (s *Store) pendingKey(entity string) string {
 	return s.entityKey(entity) + ":pending"
+}
+
+// unrecordedKey lists the offenses of an entity that are not in its identifiers' histories yet,
+// each as the mark of the update that added it and the history key. It shares the entity's slot
+// and is used only with cluster hash tags.
+func (s *Store) unrecordedKey(entity string) string {
+	return s.entityKey(entity) + ":unrecorded"
+}
+
+// liftKey keeps the fields of a lifted entity until everything that referred to it is cleaned
+// up. It shares the entity's slot and is used only with cluster hash tags.
+func (s *Store) liftKey(entity string) string {
+	return s.entityKey(entity) + ":lift"
 }
 
 func (s *Store) indexKey(scope string) string {
@@ -481,16 +496,16 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 		}
 		return entity, "", nil
 	}
-	update := pointerUpdate{keys: pointers, read: pointed, limits: limits, sources: sources, write: setPointers}
+	for _, id := range added {
+		if id.Kind == opentivec.KindSubject {
+			history = append(history, s.historyKey(owner, id))
+		}
+	}
+	update := pointerUpdate{keys: pointers, read: pointed, limits: limits, sources: sources, history: history, write: setPointers}
 	entity, err = s.commitBan(ctx, entity, active[entity], graceKeys, update, func(hash, refs goredis.Pipeliner) {
 		setEntity(hash)
 		for source, ids := range moved {
 			s.removeIdentifiers(ctx, refs, source, ids)
-		}
-		for _, id := range added {
-			if id.Kind == opentivec.KindSubject {
-				recordHistory(ctx, refs, s.historyKey(owner, id))
-			}
 		}
 	})
 	return entity, target, err
@@ -648,6 +663,7 @@ type pointerUpdate struct {
 	read    []any           // Entity that each key referenced, or nil.
 	limits  []time.Duration // A pointer that lasts longer by now has been extended.
 	sources map[string]activeBan
+	history []string // History keys that gain an offense.
 	write   func(goredis.Pipeliner)
 }
 
@@ -707,8 +723,9 @@ func (s *Store) createBan(ctx context.Context, entity string, graceKeys, pointer
 		}
 		// Only the pointers and the index share a slot. Store the entity first: nothing
 		// refers to it until its pointers are claimed.
-		pipe := s.client.Pipeline()
+		pipe := s.client.TxPipeline()
 		setEntity(pipe)
+		s.addUnrecorded(ctx, pipe, entity, newID(), history)
 		if _, err := pipe.Exec(ctx); err != nil {
 			return err
 		}
@@ -761,19 +778,75 @@ func (s *Store) createBan(ctx context.Context, entity string, graceKeys, pointer
 	}
 
 	if errors.Is(err, goredis.TxFailedErr) {
-		if delErr := s.client.Del(ctx, s.entityKey(entity)).Err(); delErr != nil {
+		if delErr := s.client.Del(ctx, s.entityKey(entity), s.unrecordedKey(entity)).Err(); delErr != nil {
 			return delErr
 		}
 	}
 	if err != nil {
 		return err
 	}
-	pipe := s.client.Pipeline()
-	for _, key := range history {
-		recordHistory(ctx, pipe, key)
+	return s.recordUnrecorded(ctx, entity)
+}
+
+func unrecordedEntries(mark string, history []string) []any {
+	entries := make([]any, len(history))
+	for i, key := range history {
+		entries[i] = mark + " " + key
 	}
-	_, err = pipe.Exec(ctx)
-	return err
+	return entries
+}
+
+// addUnrecorded queues the offenses that recordUnrecorded counts once the update is settled.
+func (s *Store) addUnrecorded(ctx context.Context, pipe goredis.Pipeliner, entity, mark string, history []string) {
+	if len(history) == 0 {
+		return
+	}
+	pipe.SAdd(ctx, s.unrecordedKey(entity), unrecordedEntries(mark, history)...)
+	pipe.PExpire(ctx, s.unrecordedKey(entity), historyWindow)
+}
+
+// recordOffenseScript counts an offense in the history in KEYS[1] unless KEYS[2] shows that it
+// has been counted already.
+var recordOffenseScript = goredis.NewScript(`
+if not redis.call("SET", KEYS[2], "1", "NX", "PX", ARGV[1]) then
+	return 0
+end
+redis.call("INCR", KEYS[1])
+redis.call("PEXPIRE", KEYS[1], ARGV[1])
+return 1
+`)
+
+// recordUnrecorded counts the offenses that settled updates of entity have not recorded yet,
+// including those of earlier calls that failed. Repeating it does not count an offense twice.
+func (s *Store) recordUnrecorded(ctx context.Context, entity string) error {
+	pipe := s.client.TxPipeline()
+	pending := pipe.Get(ctx, s.pendingKey(entity))
+	members := pipe.SMembers(ctx, s.unrecordedKey(entity))
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return err
+	}
+	entries, err := members.Result()
+	if err != nil {
+		return err
+	}
+
+	pipe = s.client.Pipeline()
+	var recorded []any
+	for _, entry := range entries {
+		mark, key, _ := strings.Cut(entry, " ")
+		if mark == pending.Val() {
+			continue // Its update can still be undone.
+		}
+		recordOffenseScript.Eval(ctx, pipe, []string{key, key + ":" + mark}, historyWindow.Milliseconds())
+		recorded = append(recorded, entry)
+	}
+	if len(recorded) == 0 {
+		return nil
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return err
+	}
+	return s.client.SRem(ctx, s.unrecordedKey(entity), recorded...).Err()
 }
 
 // entityOwners returns every owner whose history an entity's bans were recorded under.
@@ -838,14 +911,20 @@ return 1
 `)
 
 // restoreBan reverts entity to previous after its pointers could not be replaced.
-func (s *Store) restoreBan(ctx context.Context, entity, mark string, previous activeBan) error {
+func (s *Store) restoreBan(ctx context.Context, entity, mark string, previous activeBan, history []string) error {
 	ctx, cancel := s.withTimeout(context.WithoutCancel(ctx))
 	defer cancel()
 	args := []any{mark, previous.leftMs, previous.fields["ids"]}
 	for field, value := range previous.fields {
 		args = append(args, field, value)
 	}
-	return restoreScript.Eval(ctx, s.client, []string{s.entityKey(entity), s.pendingKey(entity)}, args...).Err()
+	pipe := s.client.TxPipeline()
+	if len(history) > 0 {
+		pipe.SRem(ctx, s.unrecordedKey(entity), unrecordedEntries(mark, history)...)
+	}
+	restoreScript.Eval(ctx, pipe, []string{s.entityKey(entity), s.pendingKey(entity)}, args...)
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 // commitBan checks the entity and pointer snapshots used to compute additions or removals.
@@ -922,17 +1001,21 @@ func (s *Store) tryCommitBan(ctx context.Context, entity string, previous active
 		}
 		pipe := tx.TxPipeline()
 		if s.clusterHashTags {
-			// Publish pointers, history and indexes only after the single-slot EXEC wins.
+			// Publish pointers and indexes only after the single-slot EXEC wins.
 			crossSlot = s.client.Pipeline()
 			write(pipe, crossSlot)
 			if len(update.keys) > 0 {
 				// The mark outlasts this call and the undoing of its update.
 				pipe.Set(ctx, s.pendingKey(entity), mark, 2*s.timeout)
 				settleScript.Eval(ctx, crossSlot, []string{s.pendingKey(entity)}, mark)
+				s.addUnrecorded(ctx, pipe, entity, mark, update.history)
 			}
 		} else {
 			if update.write != nil {
 				update.write(pipe)
+			}
+			for _, key := range update.history {
+				recordHistory(ctx, pipe, key)
 			}
 			write(pipe, pipe)
 		}
@@ -958,7 +1041,7 @@ func (s *Store) tryCommitBan(ctx context.Context, entity string, previous active
 			return err
 		}, update.keys...)
 		if errors.Is(err, goredis.TxFailedErr) {
-			if undoErr := s.restoreBan(ctx, entity, mark, previous); undoErr != nil {
+			if undoErr := s.restoreBan(ctx, entity, mark, previous, update.history); undoErr != nil {
 				return "", undoErr
 			}
 		}
@@ -966,8 +1049,16 @@ func (s *Store) tryCommitBan(ctx context.Context, entity string, previous active
 			return "", err
 		}
 	}
-	_, err = crossSlot.Exec(ctx)
-	return entity, err
+	if _, err = crossSlot.Exec(ctx); err != nil || len(update.keys) == 0 {
+		return entity, err
+	}
+	// Offenses of an entity that identifiers left are no longer found through their pointers.
+	for source := range update.sources {
+		if err := s.recordUnrecorded(ctx, source); err != nil {
+			return entity, err
+		}
+	}
+	return entity, s.recordUnrecorded(ctx, entity)
 }
 
 func recordHistory(ctx context.Context, pipe goredis.Pipeliner, key string) {
@@ -1319,7 +1410,7 @@ return 1
 // LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
 // and writes a 10-minute release mark for its identifiers in the ban's scope. History and edges
 // are removed for every owner that banned the entity. Identifiers that a later ban reassigned to
-// another entity are left untouched.
+// another entity are left untouched. If it fails, repeating it completes the lift.
 func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time.Time) error {
 	if s.client == nil {
 		return opentivec.ErrStoreUnavailable
@@ -1342,6 +1433,12 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	if err != nil {
 		return nil, err
 	}
+	lifted := len(fields) == 0
+	if lifted && s.clusterHashTags {
+		if fields, err = s.client.HGetAll(ctx, s.liftKey(entityID)).Result(); err != nil {
+			return nil, err
+		}
+	}
 	if len(fields) == 0 {
 		return nil, s.client.ZRem(ctx, s.indexKey(scope), entityID).Err()
 	}
@@ -1359,7 +1456,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	if err := json.Unmarshal([]byte(fields["ids"]), &ids); err != nil {
 		return nil, err
 	}
-	if previous != nil {
+	if previous != nil && !lifted {
 		if _, added := mergeIdentifiers(previous, ids); len(added) > 0 || len(ids) >= len(previous) {
 			return nil, goredis.TxFailedErr
 		}
@@ -1367,8 +1464,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 
 	nowMsStr := strconv.FormatInt(now.UnixMilli(), 10)
 	released := make([]*goredis.Cmd, len(ids))
-	_, err = s.commitBan(ctx, entityID, activeBan{fields: fields}, nil, pointerUpdate{}, func(hash, refs goredis.Pipeliner) {
-		hash.Del(ctx, s.entityKey(entityID))
+	release := func(refs goredis.Pipeliner) {
 		for i, id := range ids {
 			keys := []string{s.idKey(entScope, id)}
 			if !s.clusterHashTags {
@@ -1386,7 +1482,22 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 		if scope != entScope {
 			refs.ZRem(ctx, s.indexKey(scope), entityID)
 		}
-	})
+	}
+	if lifted {
+		pipe := s.client.Pipeline()
+		release(pipe)
+		_, err = pipe.Exec(ctx)
+	} else {
+		_, err = s.commitBan(ctx, entityID, activeBan{fields: fields}, nil, pointerUpdate{}, func(hash, refs goredis.Pipeliner) {
+			hash.Del(ctx, s.entityKey(entityID))
+			if s.clusterHashTags {
+				hash.Del(ctx, s.unrecordedKey(entityID), s.liftKey(entityID))
+				hash.HSet(ctx, s.liftKey(entityID), fields)
+				hash.PExpire(ctx, s.liftKey(entityID), historyWindow)
+			}
+			release(refs)
+		})
+	}
 	if err != nil || !s.clusterHashTags {
 		return ids, err
 	}
@@ -1405,8 +1516,10 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 			pipe.Set(ctx, s.releaseKey(entScope, id), nowMsStr, releaseTTL)
 		}
 	}
-	_, err = pipe.Exec(ctx)
-	return nil, err
+	if _, err = pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	return nil, s.client.Del(ctx, s.liftKey(entityID)).Err()
 }
 
 // ListBans returns all active ban entities in scope. An entity is omitted once none of its

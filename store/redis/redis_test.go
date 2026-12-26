@@ -3537,3 +3537,220 @@ func (h pipelineCmdCounterHook) ProcessPipelineHook(next goredis.ProcessPipeline
 		return next(ctx, cmds)
 	}
 }
+
+// failOnce fails the first command or pipeline with a matching command, given its name and key.
+// With applied set, it is executed and only its reply is lost.
+type failOnce struct {
+	match   func(name, key string) bool
+	applied bool
+	fired   bool
+}
+
+func (h *failOnce) fails(cmds ...goredis.Cmder) bool {
+	if h.fired {
+		return false
+	}
+	h.fired = slices.ContainsFunc(cmds, func(cmd goredis.Cmder) bool {
+		args, i := cmd.Args(), 1
+		if cmd.Name() == "eval" {
+			i = 3
+		}
+		return i < len(args) && h.match(cmd.Name(), fmt.Sprint(args[i]))
+	})
+	return h.fired
+}
+
+func (h *failOnce) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+func (h *failOnce) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		if !h.fails(cmd) {
+			return next(ctx, cmd)
+		}
+		if h.applied {
+			_ = next(ctx, cmd)
+		}
+		cmd.SetErr(context.DeadlineExceeded)
+		return context.DeadlineExceeded
+	}
+}
+func (h *failOnce) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		if !h.fails(cmds...) {
+			return next(ctx, cmds)
+		}
+		if h.applied {
+			_ = next(ctx, cmds)
+		}
+		for _, cmd := range cmds {
+			cmd.SetErr(context.DeadlineExceeded)
+		}
+		return context.DeadlineExceeded
+	}
+}
+
+func TestRepeatedPutBanCompletesHistory(t *testing.T) {
+	stages := map[string]func(name, key string) bool{
+		"record": func(name, key string) bool { return name != "get" && strings.Contains(key, "ban:n:") },
+		"clear":  func(name, _ string) bool { return name == "srem" },
+	}
+	for stage, match := range stages {
+		for _, applied := range []bool{false, true} {
+			for _, retry := range []string{"create", "extend", "move", "inherit"} {
+				t.Run(fmt.Sprintf("%s/applied=%t/%s", stage, applied, retry), func(t *testing.T) {
+					ctx := t.Context()
+					opt := redis.WithClusterHashTags(true)
+					s, mr := newTestStore(t, opt)
+					now := time.Unix(1_800_000_000, 0)
+					ban := opentivec.Ban{Host: "example.com"}
+					dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+					other := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "o", TTLMs: 60_000}
+					sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "s", TTLMs: 60_000}
+					put := func(s *redis.Store, ids ...opentivec.Identifier) error {
+						_, err := s.PutBan(ctx, ban, ids, now)
+						return err
+					}
+					first := []opentivec.Identifier{sub}
+					if retry == "extend" {
+						first = []opentivec.Identifier{dev, sub}
+						if err := put(s, dev); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if retry == "move" || retry == "inherit" {
+						if err := put(s, other); err != nil {
+							t.Fatal(err)
+						}
+					}
+
+					client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+					t.Cleanup(func() { _ = client.Close() })
+					client.AddHook(&failOnce{match: match, applied: applied})
+					failing := redis.New(client, opt)
+					if err := put(failing, first...); !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("first call: err=%v, want %v", err, context.DeadlineExceeded)
+					}
+					var err error
+					switch retry {
+					case "move":
+						err = put(failing, other, sub)
+					case "inherit":
+						err = failing.InheritBan(ctx, ban.Host, "", other, sub, now)
+					default:
+						err = put(failing, first...)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := put(failing, sub); err != nil {
+						t.Fatal(err)
+					}
+					want := "1"
+					if retry == "move" {
+						want = "2" // It also joined another ban.
+					}
+					if count, err := mr.Get(s.HistoryKey(ban.Scope(), sub)); err != nil || count != want {
+						t.Errorf("history = %q, err=%v, want %s", count, err, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestRejectedExtensionLeavesNoHistory(t *testing.T) {
+	ctx := t.Context()
+	opt := redis.WithClusterHashTags(true)
+	s, mr := newTestStore(t, opt)
+	now := time.Unix(1_800_000_000, 0)
+	ban := opentivec.Ban{Host: "example.com"}
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+	sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "s", TTLMs: 60_000}
+	put := func(s *redis.Store, ids ...opentivec.Identifier) error {
+		_, err := s.PutBan(ctx, ban, ids, now)
+		return err
+	}
+	if err := put(s, dev); err != nil {
+		t.Fatal(err)
+	}
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	client.AddHook(&pointerWatch{beforeWatch: beforeWatch{action: func() {
+		if err := put(s, sub); err != nil {
+			t.Error(err)
+		}
+	}}})
+	if err := put(redis.New(client, opt), dev, sub); !errors.Is(err, goredis.TxFailedErr) {
+		t.Fatalf("extension: err=%v, want %v", err, goredis.TxFailedErr)
+	}
+	if err := put(s, dev); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := mr.Get(s.HistoryKey(ban.Scope(), sub)); err != nil || count != "1" {
+		t.Errorf("history = %q, err=%v, want 1", count, err)
+	}
+}
+
+func TestRepeatedLiftCompletesCleanup(t *testing.T) {
+	stages := map[string]func(name, key string) bool{
+		"commit":   func(name, key string) bool { return name == "del" && strings.Contains(key, "ban:e:") },
+		"pointers": func(name, key string) bool { return name == "eval" && strings.Contains(key, "ban:id:") },
+		"history":  func(name, key string) bool { return name == "del" && strings.Contains(key, "ban:n:") },
+		"finish":   func(name, key string) bool { return name == "del" && strings.HasSuffix(key, ":lift") },
+	}
+	for stage, match := range stages {
+		for _, applied := range []bool{false, true} {
+			for _, rebanned := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/applied=%t/rebanned=%t", stage, applied, rebanned), func(t *testing.T) {
+					ctx := t.Context()
+					opt := redis.WithClusterHashTags(true)
+					s, mr := newTestStore(t, opt)
+					now := time.Unix(1_800_000_000, 0)
+					ban := opentivec.Ban{Host: "example.com"}
+					dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d", TTLMs: 60_000}
+					sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "s", TTLMs: 60_000}
+					entity, err := s.PutBan(ctx, ban, []opentivec.Identifier{dev, sub}, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := s.Link(ctx, ban.Scope(), dev, sub, time.Hour, true, now); err != nil {
+						t.Fatal(err)
+					}
+
+					client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+					t.Cleanup(func() { _ = client.Close() })
+					client.AddHook(&failOnce{match: match, applied: applied})
+					failing := redis.New(client, opt)
+					if err := failing.LiftEntity(ctx, ban.Scope(), entity, now); !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("first lift: err=%v, want %v", err, context.DeadlineExceeded)
+					}
+					later := ""
+					if rebanned {
+						if later, err = s.PutBan(ctx, ban, []opentivec.Identifier{sub}, now); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := failing.LiftEntity(ctx, ban.Scope(), entity, now); err != nil {
+						t.Fatal(err)
+					}
+
+					for _, id := range []opentivec.Identifier{dev, sub} {
+						kept := id.Kind == sub.Kind && rebanned && later != entity
+						if mr.Exists(s.IDKey(ban.Scope(), id)) != kept || mr.Exists(s.HistoryKey(ban.Scope(), id)) != kept {
+							t.Errorf("%s: pointer=%t history=%t, want %t", id.Kind,
+								mr.Exists(s.IDKey(ban.Scope(), id)), mr.Exists(s.HistoryKey(ban.Scope(), id)), kept)
+						}
+						if !kept && (mr.Exists(s.EdgeKey(ban.Scope(), id)) || !mr.Exists(s.ReleaseKey(ban.Scope(), id))) {
+							t.Errorf("%s: edge=%t release=%t, want only the release mark", id.Kind,
+								mr.Exists(s.EdgeKey(ban.Scope(), id)), mr.Exists(s.ReleaseKey(ban.Scope(), id)))
+						}
+					}
+					for _, key := range mr.Keys() {
+						if strings.HasPrefix(key, s.EntityKey(entity)) {
+							t.Errorf("%s was not cleaned up", key)
+						}
+					}
+				})
+			}
+		}
+	}
+}

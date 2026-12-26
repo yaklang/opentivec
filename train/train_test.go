@@ -794,3 +794,58 @@ func TestEvaluateMatcherWeighsHardNegativesPerDevice(t *testing.T) {
 		t.Errorf("metrics = %+v, want FPR 0.8, balanced accuracy 0.6 and 16 of 20 correct", got)
 	}
 }
+
+func TestEvaluateMatcherWeighsPositivesPerDevice(t *testing.T) {
+	repeated := fingerprint.Features{"repeated": "1"}
+	ds := &train.Dataset{Samples: []train.PairSample{{Kind: train.PairHardNegative, Weight: 1, DeviceDigest: "n", B: fingerprint.Features{"n": "1"}}}}
+	for i := range 4 {
+		ds.Samples = append(ds.Samples, train.PairSample{Kind: train.PairWeakPositive, Label: 1, Weight: 1, DeviceDigest: fmt.Sprint(i)})
+	}
+	for range 16 {
+		ds.Samples = append(ds.Samples, train.PairSample{
+			Kind: train.PairWeakPositive, Label: 1, Weight: 1.0 / 16, DeviceDigest: "repeated", B: repeated,
+		})
+	}
+	ds.WeakPositives, ds.HardNegatives = 20, 1
+	// Accepts only the drift of the repeated device, which is one device in five.
+	got := train.EvaluateMatcher(ds, matcherFunc(func(_, b fingerprint.Features) bool { return b["repeated"] != "" }))
+	if math.Abs(got.PositiveRecall-0.2) > 1e-9 || math.Abs(got.BalancedAccuracy-0.6) > 1e-9 ||
+		got.PositiveCorrect != 16 || got.PositiveTotal != 20 {
+		t.Errorf("metrics = %+v, want recall 0.2, balanced accuracy 0.6 and 16 of 20 correct", got)
+	}
+}
+
+func TestRepeatedPositivesOfOneDeviceAreNotSufficientEvidence(t *testing.T) {
+	ts := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
+	build := func(devices, reports int, limit float64) *train.Dataset {
+		var events []telemetry.Event
+		for i := range devices * reports {
+			dev := fmt.Sprintf("dev-%02d", i%devices)
+			events = append(events, telemetry.Event{
+				Kind: telemetry.KindFinger, Time: ts.Add(time.Duration(i) * time.Minute), Owner: "example.com",
+				Finger: &telemetry.FingerEvent{
+					DeviceDigest: dev, TokenDigest: dev, Source: "cookie", Features: makeTestFP(dev, map[string]string{"sc": fmt.Sprint(i / devices)}),
+				},
+			})
+		}
+		return train.BuildDataset(events, train.DatasetOptions{MaxEntityPositiveWeight: limit})
+	}
+	for _, tc := range []struct {
+		devices, reports int
+		limit            float64
+		reason           string
+	}{
+		{1, 21, train.DefaultMaxEntityWeight, "insufficient_positives"},
+		{3, 21, train.DefaultMaxEntityWeight, "insufficient_hard_negatives"},
+		{10, 2, train.DefaultMaxEntityWeight, "insufficient_hard_negatives"},
+		{1, 11, 0, "insufficient_hard_negatives"},
+	} {
+		report, err := train.TrainMatcher(build(tc.devices, tc.reports, tc.limit), train.MatcherTrainConfig{MinPositives: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.Gate.Reason != tc.reason {
+			t.Errorf("%d devices with %d reports, limit %v: gate = %q, want %q", tc.devices, tc.reports, tc.limit, report.Gate.Reason, tc.reason)
+		}
+	}
+}
