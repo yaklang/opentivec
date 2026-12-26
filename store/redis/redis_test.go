@@ -3754,3 +3754,105 @@ func TestRepeatedLiftCompletesCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestLiftEntityKeepsHistoryOfOtherOwners(t *testing.T) {
+	const host = "example.com"
+	start := time.Unix(1_800_000_000, 0)
+	x := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "x", TTLMs: 60_000}
+	y := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "y", TTLMs: 60_000}
+	sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "s"}
+	for _, tagged := range []bool{false, true} {
+		// "legacy" drops the field that entities stored by earlier versions lack.
+		for _, join := range []string{"extend", "absorb", "inherit", "legacy"} {
+			t.Run(fmt.Sprintf("%s/cluster_tags=%t", join, tagged), func(t *testing.T) {
+				ctx := t.Context()
+				s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+				now := start
+				put := func(tenant string, ids ...opentivec.Identifier) string {
+					t.Helper()
+					entity, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant}, ids, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return entity
+				}
+				for _, tenant := range []string{"north", "south"} {
+					for _, id := range []opentivec.Identifier{x, y} {
+						if err := s.Link(ctx, opentivec.Owner(host, tenant), id, sub, time.Hour, false, now); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				put("south", y)
+				now = now.Add(2 * time.Minute)
+				mr.FastForward(2 * time.Minute)
+
+				entity := put("north", y)
+				switch join {
+				case "extend":
+					put("north", y, x)
+					put("south", x)
+				case "absorb", "legacy":
+					put("south", x)
+					put("north", y, x)
+				case "inherit":
+					put("south", x)
+					if err := s.InheritBan(ctx, host, "", y, x, now); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if join == "legacy" {
+					mr.HDel(s.EntityKey(entity), "excluded_owners")
+				}
+				if err := s.LiftEntity(ctx, opentivec.SiteScope(host), entity, now); err != nil {
+					t.Fatal(err)
+				}
+				for _, tc := range []struct {
+					tenant string
+					id     opentivec.Identifier
+					kept   bool
+				}{{"north", x, false}, {"north", y, false}, {"south", x, false}, {"south", y, join != "legacy"}} {
+					if flagged, err := s.Flagged(ctx, host, tc.tenant, tc.id, now); err != nil || flagged != tc.kept {
+						t.Errorf("%s/%s: flagged=%t err=%v, want %t", tc.tenant, tc.id.Digest, flagged, err, tc.kept)
+					}
+					linked, err := s.Linked(ctx, opentivec.Owner(host, tc.tenant), []opentivec.Identifier{tc.id}, nil, now)
+					if err != nil || (len(linked) == 1) != tc.kept {
+						t.Errorf("%s/%s: linked=%+v err=%v, want kept=%t", tc.tenant, tc.id.Digest, linked, err, tc.kept)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A lift must not miss an owner that bans another identifier of the entity meanwhile, even if
+// the entity already had that owner.
+func TestLiftEntityRejectsStaleIdentifierOwners(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			opt := redis.WithClusterHashTags(tagged)
+			s, mr := newTestStore(t, opt)
+			now := time.Unix(1_800_000_000, 0)
+			x := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "x", TTLMs: 60_000}
+			y := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "y", TTLMs: 60_000}
+			put := func(tenant string, ids ...opentivec.Identifier) string {
+				t.Helper()
+				entity, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com", Tenant: tenant}, ids, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return entity
+			}
+			entity := put("north", x, y)
+			put("south", x)
+
+			client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			lifter := redis.New(interleavedRead{client, func() { put("south", y) }}, opt)
+			if err := lifter.LiftEntity(ctx, opentivec.SiteScope("example.com"), entity, now); !errors.Is(err, goredis.TxFailedErr) {
+				t.Fatalf("expected a stale owner conflict, got %v", err)
+			}
+		})
+	}
+}

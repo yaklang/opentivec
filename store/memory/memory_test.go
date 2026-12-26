@@ -1537,3 +1537,67 @@ func TestHitReportsStartOfIdentifierBan(t *testing.T) {
 	check(created, created+20*time.Minute, customA, customB)
 	check(created, created+10*time.Minute, customB, customA)
 }
+
+func TestLiftEntityKeepsHistoryOfOtherOwners(t *testing.T) {
+	const host = "example.com"
+	start := time.Unix(1_800_000_000, 0)
+	x := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "x", TTLMs: 60_000}
+	y := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "y", TTLMs: 60_000}
+	sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "s"}
+	for _, join := range []string{"extend", "absorb", "inherit"} {
+		t.Run(join, func(t *testing.T) {
+			ctx := t.Context()
+			s := memory.New()
+			now := start
+			put := func(tenant string, ids ...opentivec.Identifier) string {
+				t.Helper()
+				entity, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant}, ids, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return entity
+			}
+			for _, tenant := range []string{"north", "south"} {
+				for _, id := range []opentivec.Identifier{x, y} {
+					if err := s.Link(ctx, opentivec.Owner(host, tenant), id, sub, time.Hour, false, now); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			put("south", y)
+			now = now.Add(2 * time.Minute)
+
+			entity := put("north", y)
+			switch join {
+			case "extend":
+				put("north", y, x)
+				put("south", x)
+			case "absorb":
+				put("south", x)
+				put("north", y, x)
+			case "inherit":
+				put("south", x)
+				if err := s.InheritBan(ctx, host, "", y, x, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkBans(t, s, host, map[string][]string{entity: {"x", "y"}}, now)
+			if err := s.LiftEntity(ctx, opentivec.SiteScope(host), entity, now); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				tenant string
+				id     opentivec.Identifier
+				kept   bool
+			}{{"north", x, false}, {"north", y, false}, {"south", x, false}, {"south", y, true}} {
+				if flagged, err := s.Flagged(ctx, host, tc.tenant, tc.id, now); err != nil || flagged != tc.kept {
+					t.Errorf("%s/%s: flagged=%t err=%v, want %t", tc.tenant, tc.id.Digest, flagged, err, tc.kept)
+				}
+				linked, err := s.Linked(ctx, opentivec.Owner(host, tc.tenant), []opentivec.Identifier{tc.id}, nil, now)
+				if err != nil || (len(linked) == 1) != tc.kept {
+					t.Errorf("%s/%s: linked=%+v err=%v, want kept=%t", tc.tenant, tc.id.Digest, linked, err, tc.kept)
+				}
+			}
+		})
+	}
+}

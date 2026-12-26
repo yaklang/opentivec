@@ -389,7 +389,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	fields := active[entity].fields
 
 	var known []opentivec.Identifier
-	var recorded, owners []string
+	recorded := banOwners{all: []string{owner}}
 	createdMs, expiresMs, level := nowMs, int64(0), 1
 	since := make(map[string]int64)
 	if entity != "" {
@@ -399,7 +399,6 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 		if recorded, err = entityOwners(fields); err != nil {
 			return "", "", err
 		}
-		owners = addOwners(recorded, []string{owner})
 		createdMs, _ = strconv.ParseInt(fields["created_ms"], 10, 64)
 		maps.Copy(since, active[entity].since)
 		expiresMs = nowMs + active[entity].leftMs
@@ -435,6 +434,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	}
 
 	limits := make([]time.Duration, len(localIDs))
+	owners := recorded.byIdentifier(known)
 	sources := make(map[string]activeBan)
 	moved := make(map[string][]opentivec.Identifier) // Active entity -> identifiers leaving it.
 	for i := range localIDs {
@@ -444,13 +444,15 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 		setSince(since, localIDs[i], current.bannedSince(localIDs[i], nowMs), createdMs)
 		localIDs[i].TTLMs = max(localIDs[i].TTLMs, current.pointerLeftMs(lasts[i]))
 		limits[i] = max(lasts[i], time.Duration(localIDs[i].TTLMs)*time.Millisecond)
+		key := memberKey(localIDs[i])
+		owners[key] = addOwners(owners[key], []string{owner})
 		if current.leftMs > 0 && source != target {
 			limits[i] = lasts[i] // Any extension changes the entity being left.
 			others, err := entityOwners(current.fields)
 			if err != nil {
 				return "", "", err
 			}
-			owners = addOwners(owners, others)
+			owners[key] = addOwners(owners[key], others.of(localIDs[i]))
 			sources[source] = current
 			moved[source] = append(moved[source], localIDs[i])
 		}
@@ -472,10 +474,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 			"expires_ms", expiresMs,
 			"ids", string(encoded),
 		)
-		if len(owners) > len(recorded) {
-			encoded, _ := json.Marshal(owners)
-			pipe.HSet(ctx, s.entityKey(entity), "owners", string(encoded))
-		}
+		s.setOwners(ctx, pipe, entity, recorded, owners)
 		if !maps.Equal(since, active[target].since) {
 			encoded, _ := json.Marshal(since)
 			pipe.HSet(ctx, s.entityKey(entity), "since", string(encoded))
@@ -613,6 +612,11 @@ func (s *Store) removeIdentifiers(ctx context.Context, pipe goredis.Pipeliner, e
 		members[i] = id.Kind + ":" + id.Digest
 	}
 	removeIdentifiersScript.Eval(ctx, pipe, []string{s.entityKey(entity)}, members...)
+}
+
+// memberKey identifies id within an entity.
+func memberKey(id opentivec.Identifier) string {
+	return id.Kind + ":" + id.Digest
 }
 
 func addOwners(owners, more []string) []string {
@@ -849,19 +853,73 @@ func (s *Store) recordUnrecorded(ctx context.Context, entity string) error {
 	return s.client.SRem(ctx, s.unrecordedKey(entity), recorded...).Err()
 }
 
-// entityOwners returns every owner whose history an entity's bans were recorded under.
-// The "owners" field exists only once a second owner has extended the entity.
-func entityOwners(fields map[string]string) ([]string, error) {
-	var owners []string
+// banOwners holds the owners that banned an entity. excluded lists those that did not ban a
+// given identifier of it, by memberKey.
+type banOwners struct {
+	all      []string
+	excluded map[string][]string
+}
+
+// of returns the owners that banned id.
+func (o banOwners) of(id opentivec.Identifier) []string {
+	excluded := o.excluded[memberKey(id)]
+	return slices.DeleteFunc(slices.Clone(o.all), func(owner string) bool {
+		return slices.Contains(excluded, owner)
+	})
+}
+
+func (o banOwners) byIdentifier(ids []opentivec.Identifier) map[string][]string {
+	owners := make(map[string][]string, len(ids))
+	for _, id := range ids {
+		owners[memberKey(id)] = o.of(id)
+	}
+	return owners
+}
+
+// entityOwners returns the owners whose history an entity's bans were recorded under.
+// The "owners" field exists only once a second owner has extended the entity, and
+// "excluded_owners" only once they banned different identifiers. Entities stored without the
+// latter count every owner for every identifier.
+func entityOwners(fields map[string]string) (banOwners, error) {
+	var owners banOwners
 	if raw := fields["owners"]; raw != "" {
-		if err := json.Unmarshal([]byte(raw), &owners); err != nil {
-			return nil, err
+		if err := json.Unmarshal([]byte(raw), &owners.all); err != nil {
+			return banOwners{}, err
 		}
 	}
-	if last := opentivec.Owner(fields["host"], fields["tenant"]); !slices.Contains(owners, last) {
-		owners = append(owners, last)
+	if raw := fields["excluded_owners"]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &owners.excluded); err != nil {
+			return banOwners{}, err
+		}
+	}
+	if last := opentivec.Owner(fields["host"], fields["tenant"]); !slices.Contains(owners.all, last) {
+		owners.all = append(owners.all, last)
 	}
 	return owners, nil
+}
+
+// setOwners stores the owners of each identifier of entity if they differ from recorded.
+func (s *Store) setOwners(ctx context.Context, pipe goredis.Pipeliner, entity string, recorded banOwners, owners map[string][]string) {
+	all := recorded.all
+	for _, key := range slices.Sorted(maps.Keys(owners)) {
+		all = addOwners(all, owners[key])
+	}
+	if len(all) > len(recorded.all) {
+		encoded, _ := json.Marshal(all)
+		pipe.HSet(ctx, s.entityKey(entity), "owners", string(encoded))
+	}
+	excluded := make(map[string][]string)
+	for key, banned := range owners {
+		for _, owner := range all {
+			if !slices.Contains(banned, owner) {
+				excluded[key] = append(excluded[key], owner)
+			}
+		}
+	}
+	if !maps.EqualFunc(excluded, recorded.excluded, slices.Equal) {
+		encoded, _ := json.Marshal(excluded)
+		pipe.HSet(ctx, s.entityKey(entity), "excluded_owners", string(encoded))
+	}
 }
 
 // errPending reports that another caller has not settled the pointers of an entity yet.
@@ -986,7 +1044,8 @@ func (s *Store) tryCommitBan(ctx context.Context, entity string, previous active
 		if err != nil {
 			return err
 		}
-		stale := current["ids"] != previous.fields["ids"] || current["owners"] != previous.fields["owners"]
+		stale := current["ids"] != previous.fields["ids"] || current["owners"] != previous.fields["owners"] ||
+			current["excluded_owners"] != previous.fields["excluded_owners"]
 		if len(update.keys) > 0 {
 			// Unlike a lift, an update writes or restores the other fields too.
 			stale = !maps.Equal(current, previous.fields)
@@ -1308,7 +1367,8 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 		if err != nil {
 			return err
 		}
-		owners := recorded
+		// Whoever banned from also bans to.
+		toOwners := recorded.of(from)
 		sources := make(map[string]activeBan)
 		source, _ := pointed[0].(string)
 		current := ban
@@ -1323,7 +1383,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 			if err != nil {
 				return err
 			}
-			owners = addOwners(owners, others)
+			toOwners = addOwners(toOwners, others.of(to))
 			sources[source] = current
 		}
 		leftMs = max(leftMs, current.pointerLeftMs(lasts[0]))
@@ -1337,6 +1397,8 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 		toCopy.TTLMs = leftMs
 		toCopy.Linked = true
 		merged, _ := mergeIdentifiers(known, []opentivec.Identifier{toCopy})
+		owners := recorded.byIdentifier(known)
+		owners[memberKey(to)] = addOwners(owners[memberKey(to)], toOwners)
 		encoded, _ := json.Marshal(merged)
 		createdMs, _ := strconv.ParseInt(fields["created_ms"], 10, 64)
 		since := make(map[string]int64)
@@ -1365,10 +1427,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 		}
 		_, err = s.commitBan(ctx, entity, ban, nil, update, func(hash, refs goredis.Pipeliner) {
 			hash.HSet(ctx, s.entityKey(entity), "ids", string(encoded))
-			if len(owners) > len(recorded) {
-				encodedOwners, _ := json.Marshal(owners)
-				hash.HSet(ctx, s.entityKey(entity), "owners", string(encodedOwners))
-			}
+			s.setOwners(ctx, hash, entity, recorded, owners)
 			if !maps.Equal(since, ban.since) {
 				encodedSince, _ := json.Marshal(since)
 				hash.HSet(ctx, s.entityKey(entity), "since", string(encodedSince))
@@ -1409,8 +1468,9 @@ return 1
 
 // LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
 // and writes a 10-minute release mark for its identifiers in the ban's scope. History and edges
-// are removed for every owner that banned the entity. Identifiers that a later ban reassigned to
-// another entity are left untouched. If it fails, repeating it completes the lift.
+// of an identifier are removed for every owner that banned it. Identifiers that a later ban
+// reassigned to another entity are left untouched. If it fails, repeating it completes the
+// lift.
 func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time.Time) error {
 	if s.client == nil {
 		return opentivec.ErrStoreUnavailable
@@ -1468,7 +1528,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 		for i, id := range ids {
 			keys := []string{s.idKey(entScope, id)}
 			if !s.clusterHashTags {
-				for _, owner := range owners {
+				for _, owner := range owners.of(id) {
 					keys = append(keys, s.historyKey(owner, id), s.edgeKey(owner, id))
 				}
 			}
@@ -1508,7 +1568,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 		if released[i].Val() != int64(1) {
 			continue
 		}
-		for _, owner := range owners {
+		for _, owner := range owners.of(id) {
 			pipe.Del(ctx, s.historyKey(owner, id))
 			pipe.Del(ctx, s.edgeKey(owner, id))
 		}

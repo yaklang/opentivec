@@ -46,10 +46,10 @@ type pointerEntry struct {
 	expiresAt time.Time
 }
 
-// banEntity is a ban record with every owner whose history its bans were recorded under.
+// banEntity is a ban record with the owners that banned each of its identifiers, by idKey.
 type banEntity struct {
 	opentivec.BanRecord
-	owners []string
+	owners map[string][]string
 }
 
 type counterEntry struct {
@@ -183,7 +183,7 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 		createdAt time.Time
 		expiresMs int64
 		level     int
-		owners    []string
+		owners    = make(map[string][]string)
 	)
 	if existing != nil {
 		entityID = existing.ID
@@ -209,15 +209,14 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 		level = 1
 	}
 
-	owners = addOwners(owners, []string{owner})
-
 	nowMs := now.UnixMilli()
 	for i := range localIDs {
 		localIDs[i].TTLMs = scaleTTL(localIDs[i].TTLMs, level)
 		since := s.bannedSinceLocked(scope, localIDs[i], now)
 		left, others := s.takeOverLocked(scope, localIDs[i], entityID, now)
 		localIDs[i].TTLMs = max(localIDs[i].TTLMs, left.Milliseconds())
-		owners = addOwners(owners, others)
+		key := idKey(localIDs[i])
+		owners[key] = addOwners(addOwners(owners[key], []string{owner}), others)
 		s.pointers[ptrKey(scope, localIDs[i])] = pointerEntry{
 			entityID:  entityID,
 			since:     since,
@@ -280,7 +279,7 @@ func (s *Store) bannedSinceLocked(scope string, id opentivec.Identifier, now tim
 
 // takeOverLocked prepares id to point to entityID. If id is banned under another entity, it is
 // removed from that entity, which is dropped once it has no identifiers left. It returns how
-// long id stays banned and the owners of the entity it left.
+// long id stays banned and the owners that banned it under the entity it left.
 func (s *Store) takeOverLocked(scope string, id opentivec.Identifier, entityID string, now time.Time) (time.Duration, []string) {
 	ent, left := s.activeBanLocked(scope, id, now)
 	if ent == nil || ent.ID == entityID {
@@ -293,7 +292,9 @@ func (s *Store) takeOverLocked(scope string, id opentivec.Identifier, entityID s
 		delete(s.entities, ent.ID)
 		delete(s.index[scope], ent.ID)
 	}
-	return left, ent.owners
+	owners := ent.owners[idKey(id)]
+	delete(ent.owners, idKey(id))
+	return left, owners
 }
 
 func addOwners(owners, more []string) []string {
@@ -424,7 +425,9 @@ func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to open
 		if until.After(ent.ExpiresAt) {
 			ent.ExpiresAt = until
 		}
-		ent.owners = addOwners(ent.owners, others)
+		// Whoever banned from also bans to.
+		key := idKey(to)
+		ent.owners[key] = addOwners(addOwners(ent.owners[key], ent.owners[idKey(from)]), others)
 		toCopy := to
 		toCopy.TTLMs = left.Milliseconds()
 		toCopy.Linked = true
@@ -440,8 +443,8 @@ func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to open
 
 // LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
 // and writes a 10-minute release mark for its identifiers in the ban's scope. History and edges
-// are removed for every owner that banned the entity. Identifiers that a later ban reassigned to
-// another entity are left untouched.
+// of an identifier are removed for every owner that banned it. Identifiers that a later ban
+// reassigned to another entity are left untouched.
 func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -467,7 +470,7 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 			continue
 		}
 		delete(s.pointers, pk)
-		for _, owner := range ent.owners {
+		for _, owner := range ent.owners[idKey(id)] {
 			delete(s.history, histKey(owner, id))
 			delete(s.edges, edgeKey(owner, id))
 		}
@@ -1028,6 +1031,10 @@ func (s *Store) graceActiveLocked(ban opentivec.Ban, now time.Time) bool {
 	return slices.ContainsFunc(keys, func(key string) bool {
 		return now.Before(s.graceKeys[key]) || now.Before(s.releaseMarks[key].expiresAt)
 	})
+}
+
+func idKey(id opentivec.Identifier) string {
+	return id.Kind + "|" + id.Digest
 }
 
 func ptrKey(scope string, id opentivec.Identifier) string {
