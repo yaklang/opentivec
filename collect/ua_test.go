@@ -1,6 +1,9 @@
 package collect
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseUAFlagsClientClasses(t *testing.T) {
 	const chromeWin = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -63,5 +66,35 @@ func TestParseUABrowserFamilyOnIOS(t *testing.T) {
 				t.Fatalf("got %q/%d, want %q/%d", got.BrowserFamily, got.BrowserMajor, tc.family, tc.major)
 			}
 		})
+	}
+}
+
+func TestLongUserAgentIsFullyInspected(t *testing.T) {
+	pad := "Mozilla/5.0 (" + strings.Repeat("x", 400) + ") "
+
+	got := ParseUA(pad + "HeadlessChrome/120.0 Safari/537.36")
+	if !got.IsHeadless || got.BrowserChrome || got.BrowserFamily != "headlesschrome" {
+		t.Errorf("headless: got %+v", got)
+	}
+	if got := ParseUAFlags(pad + "sqlmap/1.8"); !got.IsScanner {
+		t.Errorf("scanner: got %+v", got)
+	}
+	if _, reason := CheckHTTPMetaConsistency(HTTPMeta{SecCHUA: `"Chromium";v="131"`}, ParseUA(pad+"Firefox/133.0")); reason != "sec_ch_ua_for_non_chromium" {
+		t.Errorf("client hints: reason %q", reason)
+	}
+	if _, reason := CheckHTTPMetaConsistency(HTTPMeta{SecFetchMode: "cors"}, ParseUA(pad+"Trident/7.0")); reason != "legacy_ua_with_sec_fetch" {
+		t.Errorf("legacy browser: reason %q", reason)
+	}
+	if _, reason := CheckTLSMetaConsistency(ParseUA(pad+"Chrome/120.0"), "t10d1516h2_8daaf6152771_e5627efa2ab1"); reason != "legacy_tls_for_browser_ua" {
+		t.Errorf("legacy TLS: reason %q", reason)
+	}
+}
+
+func TestParseUAFlagsAllocations(t *testing.T) {
+	for size, want := range map[int]float64{384: 0, 385: 1} {
+		ua := strings.Repeat("X", size)
+		if got := testing.AllocsPerRun(100, func() { ParseUAFlags(ua) }); got != want {
+			t.Errorf("%d bytes: %v allocations, want %v", size, got, want)
+		}
 	}
 }
