@@ -101,6 +101,8 @@ func runMatcher(args []string, stdout, stderr io.Writer) error {
 		Profile:                     prof,
 		MaxWeakNegatives:            *weakNeg,
 		MaxObservationsPerDevice:    train.DefaultMaxObservationsPerDevice,
+		MinDeviceAge:                train.DefaultMinDeviceAge,
+		MaxObservationsPerNetwork:   train.DefaultMaxObservationsPerNetwork,
 		MaxEntityPositiveWeight:     train.DefaultMaxEntityWeight,
 		MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
 	})

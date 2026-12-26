@@ -13,7 +13,7 @@ The system SHALL emit structured JSON-serializable telemetry events (`finger`, `
 #### Scenario: Finger report emits credential-scoped observation event with probation status
 
 - **WHEN** a client submits a valid fingerprint report under an active recovery-probation credential
-- **THEN** the system emits a `finger` event containing a non-empty `ID`, `Owner`, `DeviceDigest`, `TokenDigest`, identity `Source`, `Probation` set to `true`, scoped `Features`, and `Churn` count
+- **THEN** the system emits a `finger` event containing a non-empty `ID`, `Owner`, `DeviceDigest`, `TokenDigest`, identity `Source`, `Probation` set to `true`, scoped `Features`, `Churn` count, the device's issue time as `FirstSeen`, and a `NetworkDigest` of the client's /24 (IPv4) or /48 (IPv6) network
 
 #### Scenario: Post-probation or fresh finger report records non-probation status
 

@@ -179,7 +179,7 @@ func TestCLIMatcherLearnsOnlyWithIndependentEvidence(t *testing.T) {
 		}
 		for i := range 11 {
 			events = append(events, telemetry.Event{
-				Owner: "site", Kind: telemetry.KindFinger, Time: now.Add(time.Duration(i) * time.Second),
+				Owner: "site", Kind: telemetry.KindFinger, Time: now.Add(time.Duration(i) * 6 * time.Hour),
 				Finger: &telemetry.FingerEvent{DeviceDigest: dev, TokenDigest: dev, Features: fp, Source: "cookie"},
 			})
 		}
@@ -202,6 +202,9 @@ func TestCLIMatcherLearnsOnlyWithIndependentEvidence(t *testing.T) {
 	fallback, err := infer.LoadMatcher(runTraining(t, "matcher", events))
 	if err != nil || fallback.Learned() || len(fallback.Model().FeatureWeights) == 0 {
 		t.Fatalf("empty holdout must keep calibrated rules: %v", err)
+	}
+	if got, prior := fallback.Model().FeatureWeights["gl"], float64(fingerprint.Weights["gl"]); got == prior {
+		t.Fatalf("returning devices did not calibrate the gl weight %v", got)
 	}
 	for _, dev := range []string{"b", "c"} { // Validation side.
 		addDevice(dev)

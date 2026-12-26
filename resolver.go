@@ -418,14 +418,10 @@ func (er *EntityResolver) resolveStrongLocked(owner, strongID string, profile Cl
 
 	base, ok := er.strong[key]
 	if !ok || now.Sub(base.lastSeen) > er.cfg.Window {
-		if len(er.strong) >= er.cfg.MaxStrongProfiles {
-			er.evictExpiredStrongLocked(now)
-			evictOldest(er.strong, er.cfg.MaxStrongProfiles, func(b *strongBaseline) time.Time { return b.lastSeen })
-		}
-		er.strong[key] = &strongBaseline{
+		er.storeStrongLocked(key, &strongBaseline{
 			profile:  profile,
 			lastSeen: now,
-		}
+		}, now)
 		return res
 	}
 
@@ -433,6 +429,15 @@ func (er *EntityResolver) resolveStrongLocked(owner, strongID string, profile Cl
 	res.DriftDetected = res.DriftReason != ""
 	base.lastSeen = now
 	return res
+}
+
+// storeStrongLocked saves a baseline. Only a key that is not tracked yet needs room in a full map.
+func (er *EntityResolver) storeStrongLocked(key string, base *strongBaseline, now time.Time) {
+	if _, ok := er.strong[key]; !ok && len(er.strong) >= er.cfg.MaxStrongProfiles {
+		er.evictExpiredStrongLocked(now)
+		evictOldest(er.strong, er.cfg.MaxStrongProfiles, func(b *strongBaseline) time.Time { return b.lastSeen })
+	}
+	er.strong[key] = base
 }
 
 // resolveStrongShared resolves a strong identity against the baseline kept in store. The local
@@ -466,12 +471,7 @@ func (er *EntityResolver) resolveStrongShared(ctx context.Context, store Identit
 	next.lastSeen = now
 	er.mu.Lock()
 	defer er.mu.Unlock()
-	if len(er.strong) >= er.cfg.MaxStrongProfiles {
-		er.evictExpiredStrongLocked(now)
-	}
-	if _, ok := er.strong[key]; ok || len(er.strong) < er.cfg.MaxStrongProfiles {
-		er.strong[key] = &next
-	}
+	er.storeStrongLocked(key, &next, now)
 	return ResolvedEntity{
 		EntityKey:     "strong:" + strongID,
 		Anchor:        AnchorStrong,

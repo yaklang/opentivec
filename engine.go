@@ -808,9 +808,14 @@ func (e *Engine) recordFingerprintClaimsWithSnap(ctx context.Context, r *http.Re
 	owner := Owner(r.Host, tenant)
 	ip := e.clientIP(r)
 
-	network := ""
-	if ip != "" && e.sharedNetworkReason(ctx, r, owner, ip, now) == "" {
-		network = RecoveryNetwork(ip)
+	clientNet := RecoveryNetwork(ip)
+	netDigest := ""
+	if clientNet != "" {
+		netDigest = IdentityDigest(e.secret, "network", clientNet)
+	}
+	network := clientNet
+	if e.sharedNetworkReason(ctx, r, owner, ip, now) != "" {
+		network = ""
 	}
 
 	deviceDigest := IdentityDigest(e.secret, KindDevice, deviceID)
@@ -834,12 +839,14 @@ func (e *Engine) recordFingerprintClaimsWithSnap(ctx context.Context, r *http.Re
 	}
 	e.emitTelemetry(ctx, now, owner, telemetry.KindFinger, func(ev *telemetry.Event) {
 		ev.Finger = &telemetry.FingerEvent{
-			DeviceDigest: deviceDigest,
-			TokenDigest:  tokDigest,
-			Source:       source,
-			Probation:    probation,
-			Features:     maps.Clone(features),
-			Churn:        churn,
+			DeviceDigest:  deviceDigest,
+			TokenDigest:   tokDigest,
+			Source:        source,
+			Probation:     probation,
+			Features:      maps.Clone(features),
+			Churn:         churn,
+			FirstSeen:     claims.IssuedAt,
+			NetworkDigest: netDigest,
 		}
 	})
 	if e.onFingerprint != nil {

@@ -107,6 +107,10 @@ type FingerEvent struct {
 	Probation    bool                 `json:"probation,omitempty"`
 	Features     fingerprint.Features `json:"features"`
 	Churn        int                  `json:"churn,omitempty"`
+	// FirstSeen is when the device identity was issued.
+	FirstSeen time.Time `json:"first_seen,omitzero"`
+	// NetworkDigest identifies the client's /24 (IPv4) or /48 (IPv6) network.
+	NetworkDigest string `json:"network_digest,omitempty"`
 }
 
 // RecoverEvent records the baseline Candidate fingerprint and incoming Current fingerprint
