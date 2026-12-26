@@ -406,6 +406,9 @@ func effectiveTrustForEgress(in EgressEvaluationInput, shared, hasAdversarialSig
 	if in.EntityFlagged {
 		return TrustAssessment{Level: TrustNone, VetoReason: "recent_ban_history"}
 	}
+	if in.SignalsUnknown {
+		return TrustAssessment{Level: TrustNone, VetoReason: "signals_unknown"}
+	}
 	// On a shared egress where Engine only matched a collateral IP ban (e.g. static corporate NAT
 	// CIDR not spared by busy-egress), Engine marks Decision.Trust as active_ban. Re-evaluate the
 	// entity's own strong identity using the effective TrustConfig without treating the collateral
@@ -420,7 +423,6 @@ func effectiveTrustForEgress(in EgressEvaluationInput, shared, hasAdversarialSig
 			HasDeviceIdentity:  in.HasDeviceIdentity,
 			DeviceAge:          in.DeviceAge,
 			CleanHistoryAge:    in.DeviceAge,
-			SignalsUnknown:     in.SignalsUnknown,
 		}, trustCfg)
 	}
 	return in.Trust

@@ -349,3 +349,41 @@ func TestEgressIsolationPolicy_SharedNATCollateralActiveBanVsEntityVeto(t *testi
 		t.Fatalf("flagged entity must never receive collateral protection: %+v", flagged)
 	}
 }
+
+func TestEgressIsolationPolicy_UnknownSignalsWithholdTrust(t *testing.T) {
+	established := EgressEvaluationInput{
+		SharedNetwork:      true,
+		SharedReason:       SharedReasonConfiguredCIDR,
+		HasVerifiedSubject: true,
+		HasDeviceIdentity:  true,
+		DeviceAge:          72 * time.Hour,
+		Trust:              TrustAssessment{Level: TrustHigh, Score: 1},
+	}
+	ambiguous := established
+	ambiguous.Certainty = EvidenceAmbiguous
+	ipHit := established
+	ipHit.EgressIPHitOnly = true
+	incident := established
+	incident.EgressIncidentActive = true
+	incident.Trust = TrustAssessment{} // protected by device age alone
+
+	for _, tc := range []struct {
+		name           string
+		in             EgressEvaluationInput
+		known, unknown PolicyAction
+	}{
+		{"ambiguous evidence", ambiguous, ActionMonitor, ActionBlock},
+		{"IP hit", ipHit, ActionAllow, ActionChallenge},
+		{"incident on the egress", incident, ActionAllow, ActionChallenge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if dec := DefaultEgressIsolationPolicy().Evaluate(tc.in); dec.Action != tc.known || !dec.Protected {
+				t.Fatalf("known signals: %+v, want %s and protected", dec, tc.known)
+			}
+			tc.in.SignalsUnknown = true
+			if dec := DefaultEgressIsolationPolicy().Evaluate(tc.in); dec.Action != tc.unknown || dec.Protected || dec.AllowIPBan {
+				t.Fatalf("unknown signals: %+v, want %s without protection or IP ban", dec, tc.unknown)
+			}
+		})
+	}
+}
