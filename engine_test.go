@@ -516,6 +516,31 @@ func TestEnsureDevicePriorityAndRecovery(t *testing.T) {
 	}
 }
 
+func TestDeviceCookieMaxAgeNearExpiry(t *testing.T) {
+	expires := time.Unix(1_800_000_000, 0)
+	tok := SealDeviceToken("secret", "example.com", NewDeviceID(), expires)
+	for _, tc := range []struct {
+		now  time.Time
+		want int
+	}{
+		{expires.Add(-time.Minute), 60},
+		{expires.Add(-500 * time.Millisecond), 1},
+		{expires, 1},
+		{expires.Add(500 * time.Millisecond), 1},
+	} {
+		eng, err := NewEngine(Config{Secret: "secret", Store: &stubStore{}, Now: func() time.Time { return tc.now }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		_, _, source := eng.EnsureDeviceClaims(rec, httptest.NewRequest(http.MethodPost, "https://example.com/otv/report", nil), tok, nil)
+		cookies := rec.Result().Cookies()
+		if source != SourceRestore || len(cookies) != 1 || cookies[0].Value != tok || cookies[0].MaxAge != tc.want {
+			t.Errorf("%v from expiry: source=%q cookies=%+v, want Max-Age=%d", tc.now.Sub(expires), source, cookies, tc.want)
+		}
+	}
+}
+
 func TestRecoveryRegistrationFailureIssuesOnlyFreshCredential(t *testing.T) {
 	for _, cause := range []error{ErrStoreUnavailable, ErrRecoveryCapacity} {
 		st := &stubStore{markErr: cause, recoverResult: RecoverMatch{ID: NewDeviceID(), Account: true}}

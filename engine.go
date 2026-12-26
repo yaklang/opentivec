@@ -1411,10 +1411,8 @@ func (e *Engine) issueDeviceClaims(w http.ResponseWriter, r *http.Request, claim
 		if e.cookieSecure != nil {
 			secure = *e.cookieSecure
 		}
-		maxAge := int(e.deviceLifetime.Seconds())
-		if !sealed.ExpiresAt.IsZero() && sealed.ExpiresAt.After(now) {
-			maxAge = int(sealed.ExpiresAt.Sub(now).Seconds())
-		}
+		// A token stays valid through its expiry second, and http.Cookie omits a zero MaxAge.
+		maxAge := max(1, int(sealed.ExpiresAt.Sub(now).Seconds()))
 		http.SetCookie(w, &http.Cookie{
 			Name:     e.cookieName,
 			Value:    token,
