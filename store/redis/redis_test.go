@@ -3434,3 +3434,106 @@ func TestLinkUpgradeCompatibilityWithLegacyObservedScores(t *testing.T) {
 		t.Fatalf("no-TTL legacy after write = %+v err=%v, want 2 members", linked, err)
 	}
 }
+
+func TestLinkFullCapRollingUpgradeHealsPTTLAndReadsAtomically(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t)
+	t0 := time.Unix(1_800_000_000, 0).UTC()
+	owner := opentivec.Owner("example.com", "")
+	asset := opentivec.Identifier{Kind: "asset", Digest: "asset-cap", Label: "asset-cap"}
+	spreads := map[string][]string{"asset": {opentivec.KindSubject, opentivec.KindSession}}
+	edgeKey := s.EdgeKey(owner, asset)
+
+	// Fill to maxEdges (64) with 30m long edges.
+	for i := range 64 {
+		id := opentivec.Identifier{
+			Kind:   opentivec.KindSubject,
+			Digest: fmt.Sprintf("long-%02d", i),
+			Label:  fmt.Sprintf("long-%02d", i),
+		}
+		if err := s.Link(ctx, owner, asset, id, 30*time.Minute, false, t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate an old node writing a 4m legacy edge at t=1m:
+	// old ZADD + ZREMRANGEBYRANK evicts its own lowest-score legacy entry, leaving
+	// 64 new-format entries (#legacy == 0), then old PEXPIRE truncates TTL to 4m.
+	mr.FastForward(1 * time.Minute)
+	mr.SetTTL(edgeKey, 4*time.Minute)
+
+	// At t=2m, a new node writes a short 4m edge (evicted by cap, #legacy == 0).
+	// PTTL must still heal back to >= 28m for the surviving 64 long edges.
+	mr.FastForward(1 * time.Minute)
+	t2 := t0.Add(2 * time.Minute)
+	shortNew := opentivec.Identifier{Kind: opentivec.KindSession, Digest: "short-new", Label: "short-new"}
+	if err := s.Link(ctx, owner, asset, shortNew, 4*time.Minute, false, t2); err != nil {
+		t.Fatal(err)
+	}
+	if ttl := mr.TTL(edgeKey); ttl < 28*time.Minute {
+		t.Fatalf("after short write at cap, TTL = %v, want >= 28m", ttl)
+	}
+
+	// Truncate again and verify a duplicate write (no score change) also heals PTTL.
+	mr.SetTTL(edgeKey, 4*time.Minute)
+	dupLong := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "long-00", Label: "long-00"}
+	if err := s.Link(ctx, owner, asset, dupLong, 4*time.Minute, false, t2); err != nil {
+		t.Fatal(err)
+	}
+	if ttl := mr.TTL(edgeKey); ttl < 28*time.Minute {
+		t.Fatalf("after duplicate write at cap, TTL = %v, want >= 28m", ttl)
+	}
+
+	// Advance to t=6m: all 64 long edges must still survive.
+	mr.FastForward(4 * time.Minute)
+	linked, err := s.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t0.Add(6*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 64 {
+		t.Fatalf("at t=6m linked count = %d, want 64", len(linked))
+	}
+
+	// Verify Linked issues exactly 1 Redis command (ZRANGE WITHSCORES) per source key,
+	// providing a single-command atomic snapshot across concurrent legacy migration.
+	client := goredis.NewClient(&goredis.Options{
+		Addr:            mr.Addr(),
+		PoolSize:        1,
+		DisableIdentity: true,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Ping(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	var cmdNames []string
+	client.AddHook(pipelineCmdCounterHook{onPipeline: func(cmds []goredis.Cmder) {
+		for _, c := range cmds {
+			cmdNames = append(cmdNames, c.Name())
+		}
+	}})
+	hookStore := redis.New(client)
+	got, err := hookStore.Linked(ctx, owner, []opentivec.Identifier{asset}, spreads, t0.Add(6*time.Minute))
+	if err != nil || len(got) != 64 {
+		t.Fatalf("hooked Linked = %d err=%v, want 64", len(got), err)
+	}
+	if len(cmdNames) != 1 || cmdNames[0] != "zrange" {
+		t.Fatalf("Linked issued commands %v for 1 key, want [zrange]", cmdNames)
+	}
+}
+
+type pipelineCmdCounterHook struct {
+	onPipeline func([]goredis.Cmder)
+}
+
+func (pipelineCmdCounterHook) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+func (pipelineCmdCounterHook) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return next
+}
+func (h pipelineCmdCounterHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		if h.onPipeline != nil {
+			h.onPipeline(cmds)
+		}
+		return next(ctx, cmds)
+	}
+}

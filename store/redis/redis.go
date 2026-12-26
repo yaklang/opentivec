@@ -1502,11 +1502,15 @@ const edgeExpOffset int64 = 1_000_000_000_000_000
 
 // linkEdgeLua maintains per-member expiration timestamps in a single-key ZSET
 // while staying backward-compatible with legacy observation-time entries:
-// - migrates any legacy members (score < offset) to offset + nowMs + PTTL
-// - prunes only expired new-format members in [offset, offset + nowMs]
-// - monotonically updates member expiry only when the new expScore is greater
-// - enforces maxEdges by evicting the earliest-expiring members
-// - extends key PTTL only when needed so shorter renewals never cut longer edges short
+//   - migrates any legacy members (score < offset) to offset + nowMs + PTTL
+//   - prunes only expired new-format members in [offset, offset + nowMs]
+//   - monotonically updates member expiry only when the new expScore is greater
+//   - enforces maxEdges by evicting the earliest-expiring members
+//   - reconciles key PTTL against the highest surviving member expiry so shorter
+//     renewals never cut longer edges short and rolling-upgrade PTTL truncation
+//     from legacy writers is healed on the next new write (rolling-upgrade note:
+//     if a legacy writer truncates PTTL and no new write arrives before that
+//     truncated TTL elapses, Redis expires the key as usual).
 const linkEdgeLua = `
 local offset = tonumber(ARGV[1])
 local nowMs = tonumber(ARGV[2])
@@ -1533,10 +1537,8 @@ end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], ARGV[1], nowScoreStr)
 
 local cur = redis.call('ZSCORE', KEYS[1], member)
-local updated = false
 if (not cur) or (expScore > tonumber(cur)) then
 	redis.call('ZADD', KEYS[1], expScoreStr, member)
-	updated = true
 end
 
 local card = redis.call('ZCARD', KEYS[1])
@@ -1546,19 +1548,15 @@ end
 
 local curPttl = redis.call('PTTL', KEYS[1])
 local wantPttl = ttlMs
-if #legacy > 0 then
-	local top = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')
-	if #top == 2 then
-		local maxRem = tonumber(top[2]) - offset - nowMs
-		if maxRem > wantPttl then
-			wantPttl = maxRem
-		end
+local top = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')
+if #top == 2 then
+	local maxRem = tonumber(top[2]) - offset - nowMs
+	if maxRem > wantPttl then
+		wantPttl = maxRem
 	end
 end
-if curPttl < 0 or ((updated or #legacy > 0) and curPttl < wantPttl) then
-	if wantPttl > 0 then
-		redis.call('PEXPIRE', KEYS[1], wantPttl)
-	end
+if wantPttl > 0 and (curPttl < 0 or curPttl < wantPttl) then
+	redis.call('PEXPIRE', KEYS[1], wantPttl)
 end
 return 1
 `
@@ -1631,29 +1629,16 @@ func (s *Store) Linked(ctx context.Context, owner string, ids []opentivec.Identi
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 
-	liveMin := "(" + strconv.FormatInt(edgeExpOffset+nowMs, 10)
-	legacyMax := "(" + strconv.FormatInt(edgeExpOffset, 10)
+	// Read each edge ZSET in one atomic ZRANGE WITHSCORES command (bounded by
+	// maxEdges) so concurrent legacy-to-new migration never splits a member across
+	// two range queries.
 	pipe := s.client.Pipeline()
-	type edgeRead struct {
-		from   opentivec.Identifier
-		live   *goredis.StringSliceCmd
-		legacy *goredis.StringSliceCmd
-	}
-	var reads []edgeRead
+	var reads []*goredis.ZSliceCmd
+	var froms []opentivec.Identifier
 	for _, id := range ids {
 		if len(spreads[id.Kind]) > 0 {
-			key := s.edgeKey(owner, id)
-			reads = append(reads, edgeRead{
-				from: id,
-				live: pipe.ZRangeByScore(ctx, key, &goredis.ZRangeBy{
-					Min: liveMin,
-					Max: "+inf",
-				}),
-				legacy: pipe.ZRangeByScore(ctx, key, &goredis.ZRangeBy{
-					Min: "-inf",
-					Max: legacyMax,
-				}),
-			})
+			reads = append(reads, pipe.ZRangeWithScores(ctx, s.edgeKey(owner, id), 0, -1))
+			froms = append(froms, id)
 		}
 	}
 	if len(reads) == 0 {
@@ -1668,23 +1653,30 @@ func (s *Store) Linked(ctx context.Context, owner string, ids []opentivec.Identi
 		seen[id.Kind+":"+id.Digest] = true
 	}
 
+	legacyBound := float64(edgeExpOffset)
+	minLiveScore := float64(edgeExpOffset + nowMs)
 	var out []opentivec.Identifier
-	for _, read := range reads {
-		allowed := spreads[read.from.Kind]
-		for _, members := range [][]string{read.live.Val(), read.legacy.Val()} {
-			for _, member := range members {
-				parts := strings.SplitN(member, "|", 3)
-				if len(parts) != 3 || !slices.Contains(allowed, parts[0]) || seen[parts[0]+":"+parts[1]] {
-					continue
-				}
-				seen[parts[0]+":"+parts[1]] = true
-				out = append(out, opentivec.Identifier{
-					Kind:   parts[0],
-					Digest: parts[1],
-					Label:  parts[2],
-					Linked: true,
-				})
+	for i, read := range reads {
+		allowed := spreads[froms[i].Kind]
+		for _, z := range read.Val() {
+			if z.Score >= legacyBound && z.Score <= minLiveScore {
+				continue
 			}
+			member, ok := z.Member.(string)
+			if !ok {
+				continue
+			}
+			parts := strings.SplitN(member, "|", 3)
+			if len(parts) != 3 || !slices.Contains(allowed, parts[0]) || seen[parts[0]+":"+parts[1]] {
+				continue
+			}
+			seen[parts[0]+":"+parts[1]] = true
+			out = append(out, opentivec.Identifier{
+				Kind:   parts[0],
+				Digest: parts[1],
+				Label:  parts[2],
+				Linked: true,
+			})
 		}
 	}
 	return out, nil
