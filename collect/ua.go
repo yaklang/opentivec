@@ -50,7 +50,8 @@ func ParseUA(ua string) UATraits {
 }
 
 // ParseUAFlags extracts the bot, browser, and OS flags of ua without family/version parsing.
-// It performs no heap allocations, so hot paths such as vector extraction can call it per request.
+// It performs no heap allocations for User-Agents of up to 384 bytes and one for longer ones, so
+// hot paths such as vector extraction can call it per request.
 func ParseUAFlags(ua string) UATraits {
 	ua = strings.TrimSpace(ua)
 	if ua == "" {
@@ -58,18 +59,7 @@ func ParseUAFlags(ua string) UATraits {
 	}
 
 	var buf [384]byte
-	n := len(ua)
-	if n > len(buf) {
-		n = len(buf)
-	}
-	for i := 0; i < n; i++ {
-		c := ua[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		buf[i] = c
-	}
-	lu := unsafe.String(&buf[0], n)
+	lu := lowerASCII(buf[:0], ua)
 
 	var t UATraits
 	t.Raw = ua
@@ -105,6 +95,18 @@ func ParseUAFlags(ua string) UATraits {
 	t.BrowserWebView = handheld && isWebViewUALower(lu)
 	t.IsMobile = handheld || t.NativeApp || strings.Contains(lu, "mobile")
 	return t
+}
+
+// lowerASCII returns s in ASCII lowercase, stored in buf if it fits. The result is valid only
+// as long as buf is not modified.
+func lowerASCII(buf []byte, s string) string {
+	buf = append(buf[:0], s...)
+	for i, c := range buf {
+		if c >= 'A' && c <= 'Z' {
+			buf[i] = c + ('a' - 'A')
+		}
+	}
+	return unsafe.String(unsafe.SliceData(buf), len(buf))
 }
 
 func parseBrowserFamilyVersion(uaLower string) (string, int) {

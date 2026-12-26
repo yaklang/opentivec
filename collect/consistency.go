@@ -3,7 +3,6 @@ package collect
 import (
 	"net/http"
 	"strings"
-	"unsafe"
 )
 
 // CheckHTTPHeaderConsistency inspects cross-header contradictions on an incoming HTTP request.
@@ -53,15 +52,7 @@ func CheckHTTPMetaConsistency(h HTTPMeta, ua UATraits) (mismatch bool, reason st
 		strings.TrimSpace(h.SecFetchDest) != ""
 	if hasSecFetch && ua.Raw != "" {
 		var buf [384]byte
-		n := min(len(ua.Raw), len(buf))
-		for i := 0; i < n; i++ {
-			c := ua.Raw[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			buf[i] = c
-		}
-		lu := unsafe.String(&buf[0], n)
+		lu := lowerASCII(buf[:0], ua.Raw)
 		if isLegacyPreSecFetchUALower(lu) && !isDualCoreShellUALower(lu) {
 			return true, "legacy_ua_with_sec_fetch"
 		}

@@ -68,6 +68,9 @@ func ParseReport(
 		return Report{}, http.StatusUnsupportedMediaType, errors.New("collect: unsupported content type")
 	}
 
+	if r.Body == nil {
+		return Report{}, http.StatusBadRequest, errors.New("collect: missing request body")
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, MaxReportBytes+1))
 	if err != nil {
 		return Report{}, http.StatusBadRequest, err
