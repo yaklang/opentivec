@@ -27,8 +27,8 @@ const (
 	SourceFresh     = "fresh"
 	SourceTwinSplit = "twin_split"
 	// SourceRecoverDenied reports that a flagged device was matched but its recovery
-	// credential could not be registered, or that the recovery lookup itself failed;
-	// no identity is issued so the ban history holds.
+	// credential could not be registered, or that the recovery or twin lookup itself
+	// failed; no identity is issued so the ban history holds.
 	SourceRecoverDenied = "recover_denied"
 )
 
@@ -462,10 +462,15 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 
 	// An ordinary request can be the only evidence that the original
 	// credential is still in use. Observe it even when no ban matches.
-	twin := hasClaims && e.isTwinCopy(ctx, owner, claims, now)
+	var twin bool
+	var twinErr error
+	if hasClaims {
+		twin, twinErr = e.isTwinCopy(ctx, owner, claims, now)
+	}
 	lookupIDs := ids
-	if twin {
-		// The replacement's own bans also apply to the credential it replaces.
+	if twin || twinErr != nil {
+		// The replacement's own bans also apply to the credential it replaces. A replacement
+		// exists only for a twin, so looking it up is safe when the twin state is unknown.
 		lookupIDs = append(slices.Clone(ids), e.deviceIdentifier(e.twinDeviceID(claims)))
 	}
 	hits, releasedMs, err := e.store.LookupBans(ctx, r.Host, tenant, lookupIDs, now)
@@ -485,6 +490,10 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 				dec.ExemptReason = reason
 			}
 		}
+	}
+	if twinErr != nil && len(hits) == 0 {
+		// Bans hold without the twin state, but trust in the credential does not.
+		return dec, twinErr
 	}
 	if twin {
 		if _, next := e.splitTwin(w, r, claims, now); next.DeviceID != "" {
@@ -702,7 +711,12 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 	owner := Owner(r.Host, e.tenant(r))
 
 	if tok, c, ok := e.requestDeviceClaims(r, now); ok {
-		if e.isTwinCopy(ctx, owner, c, now) {
+		twin, err := e.isTwinCopy(ctx, owner, c, now)
+		if err != nil {
+			// A failed lookup cannot rule out a twin.
+			return "", DeviceTokenClaims{}, SourceRecoverDenied
+		}
+		if twin {
 			newTok, newClaims := e.splitTwin(w, r, c, now)
 			return newTok, newClaims, SourceTwinSplit
 		}
@@ -716,7 +730,12 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 	}
 
 	if c, ok := e.openRequestDeviceClaims(r, restoreToken, now); ok {
-		if e.isTwinCopy(ctx, owner, c, now) {
+		twin, err := e.isTwinCopy(ctx, owner, c, now)
+		if err != nil {
+			// A failed lookup cannot rule out a twin.
+			return "", DeviceTokenClaims{}, SourceRecoverDenied
+		}
+		if twin {
 			newTok, newClaims := e.splitTwin(w, r, c, now)
 			return newTok, newClaims, SourceTwinSplit
 		}
@@ -1144,12 +1163,11 @@ func (e *Engine) spareEstablishedDevices(busyEgress bool, deviceID string, issue
 	})
 }
 
-func (e *Engine) isTwinCopy(ctx context.Context, owner string, claims DeviceTokenClaims, now time.Time) bool {
+func (e *Engine) isTwinCopy(ctx context.Context, owner string, claims DeviceTokenClaims, now time.Time) (bool, error) {
 	if claims.DeviceID == "" || claims.IssuedAt.IsZero() {
-		return false
+		return false, nil
 	}
-	twin, err := e.store.CheckTwin(ctx, owner, IdentityDigest(e.secret, KindDevice, claims.DeviceID), e.tokenDigest(claims.TokenID), claims.IssuedAt, now)
-	return err == nil && twin
+	return e.store.CheckTwin(ctx, owner, IdentityDigest(e.secret, KindDevice, claims.DeviceID), e.tokenDigest(claims.TokenID), claims.IssuedAt, now)
 }
 
 // twinDeviceID derives the device ID that replaces a twinned credential, so every use of
