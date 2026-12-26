@@ -2,8 +2,11 @@ package opentivec
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // recordStore holds one shared baseline record per identity.
@@ -46,4 +49,99 @@ func TestSharedBaselineLocalCopiesWhenFull(t *testing.T) {
 	// Updating a tracked identity does not sweep the map, so the expired sub:a stays.
 	resolve("sub:c", 63*time.Minute-time.Second)
 	wantTracked("sub:a", "sub:c")
+}
+
+func TestResolverBoundsRetainedStrings(t *testing.T) {
+	long := strings.Repeat("a", 4*maxRetainedBytes)
+	profile := ClientProfile{
+		JA4Stable: long, H2Fingerprint: long, BrowserFamily: long, OSFamily: long,
+		OSMajor: long, PrimaryLang: long, CHPlatform: long,
+	}
+	check := func(what, s string) {
+		t.Helper()
+		if len(s) > maxRetainedBytes {
+			t.Errorf("%s keeps %d bytes, want at most %d", what, len(s), maxRetainedBytes)
+		}
+	}
+	checkProfile := func(p ClientProfile) {
+		t.Helper()
+		for _, s := range []string{p.JA4Stable, p.H2Fingerprint, p.BrowserFamily, p.OSFamily, p.OSMajor, p.PrimaryLang, p.CHPlatform} {
+			check("profile field", s)
+		}
+	}
+	now := time.Date(2026, 12, 12, 2, 0, 0, 0, time.UTC)
+	store := recordStore{}
+	er := NewEntityResolver(ResolverConfig{})
+	// The second pass fills in a baseline and a cluster that started out empty.
+	for _, p := range []ClientProfile{{}, profile} {
+		er.Resolve(long, long, false, "", p, now)
+		er.Resolve(long, "", false, long, p, now)
+		if _, err := er.resolveStrongShared(t.Context(), store, "app", "sub:a", p, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if len(er.strong) != 2 || len(er.buckets) != 1 {
+		t.Fatalf("tracked %d identities and %d buckets, want 2 and 1", len(er.strong), len(er.buckets))
+	}
+	for key, base := range er.strong {
+		check("strong key", key)
+		checkProfile(base.profile)
+	}
+	for key, bucket := range er.buckets {
+		check("bucket key", key)
+		for _, cl := range bucket.clusters {
+			checkProfile(cl.profile)
+		}
+	}
+	for _, record := range store {
+		if len(record) > 8*maxRetainedBytes {
+			t.Errorf("shared record has %d bytes", len(record))
+		}
+	}
+}
+
+func TestResolverDoesNotRetainSourceHeader(t *testing.T) {
+	header := "zh," + strings.Repeat("a", 4*maxRetainedBytes)
+	er := NewEntityResolver(ResolverConfig{})
+	er.Resolve("app", "", false, "sub:a", ClientProfile{PrimaryLang: header[:2]}, time.Now())
+	got := er.strong["app\x00sub:a"].profile.PrimaryLang
+	if got != "zh" || unsafe.StringData(got) == unsafe.StringData(header) {
+		t.Fatalf("baseline language %q shares memory with the header it came from", got)
+	}
+}
+
+func TestResolverComparesOversizedValues(t *testing.T) {
+	long := strings.Repeat("a", 4*maxRetainedBytes)
+	er := NewEntityResolver(ResolverConfig{})
+	resolve := func(lang string) ResolvedEntity {
+		return er.Resolve("app", "", false, "sub:a", ClientProfile{PrimaryLang: lang}, time.Now())
+	}
+	resolve(long + "b")
+	if res := resolve(long + "b"); res.DriftDetected {
+		t.Errorf("unchanged value reported as %s", res.DriftReason)
+	}
+	if res := resolve(long + "c"); !res.DriftDetected {
+		t.Error("different value not reported as drift")
+	}
+}
+
+func TestSharedBaselineAcceptsOversizedStoredValues(t *testing.T) {
+	profile := ClientProfile{PrimaryLang: strings.Repeat("a", 4*maxRetainedBytes)}
+	record, err := json.Marshal(baselineRecord{Version: baselineRecordVersion, Profile: profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := recordStore{"app\x00sub:a": record}
+	er := NewEntityResolver(ResolverConfig{})
+	res, err := er.resolveStrongShared(t.Context(), store, "app", "sub:a", profile, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.DriftDetected {
+		t.Fatalf("unchanged profile reported as %s against a stored record", res.DriftReason)
+	}
+	if len(store["app\x00sub:a"]) >= len(record) {
+		t.Fatal("stored record was not reduced")
+	}
 }
