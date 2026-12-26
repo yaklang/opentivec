@@ -17,7 +17,8 @@
 // order: pointers are still replaced only if unchanged, and the entity is restored if they
 // are not, but a change to the entity that an identifier leaves is no longer noticed once
 // they are. Until the pointers are settled, other updates of the entity wait. If PutBan fails
-// after the ban took effect, repeating it completes the ban history. Multi-key ledger
+// after the ban took effect, repeating it completes the ban history, and repeating a failed
+// LiftEntity completes the lift. Multi-key ledger
 // Lua operations require either a standalone Redis instance or all keys in a single
 // Cluster hash slot.
 package redis
@@ -186,6 +187,12 @@ func (s *Store) pendingKey(entity string) string {
 // and is used only with cluster hash tags.
 func (s *Store) unrecordedKey(entity string) string {
 	return s.entityKey(entity) + ":unrecorded"
+}
+
+// liftKey keeps the fields of a lifted entity until everything that referred to it is cleaned
+// up. It shares the entity's slot and is used only with cluster hash tags.
+func (s *Store) liftKey(entity string) string {
+	return s.entityKey(entity) + ":lift"
 }
 
 func (s *Store) indexKey(scope string) string {
@@ -1403,7 +1410,7 @@ return 1
 // LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
 // and writes a 10-minute release mark for its identifiers in the ban's scope. History and edges
 // are removed for every owner that banned the entity. Identifiers that a later ban reassigned to
-// another entity are left untouched.
+// another entity are left untouched. If it fails, repeating it completes the lift.
 func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time.Time) error {
 	if s.client == nil {
 		return opentivec.ErrStoreUnavailable
@@ -1426,6 +1433,12 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	if err != nil {
 		return nil, err
 	}
+	lifted := len(fields) == 0
+	if lifted && s.clusterHashTags {
+		if fields, err = s.client.HGetAll(ctx, s.liftKey(entityID)).Result(); err != nil {
+			return nil, err
+		}
+	}
 	if len(fields) == 0 {
 		return nil, s.client.ZRem(ctx, s.indexKey(scope), entityID).Err()
 	}
@@ -1443,7 +1456,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	if err := json.Unmarshal([]byte(fields["ids"]), &ids); err != nil {
 		return nil, err
 	}
-	if previous != nil {
+	if previous != nil && !lifted {
 		if _, added := mergeIdentifiers(previous, ids); len(added) > 0 || len(ids) >= len(previous) {
 			return nil, goredis.TxFailedErr
 		}
@@ -1451,11 +1464,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 
 	nowMsStr := strconv.FormatInt(now.UnixMilli(), 10)
 	released := make([]*goredis.Cmd, len(ids))
-	_, err = s.commitBan(ctx, entityID, activeBan{fields: fields}, nil, pointerUpdate{}, func(hash, refs goredis.Pipeliner) {
-		hash.Del(ctx, s.entityKey(entityID))
-		if s.clusterHashTags {
-			hash.Del(ctx, s.unrecordedKey(entityID))
-		}
+	release := func(refs goredis.Pipeliner) {
 		for i, id := range ids {
 			keys := []string{s.idKey(entScope, id)}
 			if !s.clusterHashTags {
@@ -1473,7 +1482,22 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 		if scope != entScope {
 			refs.ZRem(ctx, s.indexKey(scope), entityID)
 		}
-	})
+	}
+	if lifted {
+		pipe := s.client.Pipeline()
+		release(pipe)
+		_, err = pipe.Exec(ctx)
+	} else {
+		_, err = s.commitBan(ctx, entityID, activeBan{fields: fields}, nil, pointerUpdate{}, func(hash, refs goredis.Pipeliner) {
+			hash.Del(ctx, s.entityKey(entityID))
+			if s.clusterHashTags {
+				hash.Del(ctx, s.unrecordedKey(entityID), s.liftKey(entityID))
+				hash.HSet(ctx, s.liftKey(entityID), fields)
+				hash.PExpire(ctx, s.liftKey(entityID), historyWindow)
+			}
+			release(refs)
+		})
+	}
 	if err != nil || !s.clusterHashTags {
 		return ids, err
 	}
@@ -1492,8 +1516,10 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 			pipe.Set(ctx, s.releaseKey(entScope, id), nowMsStr, releaseTTL)
 		}
 	}
-	_, err = pipe.Exec(ctx)
-	return nil, err
+	if _, err = pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	return nil, s.client.Del(ctx, s.liftKey(entityID)).Err()
 }
 
 // ListBans returns all active ban entities in scope. An entity is omitted once none of its
