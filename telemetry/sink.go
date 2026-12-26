@@ -74,7 +74,9 @@ func (jw *JSONLWriter) Emit(_ context.Context, ev Event) {
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		jw.mu.Lock()
-		jw.err = err
+		if jw.err == nil {
+			jw.err = err
+		}
 		jw.mu.Unlock()
 		return
 	}
