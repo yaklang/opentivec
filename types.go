@@ -137,10 +137,13 @@ type Decision struct {
 	TwinSplit     bool
 	ReleasedMs    int64
 	Signals       []string
-	RiskScore     float64
-	RiskLearned   bool
-	Trust         TrustAssessment
-	Entity        ResolvedEntity
+	// SignalsUnknown is true when the signals remembered for the device could not be read,
+	// so Signals may be incomplete.
+	SignalsUnknown bool
+	RiskScore      float64
+	RiskLearned    bool
+	Trust          TrustAssessment
+	Entity         ResolvedEntity
 }
 
 // IdentifierExtractor extracts additional custom strong identifiers (e.g. app_device, api_key, openid, ja4)

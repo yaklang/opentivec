@@ -453,7 +453,8 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	}
 
 	e.evaluateSignals(ctx, r, owner, tenant, deviceID, subject, ip, ids, now, &dec)
-	risk := e.deviceRisk(ctx, owner, claims, now)
+	risk, riskErr := e.deviceRisk(ctx, owner, claims, now)
+	dec.SignalsUnknown = riskErr != nil
 	for _, sig := range e.rememberedSignals(risk) {
 		if !slices.Contains(dec.Signals, sig) {
 			dec.Signals = append(dec.Signals, sig)
@@ -495,12 +496,12 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 		}
 	}
 	if len(hits) > 0 || dec.TwinSplit {
-		dec.Trust = AssessTrust(TrustInput{ActiveBan: len(hits) > 0, TwinSplit: dec.TwinSplit, Signals: dec.Signals}, e.trustCfg)
+		dec.Trust = AssessTrust(TrustInput{ActiveBan: len(hits) > 0, TwinSplit: dec.TwinSplit, Signals: dec.Signals, SignalsUnknown: dec.SignalsUnknown}, e.trustCfg)
 		e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, risk, now, &dec)
 		return dec, nil
 	}
 
-	dec.Trust = e.assessRequestTrust(ctx, r.Host, tenant, subject, deviceID, issued, dec.Signals, now)
+	dec.Trust = e.assessRequestTrust(ctx, r.Host, tenant, subject, deviceID, issued, dec.Signals, dec.SignalsUnknown, now)
 	e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, risk, now, &dec)
 
 	if len(ids) > 0 {
@@ -509,7 +510,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	return dec, nil
 }
 
-func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, deviceID string, issued time.Time, signals []string, now time.Time) TrustAssessment {
+func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, deviceID string, issued time.Time, signals []string, signalsUnknown bool, now time.Time) TrustAssessment {
 	var deviceAge time.Duration
 	if deviceID != "" && !issued.IsZero() && now.After(issued) {
 		deviceAge = now.Sub(issued)
@@ -520,6 +521,7 @@ func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, 
 		DeviceAge:          deviceAge,
 		CleanHistoryAge:    deviceAge,
 		Signals:            signals,
+		SignalsUnknown:     signalsUnknown,
 	}
 	// Fast path: if already vetoed by signals or lacking strong identity, skip store Flagged checks.
 	prelim := AssessTrust(in, e.trustCfg)
@@ -566,7 +568,7 @@ func (e *Engine) BanVisitor(ctx context.Context, r *http.Request, source, reason
 		TenantScope: e.tenantScopeBan,
 	}
 	busyEgress := sharedReason == SharedReasonBusyEgress
-	risk := e.deviceRisk(ctx, owner, claims, now)
+	risk, _ := e.deviceRisk(ctx, owner, claims, now) // the snapshot is best effort
 	_, trigger := buildDecisionRisk(&Decision{
 		DeviceID:    deviceID,
 		Identifiers: ids,
@@ -1239,17 +1241,13 @@ func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner str
 }
 
 // deviceRisk loads what the store remembers about the request's credential. It returns the
-// zero value when the store does not implement DeviceRiskStore or the lookup fails.
-func (e *Engine) deviceRisk(ctx context.Context, owner string, claims DeviceTokenClaims, now time.Time) DeviceRisk {
+// zero value when the store does not implement DeviceRiskStore.
+func (e *Engine) deviceRisk(ctx context.Context, owner string, claims DeviceTokenClaims, now time.Time) (DeviceRisk, error) {
 	rs, ok := e.store.(DeviceRiskStore)
 	if !ok || claims.DeviceID == "" {
-		return DeviceRisk{}
+		return DeviceRisk{}, nil
 	}
-	risk, err := rs.DeviceRisk(ctx, owner, IdentityDigest(e.secret, KindDevice, claims.DeviceID), e.tokenDigest(claims.TokenID), now)
-	if err != nil {
-		return DeviceRisk{}
-	}
-	return risk
+	return rs.DeviceRisk(ctx, owner, IdentityDigest(e.secret, KindDevice, claims.DeviceID), e.tokenDigest(claims.TokenID), now)
 }
 
 // rememberedSignals lists the device's recent browser signals, plus fingerprint_churn

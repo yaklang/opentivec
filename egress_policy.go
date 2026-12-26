@@ -113,6 +113,7 @@ type EgressEvaluationInput struct {
 	Risk                 RiskSnapshot
 	Certainty            EvidenceCertainty
 	Signals              []string
+	SignalsUnknown       bool // true when Signals may be incomplete because a lookup failed
 	TwinSplit            bool // true when the request credential conflicted as a cloned twin
 	EntityFlagged        bool // true when the entity's strong identity (subject/device) has recent ban history
 	EntityBanHit         bool // true when a strong entity identifier (device/subject/session) matched an active ban
@@ -162,6 +163,7 @@ func EgressInputFromDecision(dec Decision, risk RiskSnapshot, certainty Evidence
 		Risk:               risk,
 		Certainty:          certainty,
 		Signals:            dec.Signals,
+		SignalsUnknown:     dec.SignalsUnknown,
 		TwinSplit:          dec.TwinSplit,
 		EntityFlagged:      dec.Trust.VetoReason == "recent_ban_history",
 		EntityBanHit:       len(dec.Hits) > 0 && !ipHitOnly,
@@ -418,6 +420,7 @@ func effectiveTrustForEgress(in EgressEvaluationInput, shared, hasAdversarialSig
 			HasDeviceIdentity:  in.HasDeviceIdentity,
 			DeviceAge:          in.DeviceAge,
 			CleanHistoryAge:    in.DeviceAge,
+			SignalsUnknown:     in.SignalsUnknown,
 		}, trustCfg)
 	}
 	return in.Trust
