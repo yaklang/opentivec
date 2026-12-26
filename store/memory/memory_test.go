@@ -1523,4 +1523,17 @@ func TestHitReportsStartOfIdentifierBan(t *testing.T) {
 		check(3*time.Hour+10*time.Minute, 3*time.Hour+20*time.Minute, heir)
 		advance(time.Minute)
 	}
+
+	// Identifiers of another kind do not affect the reported kind's start, even at equal strength.
+	third := id(opentivec.KindDevice, "c", 10*time.Hour)
+	customA := id("custom_a", "a", time.Hour)
+	customB := id("custom_b", "b", time.Hour)
+	created := now.Sub(start)
+	put(third)
+	advance(10 * time.Minute)
+	put(third, customB)
+	advance(10 * time.Minute)
+	put(third, customA)
+	check(created, created+20*time.Minute, customA, customB)
+	check(created, created+10*time.Minute, customB, customA)
 }

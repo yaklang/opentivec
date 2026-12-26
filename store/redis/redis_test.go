@@ -3208,9 +3208,26 @@ func testHitReportsStartOfIdentifierBan(t *testing.T, tagged bool) {
 		advance(time.Minute)
 	}
 
+	// Identifiers of another kind do not affect the reported kind's start, even at equal strength.
+	third := id(opentivec.KindDevice, "c", 10*time.Hour)
+	customA := id("custom_a", "a", time.Hour)
+	customB := id("custom_b", "b", time.Hour)
+	created := now.Sub(start)
+	put(third)
+	advance(10 * time.Minute)
+	put(third, customB)
+	advance(10 * time.Minute)
+	put(third, customA)
+	check(created, created+20*time.Minute, customA, customB)
+	check(created, created+10*time.Minute, customB, customA)
+
 	pipeline, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{Host: host, IDs: []opentivec.Identifier{ip}, Now: now})
 	if err != nil || len(pipeline.Hits) != 1 || !pipeline.Hits[0].Since.Equal(start.Add(3*time.Hour)) {
 		t.Errorf("pipeline hits=%+v err=%v", pipeline.Hits, err)
+	}
+	pipeline, err = s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{Host: host, IDs: []opentivec.Identifier{customA, customB}, Now: now})
+	if err != nil || len(pipeline.Hits) != 1 || pipeline.Hits[0].MatchedKind != customA.Kind || !pipeline.Hits[0].Since.Equal(now) {
+		t.Errorf("pipeline hits=%+v err=%v, want the start of %s", pipeline.Hits, err, customA.Kind)
 	}
 }
 

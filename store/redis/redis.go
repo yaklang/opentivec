@@ -1132,15 +1132,16 @@ func (s *Store) lookupPointers(ctx context.Context, scopes []string, ids []opent
 	return entities, matched, values[pointerCount:], nil
 }
 
-// addMatch records that id references entity. matched keeps each entity's strongest identifiers.
+// addMatch records that id references entity. matched keeps each entity's identifiers of
+// its strongest kind, the first one seen if several are equally strong.
 func addMatch(entities []string, matched map[string][]opentivec.Identifier, entity string, id opentivec.Identifier) []string {
 	known := matched[entity]
 	if len(known) == 0 {
 		entities = append(entities, entity)
-	} else if order := cmp.Compare(kindRank(id.Kind), kindRank(known[0].Kind)); order > 0 {
-		return entities
-	} else if order < 0 {
+	} else if kindRank(id.Kind) < kindRank(known[0].Kind) {
 		known = nil
+	} else if id.Kind != known[0].Kind {
+		return entities
 	}
 	matched[entity] = append(known, id)
 	return entities
