@@ -937,3 +937,40 @@ func TestIsolatedSiteBanIsSeparateFromTenant(t *testing.T) {
 		})
 	}
 }
+
+func TestIsolatedBanProfileExpires(t *testing.T) {
+	const profileTTL = 5 * time.Minute
+	for _, tc := range []struct {
+		name     string
+		existing time.Duration // TTL of an existing profile, 0 for none, -1 for no expiry
+		banTTL   time.Duration
+		want     time.Duration
+	}{
+		{"new profile", 0, time.Minute, profileTTL},
+		{"new profile with a longer ban", 0, 15 * time.Minute, 15 * time.Minute},
+		{"profile without expiry", -1, time.Minute, profileTTL},
+		{"profile with expiry", time.Hour, time.Minute, time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mr := newTestStore(t)
+			dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d1"}
+			key := s.ProfileKey("app.example.com", dev.Kind, dev.Digest)
+			if tc.existing != 0 {
+				mr.HSet(key, "risk_ts", "0")
+			}
+			if tc.existing > 0 {
+				mr.SetTTL(key, tc.existing)
+			}
+			hit, err := s.PutIsolatedBan(t.Context(), redis.IsolatedBanRequest{
+				Host: "app.example.com", ID: dev, Revision: "0:0", TTL: tc.banTTL, ProfileTTL: profileTTL,
+				Now: time.Unix(1_800_000_000, 0),
+			})
+			if err != nil || hit.Entity == "" {
+				t.Fatalf("PutIsolatedBan = %+v, err=%v", hit, err)
+			}
+			if got := mr.TTL(key); mr.HGet(key, "scored_until") == "" || got != tc.want {
+				t.Fatalf("profile TTL = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

@@ -223,6 +223,9 @@ redis.call('PEXPIRE', newEntityKey, ttlMs)
 redis.call('ZADD', indexKey, nowMs + ttlMs, newEntityID)
 redis.call('ZREMRANGEBYSCORE', indexKey, '-inf', nowMs)
 redis.call('HSET', pKey, 'scored_until', tostring(nowMs + ttlMs))
+if redis.call('TTL', pKey) == -1 then
+  redis.call('EXPIRE', pKey, math.max(profileTTLSec, math.ceil(ttlMs / 1000)))
+end
 redis.call('HSET', scoredKey, 'id', newEntityID, 'epoch', epoch, 'created', nowMsStr, 'revision', revision)
 redis.call('EXPIRE', scoredKey, profileTTLSec)
 return { 'CREATED', newEntityID, tostring(ttlMs), nowMsStr }

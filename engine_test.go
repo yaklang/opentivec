@@ -2,8 +2,11 @@ package opentivec
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"testing"
 	"time"
@@ -481,8 +484,13 @@ func TestEnsureDevicePriorityAndRecovery(t *testing.T) {
 		t.Fatalf("expected reissue under parent domain, got id=%q sameTok=%v", gotID, tok == hostTok)
 	}
 	cookies := rec.Result().Cookies()
-	if len(cookies) != 1 || cookies[0].Domain != "example.com" || !cookies[0].Secure || !cookies[0].HttpOnly {
+	if len(cookies) != 2 || cookies[1].Domain != "example.com" || !cookies[1].Secure || !cookies[1].HttpOnly {
 		t.Fatalf("unexpected reissued cookie: %+v", cookies)
+	}
+	// The host-only cookie is removed first, so that a client that stores both under one key
+	// keeps the new one.
+	if old := cookies[0]; old.Name != DefaultDeviceCookieName || old.Domain != "" || old.Path != "/" || old.MaxAge != -1 || !old.Secure {
+		t.Fatalf("host-only cookie is not removed: %+v", old)
 	}
 
 	// 2. Restore token restores cookie when cookie is missing.
@@ -513,6 +521,65 @@ func TestEnsureDevicePriorityAndRecovery(t *testing.T) {
 	}
 	if len(st.markedRecovered) != 1 {
 		t.Fatalf("expected MarkRecovered to be called, got %d", len(st.markedRecovered))
+	}
+}
+
+func TestParentDomainCookieReplacesHostOnlyCookie(t *testing.T) {
+	for _, twin := range []bool{false, true} {
+		t.Run(fmt.Sprintf("twin=%t", twin), func(t *testing.T) {
+			now := time.Now()
+			eng, err := NewEngine(Config{
+				Secret: "secret", Store: &stubStore{twinResult: twin}, CookieDomains: []string{"example.com"},
+				Now: func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			jar, err := cookiejar.New(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			site := &url.URL{Scheme: "https", Host: "app.example.com", Path: "/"}
+			hostTok := SealDeviceToken("secret", site.Host, NewDeviceID(), now.Add(DefaultDeviceLifetime))
+			jar.SetCookies(site, []*http.Cookie{{Name: DefaultDeviceCookieName, Value: hostTok, Path: "/"}})
+
+			req := httptest.NewRequest(http.MethodPost, site.String(), nil)
+			for _, c := range jar.Cookies(site) {
+				req.AddCookie(c)
+			}
+			rec := httptest.NewRecorder()
+			tok, _ := eng.EnsureDevice(rec, req, "", nil)
+			jar.SetCookies(site, rec.Result().Cookies())
+
+			if got := jar.Cookies(site); tok == "" || tok == hostTok || len(got) != 1 || got[0].Value != tok {
+				t.Fatalf("browser cookies = %+v, want only the parent domain token %q", got, tok)
+			}
+		})
+	}
+}
+
+func TestDeviceCookieMaxAgeNearExpiry(t *testing.T) {
+	expires := time.Unix(1_800_000_000, 0)
+	tok := SealDeviceToken("secret", "example.com", NewDeviceID(), expires)
+	for _, tc := range []struct {
+		now  time.Time
+		want int
+	}{
+		{expires.Add(-time.Minute), 60},
+		{expires.Add(-500 * time.Millisecond), 1},
+		{expires, 1},
+		{expires.Add(500 * time.Millisecond), 1},
+	} {
+		eng, err := NewEngine(Config{Secret: "secret", Store: &stubStore{}, Now: func() time.Time { return tc.now }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		_, _, source := eng.EnsureDeviceClaims(rec, httptest.NewRequest(http.MethodPost, "https://example.com/otv/report", nil), tok, nil)
+		cookies := rec.Result().Cookies()
+		if source != SourceRestore || len(cookies) != 1 || cookies[0].Value != tok || cookies[0].MaxAge != tc.want {
+			t.Errorf("%v from expiry: source=%q cookies=%+v, want Max-Age=%d", tc.now.Sub(expires), source, cookies, tc.want)
+		}
 	}
 }
 
