@@ -940,3 +940,25 @@ func TestFingerprintMatcherColdStartSharesProfile(t *testing.T) {
 		t.Fatalf("fpProfileMatcher allocs = %v, want 0", allocs)
 	}
 }
+
+func TestClientIPResolverPort(t *testing.T) {
+	for _, tc := range []struct{ resolved, want string }{
+		{"198.51.100.10:1111", "198.51.100.10"},
+		{" [2001:db8::1]:443 ", "2001:db8::1"},
+		{"198.51.100.10", "198.51.100.10"},
+		{"2001:db8::1", "2001:db8::1"},
+		{"visitor:42", "visitor:42"}, // Not an address.
+		{"", ""},
+	} {
+		eng, err := NewEngine(Config{
+			Secret: "secret", Store: &stubStore{},
+			ClientIPResolver: func(*http.Request) string { return tc.resolved },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := eng.clientIP(httptest.NewRequest(http.MethodGet, "/", nil)); got != tc.want {
+			t.Errorf("client IP for %q = %q, want %q", tc.resolved, got, tc.want)
+		}
+	}
+}

@@ -204,6 +204,7 @@ type SessionResolver func(r *http.Request) string
 type TenantResolver func(r *http.Request) string
 
 // ClientIPResolver extracts the visitor's real client IP from an HTTP request.
+// The port of an address such as http.Request.RemoteAddr is ignored.
 type ClientIPResolver func(r *http.Request) string
 
 // JA4Resolver extracts an optional TLS/JA4 fingerprint string from an HTTP request
