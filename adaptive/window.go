@@ -894,7 +894,8 @@ func validWindowEvent(ev telemetry.Event) bool {
 	case telemetry.KindDecision:
 		return validDecisionEvent(ev.Decision)
 	case telemetry.KindBan:
-		return ev.Ban != nil && ev.Ban.EntityID != ""
+		return ev.Ban != nil && ev.Ban.EntityID != "" &&
+			(ev.Ban.Trigger == nil || isFiniteFloat(ev.Ban.Trigger.FeatureMissingRate))
 	case telemetry.KindLift:
 		return ev.Lift != nil && ev.Lift.EntityID != ""
 	case telemetry.KindFeedback:
