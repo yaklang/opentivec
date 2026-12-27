@@ -66,8 +66,9 @@ type ChannelConfig struct {
 	FeedbackBufferSize int
 	// MaxLossRanges bounds the number of recorded [Start, End] drop intervals per lane. Defaults to 64.
 	MaxLossRanges int
-	// OnDrop receives discarded events on the producer goroutine. It must not
-	// wait for delivery or call back into the channel.
+	// OnDrop receives discarded events on the producer goroutine, or on the closing
+	// or delivering goroutine once CloseContext gives up. It must not wait for
+	// delivery or call back into the channel.
 	OnDrop func(Event)
 }
 
@@ -111,6 +112,10 @@ type ChannelSink struct {
 	stopCh     chan struct{}
 	doneCh     chan struct{}
 
+	// ctx is passed to target. It is canceled only when CloseContext gives up.
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	emitted             atomic.Uint64
 	delivered           atomic.Uint64
 	dropped             atomic.Uint64
@@ -153,6 +158,7 @@ func NewChannelSink(cfg ChannelConfig) *ChannelSink {
 		riskFeedbackLosses: newLossLog(maxRanges),
 		observationLosses:  newLossLog(maxRanges),
 	}
+	cs.ctx, cs.cancel = context.WithCancel(context.Background())
 	go cs.loop()
 	return cs
 }
@@ -167,14 +173,12 @@ func (cs *ChannelSink) Emit(_ context.Context, ev Event) {
 	if ev.Version == 0 {
 		ev.Version = CurrentVersion
 	}
-	isFeedback := IsFeedbackKind(ev.Kind)
 	lane := cs.obsCh
-	if isFeedback {
+	if IsFeedbackKind(ev.Kind) {
 		lane = cs.feedbackCh
 	}
 	cs.emitted.Add(1)
-	idx := slices.Index(channelKinds[:], ev.Kind)
-	if idx >= 0 {
+	if idx := slices.Index(channelKinds[:], ev.Kind); idx >= 0 {
 		cs.emittedByKind[idx].Add(1)
 	}
 	// Exclude Close's final drain without serializing producers.
@@ -188,7 +192,11 @@ func (cs *ChannelSink) Emit(_ context.Context, ev Event) {
 		}
 	}
 	cs.mu.RUnlock()
-	if idx >= 0 {
+	cs.drop(ev)
+}
+
+func (cs *ChannelSink) drop(ev Event) {
+	if idx := slices.Index(channelKinds[:], ev.Kind); idx >= 0 {
 		cs.droppedByKind[idx].Add(1)
 	}
 	if cs.onDrop != nil {
@@ -199,7 +207,7 @@ func (cs *ChannelSink) Emit(_ context.Context, ev Event) {
 		ts = time.Now().UTC()
 	}
 	cs.dropped.Add(1)
-	if isFeedback {
+	if IsFeedbackKind(ev.Kind) {
 		cs.droppedFeedback.Add(1)
 		cs.feedbackLosses.record(ts)
 		if ev.Kind != KindRecover && ev.Kind != KindTwinSplit {
@@ -265,62 +273,76 @@ func (l *lossLog) snapshot() []TimeRange {
 	return out
 }
 
-func (cs *ChannelSink) deliver(ctx context.Context, ev Event) {
-	if cs.target != nil {
-		cs.target.Emit(ctx, ev)
+func (cs *ChannelSink) deliver(ev Event) {
+	if cs.target != nil && cs.ctx.Err() == nil {
+		cs.target.Emit(cs.ctx, ev)
+	}
+	// Emit reports no result, so an event interrupted by cancellation counts as dropped.
+	if cs.ctx.Err() != nil {
+		cs.drop(ev)
+		return
 	}
 	cs.delivered.Add(1)
 }
 
-func (cs *ChannelSink) drainAvailable(ctx context.Context) {
-	// This worker is the sole reader. Later arrivals cannot extend a flush.
+func (cs *ChannelSink) drainAvailable() {
+	// Later arrivals cannot extend a flush.
 	feedback, observations := len(cs.feedbackCh), len(cs.obsCh)
-	for range feedback {
-		cs.deliver(ctx, <-cs.feedbackCh)
-	}
-	for range observations {
-		cs.deliver(ctx, <-cs.obsCh)
+	cs.drainLane(cs.feedbackCh, feedback)
+	cs.drainLane(cs.obsCh, observations)
+}
+
+// drainLane delivers up to n buffered events. CloseContext may be draining the
+// same lane, so it stops early when the lane is empty.
+func (cs *ChannelSink) drainLane(lane <-chan Event, n int) {
+	for range n {
+		select {
+		case ev := <-lane:
+			cs.deliver(ev)
+		default:
+			return
+		}
 	}
 }
 
 func (cs *ChannelSink) loop() {
 	defer close(cs.doneCh)
-	ctx := context.Background()
 	for {
 		// Control requests must make progress even under sustained feedback.
 		select {
 		case ack := <-cs.flushCh:
-			cs.drainAvailable(ctx)
+			cs.drainAvailable()
 			close(ack)
 			continue
 		case <-cs.stopCh:
-			cs.drainAvailable(ctx)
+			cs.drainAvailable()
 			return
 		default:
 		}
 		select {
 		case ev := <-cs.feedbackCh:
-			cs.deliver(ctx, ev)
+			cs.deliver(ev)
 			continue
 		default:
 		}
 
 		select {
 		case ev := <-cs.feedbackCh:
-			cs.deliver(ctx, ev)
+			cs.deliver(ev)
 		case ev := <-cs.obsCh:
-			cs.deliver(ctx, ev)
+			cs.deliver(ev)
 		case ack := <-cs.flushCh:
-			cs.drainAvailable(ctx)
+			cs.drainAvailable()
 			close(ack)
 		case <-cs.stopCh:
-			cs.drainAvailable(ctx)
+			cs.drainAvailable()
 			return
 		}
 	}
 }
 
 // Flush waits until all events currently buffered in the ChannelSink have been delivered to Target.
+// It returns an error as soon as CloseContext gives up on delivering them, even if Target is still blocked.
 func (cs *ChannelSink) Flush(ctx context.Context) error {
 	if cs == nil {
 		return nil
@@ -329,22 +351,35 @@ func (cs *ChannelSink) Flush(ctx context.Context) error {
 	select {
 	case cs.flushCh <- ack:
 	case <-cs.doneCh:
-		return nil
+		return cs.ctx.Err()
+	case <-cs.ctx.Done():
+		return cs.ctx.Err()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 	select {
 	case <-ack:
-		return nil
+		return cs.ctx.Err()
 	case <-cs.doneCh:
-		return nil
+		return cs.ctx.Err()
+	case <-cs.ctx.Done():
+		return cs.ctx.Err()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
 // Close stops future enqueues, drains remaining buffered events to Target, and waits for worker shutdown.
+// It waits as long as Target blocks. Use CloseContext to bound the wait.
 func (cs *ChannelSink) Close() error {
+	return cs.CloseContext(context.Background())
+}
+
+// CloseContext is Close bounded by ctx. When ctx is done first, it cancels the context
+// passed to Target, counts the undelivered events as dropped, and returns ctx.Err()
+// without waiting for Target. An event Target is still handling is counted once Target returns.
+// With concurrent Close and CloseContext calls, Stats is final only after all of them and Target return.
+func (cs *ChannelSink) CloseContext(ctx context.Context) error {
 	if cs == nil {
 		return nil
 	}
@@ -354,8 +389,19 @@ func (cs *ChannelSink) Close() error {
 		close(cs.stopCh)
 	}
 	cs.mu.Unlock()
-	<-cs.doneCh
-	return nil
+	select {
+	case <-cs.doneCh:
+		return nil
+	default:
+	}
+	select {
+	case <-cs.doneCh:
+		return nil
+	case <-ctx.Done():
+		cs.cancel()
+		cs.drainAvailable()
+		return ctx.Err()
+	}
 }
 
 // Stats returns a point-in-time snapshot of channel counters and loss intervals.

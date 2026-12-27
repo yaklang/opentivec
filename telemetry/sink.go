@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 )
 
@@ -100,10 +101,11 @@ func (jw *JSONLWriter) Err() error {
 }
 
 // ScanJSONL streams line-delimited JSON Event records from r, invoking fn for each non-empty line.
+// Like JSONLWriter, it does not limit the length of a line.
 func ScanJSONL(r io.Reader, fn func(Event) error) error {
 	scanner := bufio.NewScanner(r)
 	buf := make([]byte, 64*1024)
-	scanner.Buffer(buf, 4*1024*1024)
+	scanner.Buffer(buf, math.MaxInt)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++

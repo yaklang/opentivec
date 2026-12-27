@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -393,6 +395,24 @@ func TestFeedbackEventJSONLRoundTrip(t *testing.T) {
 	}
 }
 
+func TestJSONLRoundTripLongLine(t *testing.T) {
+	reason := strings.Repeat("a", 4<<20)
+	var buf bytes.Buffer
+	jw := NewJSONLWriter(&buf)
+	jw.Emit(t.Context(), Event{Kind: KindFeedback, Feedback: &FeedbackEvent{Reason: reason}})
+	jw.Emit(t.Context(), Event{Kind: KindDecision})
+	if err := jw.Err(); err != nil {
+		t.Fatal(err)
+	}
+	events, err := ReadJSONL(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].Feedback.Reason != reason || events[1].Kind != KindDecision {
+		t.Fatalf("events changed in the round trip: got %d", len(events))
+	}
+}
+
 func TestFeedbackEventChannelPriority(t *testing.T) {
 	fixtures := makeFeedbackFixtures(time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC))
 	var delivered int
@@ -414,6 +434,115 @@ func TestFeedbackEventChannelPriority(t *testing.T) {
 	stats := cs.Stats()
 	if delivered != len(fixtures) || stats.EmittedByKind[KindFeedback] != uint64(len(fixtures)) {
 		t.Fatalf("unexpected KindFeedback channel stats: delivered=%d stats=%+v", delivered, stats)
+	}
+}
+
+func TestChannelSinkCloseContextBoundsBlockedTarget(t *testing.T) {
+	for _, honorsContext := range []bool{true, false} {
+		entered, release := make(chan struct{}), make(chan struct{})
+		var calls, discarded atomic.Uint64
+		cs := NewChannelSink(ChannelConfig{
+			Target: SinkFunc(func(ctx context.Context, _ Event) {
+				if calls.Add(1) == 1 {
+					close(entered)
+				}
+				if honorsContext {
+					<-ctx.Done()
+				} else {
+					<-release
+				}
+			}),
+			OnDrop: func(Event) { discarded.Add(1) },
+		})
+		cs.Emit(t.Context(), Event{Kind: KindDecision})
+		<-entered
+		cs.Emit(t.Context(), Event{Kind: KindDecision})
+		cs.Emit(t.Context(), Event{Kind: KindBan})
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+		if err := cs.CloseContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("CloseContext = %v, want %v", err, context.DeadlineExceeded)
+		}
+		cancel()
+		close(release)
+		if err := cs.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := cs.Flush(t.Context()); err == nil {
+			t.Error("Flush reported discarded events as delivered")
+		}
+
+		stats := cs.Stats()
+		if calls.Load() != 1 || stats.Delivered != 0 || stats.Dropped != 3 || discarded.Load() != 3 ||
+			stats.DroppedByKind[KindDecision] != 2 || stats.DroppedByKind[KindBan] != 1 ||
+			len(stats.ObservationLosses) != 1 || len(stats.RiskFeedbackLosses) != 1 {
+			t.Fatalf("honorsContext=%v: %d calls, %d discarded, stats %+v", honorsContext, calls.Load(), discarded.Load(), stats)
+		}
+	}
+}
+
+func TestChannelSinkFlushReturnsWhenCloseContextGivesUp(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	cs := NewChannelSink(ChannelConfig{
+		Target: SinkFunc(func(context.Context, Event) {
+			entered <- struct{}{}
+			<-release
+		}),
+	})
+	flush := func() <-chan error {
+		result := make(chan error, 1)
+		go func() { result <- cs.Flush(context.Background()) }()
+		return result
+	}
+	cs.Emit(t.Context(), Event{Kind: KindDecision})
+	<-entered
+	cs.Emit(t.Context(), Event{Kind: KindDecision})
+
+	// The worker accepts this flush, then blocks on the second event.
+	accepted := flush()
+	time.Sleep(10 * time.Millisecond)
+	release <- struct{}{}
+	<-entered
+	// The blocked worker cannot accept this one.
+	waiting := flush()
+	time.Sleep(10 * time.Millisecond)
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := cs.CloseContext(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CloseContext = %v, want %v", err, context.Canceled)
+	}
+	for name, result := range map[string]<-chan error{"accepted": accepted, "waiting": waiting, "later": flush()} {
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("%s Flush = %v, want %v", name, err, context.Canceled)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("%s Flush is still blocked", name)
+		}
+	}
+}
+
+func TestChannelSinkCloseContextDeliversBufferedEvents(t *testing.T) {
+	cs := NewChannelSink(ChannelConfig{})
+	for range 10 {
+		cs.Emit(t.Context(), Event{Kind: KindDecision})
+	}
+	if err := cs.CloseContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := cs.CloseContext(canceled); err != nil {
+		t.Errorf("closing a drained sink again: %v", err)
+	}
+	if err := cs.Flush(t.Context()); err != nil {
+		t.Errorf("Flush after a clean close: %v", err)
+	}
+	if stats := cs.Stats(); stats.Delivered != 10 || stats.Dropped != 0 {
+		t.Fatalf("unexpected stats: %+v", stats)
 	}
 }
 
