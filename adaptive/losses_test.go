@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -205,10 +206,13 @@ func TestDroppedChannelDecisionDoesNotReassignCorrectedTrigger(t *testing.T) {
 	l.Ingest(decision("a", "corrected", 0, sub, session), "")
 	l.Ingest(decision("b", "other", 0, sub), "")
 	// The worker can remove one event but cannot consume it while mu is held.
-	// The second event fills the observation lane, so the newest request drops.
+	// Once a second event is accepted it fills the observation lane, so the
+	// newest request drops. Rejected fingers leave no decision loss behind.
 	l.mu.Lock()
-	l.channelSink.Emit(t.Context(), decision("a", "noise1", 1))
-	l.channelSink.Emit(t.Context(), decision("a", "noise2", 2))
+	for s := l.channelSink.Stats(); s.Emitted-s.Dropped < 2; s = l.channelSink.Stats() {
+		l.channelSink.Emit(t.Context(), telemetry.Event{Owner: "a", Kind: telemetry.KindFinger, Time: at})
+		runtime.Gosched()
+	}
 	l.channelSink.Emit(t.Context(), decision("a", "latest", 3, sub))
 	l.mu.Unlock()
 	l.Ingest(ban("a", "first", 4, sub), "")
@@ -219,7 +223,7 @@ func TestDroppedChannelDecisionDoesNotReassignCorrectedTrigger(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if stats := l.ChannelStats(); stats.DroppedObservations == 0 || stats.DroppedFeedback != 0 {
+	if stats := l.ChannelStats(); stats.DroppedByKind[telemetry.KindDecision] != 1 || stats.DroppedFeedback != 0 {
 		t.Fatalf("unexpected channel loss: %+v", stats)
 	}
 	data, err := l.MarshalCheckpoint()
