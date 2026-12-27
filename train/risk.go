@@ -25,6 +25,9 @@ const (
 	defaultRiskWeightClip       = 10.0
 	defaultRiskMinPositives     = 10
 	defaultRiskMinNegatives     = 10
+
+	// maxDecodedLinkLosses bounds the table allocated for decoded link losses.
+	maxDecodedLinkLosses = 1 << 20
 )
 
 // RiskSampleKind classifies the conservative supervision source of an offline risk sample.
@@ -205,12 +208,18 @@ func (losses *RiskLinkLosses) UnmarshalJSON(data []byte) error {
 	if wire.Size <= 0 {
 		return errors.New("train: invalid link loss table size")
 	}
-	out := make(RiskLinkLosses, wire.Size)
+	// Larger power-of-two tables fold into the limit: it divides their size,
+	// so index modulo the limit is the slot Resize would choose.
+	size := min(wire.Size, maxDecodedLinkLosses)
+	if wire.Size%size != 0 {
+		return errors.New("train: link loss table size exceeds limit")
+	}
+	out := make(RiskLinkLosses, size)
 	for _, e := range wire.Slots {
 		if e.Index < 0 || e.Index >= wire.Size {
 			return errors.New("train: invalid link loss slot")
 		}
-		out.merge(e.Index, e.RiskLinkLossSlot)
+		out.merge(e.Index%size, e.RiskLinkLossSlot)
 	}
 	*losses = out
 	return nil

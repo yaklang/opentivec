@@ -30,7 +30,7 @@ type Input struct {
 	Features              fingerprint.Features
 	Signals               []string
 	ChurnCount            int
-	CadenceCV             float64
+	CadenceCV             float64 // 0 is a fixed period with the bot_cadence signal, otherwise no cadence data
 	DeviceAge             time.Duration
 	HasDeviceCookie       bool
 	RestoredFromLocalCopy bool
@@ -211,7 +211,7 @@ func Extract128(in Input) EVec128 {
 			out[DimAntiFPFingerprintChurn] = churnNorm
 		}
 	}
-	if in.CadenceCV > 0 {
+	if in.CadenceCV > 0 || (in.CadenceCV == 0 && out[DimBehaviorBotCadence] == 1) {
 		out[DimBehaviorCadenceCVInv] = clamp01(float32(1.0 / (1.0 + in.CadenceCV*4.0)))
 	}
 	if in.LinkedAccounts > 0 {

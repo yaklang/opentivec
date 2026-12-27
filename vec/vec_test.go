@@ -370,6 +370,65 @@ func TestTypeClassifierTrainAndJSON(t *testing.T) {
 	}
 }
 
+func TestExtract128FixedCadence(t *testing.T) {
+	for _, tc := range []struct {
+		signals []string
+		cv      float64
+		want    float32
+	}{
+		{[]string{"bot_cadence"}, 0, 1},
+		{[]string{"bot_cadence"}, 0.25, 0.5},
+		{nil, 0.25, 0.5},
+		{[]string{"webdriver"}, 0, 0},
+		{nil, 0, 0},
+	} {
+		v := Extract128(Input{Signals: tc.signals, CadenceCV: tc.cv})
+		if got := v[DimBehaviorCadenceCVInv]; got != tc.want {
+			t.Errorf("signals %v with CV %v: got %v, want %v", tc.signals, tc.cv, got, tc.want)
+		}
+	}
+}
+
+func TestTypeClassifierJSONRequiresExactDimensions(t *testing.T) {
+	encode := func(labels, bias, rows, cols int) []byte {
+		weights := make([][]float32, rows)
+		for i := range weights {
+			weights[i] = make([]float32, cols)
+		}
+		raw, err := json.Marshal(map[string]any{
+			"version": 1,
+			"labels":  append(AllEntityTypes(), "extra")[:labels],
+			"bias":    make([]float32, bias),
+			"weights": weights,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	const n = numEntityTypes
+	for _, dims := range [][4]int{
+		{n - 1, n, n, Dim128}, {n + 1, n, n, Dim128},
+		{n, n - 1, n, Dim128}, {n, n + 1, n, Dim128},
+		{n, n, n - 1, Dim128}, {n, n, n + 1, Dim128},
+		{n, n, n, Dim128 - 1}, {n, n, n, Dim128 + 1},
+	} {
+		clf := NewTypeClassifier()
+		if err := json.Unmarshal(encode(dims[0], dims[1], dims[2], dims[3]), clf); err == nil {
+			t.Errorf("labels, bias, rows, columns %v accepted", dims)
+		}
+		if *clf != *NewTypeClassifier() {
+			t.Errorf("labels, bias, rows, columns %v: rejected model changed the classifier", dims)
+		}
+	}
+
+	clf := NewTypeClassifier()
+	if err := json.Unmarshal(encode(n, n, n, Dim128), clf); err != nil || *clf != (TypeClassifier{}) {
+		t.Fatalf("model with exact dimensions could not be restored: %v", err)
+	}
+}
+
 func sliceNorm(s []float32) float64 {
 	var sum float64
 	for _, x := range s {
