@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -935,6 +936,93 @@ func TestIsolatedSiteBanIsSeparateFromTenant(t *testing.T) {
 				t.Errorf("EvalLookupLedgerPipeline = %+v, err=%v, want no tenant state", res, err)
 			}
 		})
+	}
+}
+
+func TestListBansIncludesIsolatedBans(t *testing.T) {
+	for _, tags := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%v", tags), func(t *testing.T) {
+			s, mr := newTestStore(t, redis.WithClusterHashTags(tags))
+			ctx := t.Context()
+			now := time.Now()
+			const host = "app.example.com"
+			dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d1"}
+			list := func(want ...string) []opentivec.BanRecord {
+				t.Helper()
+				bans, err := s.ListBans(ctx, opentivec.Owner(host, ""), now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, ban := range bans {
+					got = append(got, ban.ID)
+					if len(ban.Identifiers) != 1 || ban.Identifiers[0].Digest != dev.Digest {
+						t.Fatalf("identifiers of %s = %+v", ban.ID, ban.Identifiers)
+					}
+				}
+				slices.Sort(got)
+				slices.Sort(want)
+				if !slices.Equal(got, want) {
+					t.Fatalf("ListBans = %v, want %v", got, want)
+				}
+				return bans
+			}
+			put := func(epoch, revision string) string {
+				t.Helper()
+				hit, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{
+					Host: host, Tenant: "acme", SiteScope: "site1", ID: dev, Revision: revision, Epoch: epoch, TTL: time.Hour, Now: now,
+				})
+				if err != nil || hit.Entity == "" {
+					t.Fatalf("PutIsolatedBan = %+v, err=%v", hit, err)
+				}
+				return hit.Entity
+			}
+
+			first := put("1", "0:0")
+			if ban := list(first)[0]; ban.Host != host || ban.Tenant != "acme" || !ban.ExpiresAt.After(now) {
+				t.Fatalf("record = %+v", ban)
+			}
+
+			// A generic ban on the same identifier does not hide the isolated one.
+			generic, err := s.PutBan(ctx, opentivec.Ban{Host: host, Reason: "manual"}, []opentivec.Identifier{{Kind: dev.Kind, Digest: dev.Digest, TTLMs: time.Hour.Milliseconds()}}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			list(first, generic)
+
+			// A new epoch replaces the isolated ban.
+			mr.HSet(s.ProfileKey(opentivec.Owner(host, "acme"), dev.Kind, dev.Digest), "risk_hits", "1")
+			second := put("2", "0:1")
+			list(second, generic)
+
+			if err := s.LiftIsolatedBan(ctx, redis.IsolatedBanLiftRequest{Host: host, Tenant: "acme", SiteScope: "site1", ID: dev, Now: now}); err != nil {
+				t.Fatal(err)
+			}
+			list(generic)
+		})
+	}
+}
+
+func TestLiftEntityLiftsListedIsolatedBan(t *testing.T) {
+	s, _ := newTestStore(t)
+	now := time.Now()
+	const host = "app.example.com"
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d1"}
+	if _, err := s.PutIsolatedBan(t.Context(), redis.IsolatedBanRequest{Host: host, ID: dev, Revision: "0:0", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	bans, err := s.ListBans(t.Context(), host, now)
+	if err != nil || len(bans) != 1 {
+		t.Fatalf("ListBans = %+v, err=%v", bans, err)
+	}
+	if err := s.LiftEntity(t.Context(), bans[0].Scope, bans[0].ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if hit, err := s.IsIsolatedBanned(t.Context(), redis.IsolatedBanQuery{Host: host, ID: dev, Now: now}); err != nil || hit.Entity != "" {
+		t.Fatalf("IsIsolatedBanned after lift = %+v, err=%v", hit, err)
+	}
+	if bans, err := s.ListBans(t.Context(), host, now); err != nil || len(bans) != 0 {
+		t.Fatalf("ListBans after lift = %+v, err=%v", bans, err)
 	}
 }
 
