@@ -248,7 +248,8 @@ func (p ClientProfile) StrictDrift(next ClientProfile) (bool, string) {
 	if p.Mobile != 0 && next.Mobile != 0 && p.Mobile != next.Mobile {
 		return true, "drift_device_class"
 	}
-	if p.PrimaryLang != "" && next.PrimaryLang != "" && langRoot(p.PrimaryLang) != langRoot(next.PrimaryLang) {
+	// Profiles built by callers can hold tags such as "zh-CN".
+	if p.PrimaryLang != "" && next.PrimaryLang != "" && !langCompatible(normalizePrimaryLang(p.PrimaryLang), normalizePrimaryLang(next.PrimaryLang)) {
 		return true, "drift_lang"
 	}
 	return false, ""
