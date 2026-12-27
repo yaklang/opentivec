@@ -217,7 +217,8 @@ redis.call('HSET', newEntityKey,
   'level', 1,
   'created_ms', nowMsStr,
   'expires_ms', tostring(nowMs + ttlMs),
-  'ids', idsJSON
+  'ids', idsJSON,
+  'scored_key', scoredKey
 )
 redis.call('PEXPIRE', newEntityKey, ttlMs)
 redis.call('ZADD', indexKey, nowMs + ttlMs, newEntityID)

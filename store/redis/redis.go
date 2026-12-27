@@ -1705,6 +1705,13 @@ func (s *Store) ListBans(ctx context.Context, scope string, now time.Time) ([]op
 	pipe = s.client.Pipeline()
 	for i := range entityIDs {
 		_ = json.Unmarshal([]byte(cmds[i].Val()["ids"]), &members[i])
+		// An isolated ban is referenced by its state hash instead of generic pointers.
+		if key := cmds[i].Val()["scored_key"]; key != "" {
+			for range members[i] {
+				pointers[i] = append(pointers[i], pipe.HGet(ctx, key, "id"))
+			}
+			continue
+		}
 		for _, id := range members[i] {
 			pointers[i] = append(pointers[i], pipe.Get(ctx, s.idKey(scope, id)))
 		}
