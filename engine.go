@@ -725,7 +725,7 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 			return newTok, newClaims, SourceTwinSplit
 		}
 		if domain := MatchCookieDomain(r.Host, e.cookieDomains); domain != "" {
-			if _, domainOK := OpenDeviceTokenClaims(e.secret, domain, tok, e.deviceLifetime, now); !domainOK {
+			if _, domainOK := OpenDeviceTokenClaims(e.secret, domain, tok, e.deviceLifetime, now); !domainOK && !e.otherDeviceOnDomain(r, now) {
 				newTok, sealed := e.issueDeviceClaims(w, r, c, "", now)
 				return newTok, sealed, SourceCookie
 			}
@@ -1061,19 +1061,56 @@ func (e *Engine) openRequestDeviceClaims(r *http.Request, token string, now time
 	if c, ok := OpenDeviceTokenClaims(e.secret, SiteScope(r.Host), token, e.deviceLifetime, now); ok {
 		return c, true
 	}
-	if domain := MatchCookieDomain(r.Host, e.cookieDomains); domain != "" {
-		return OpenDeviceTokenClaims(e.secret, domain, token, e.deviceLifetime, now)
+	domain := MatchCookieDomain(r.Host, e.cookieDomains)
+	if domain == "" {
+		return DeviceTokenClaims{}, false
 	}
-	return DeviceTokenClaims{}, false
+	if c, ok := OpenDeviceTokenClaims(e.secret, domain, token, e.deviceLifetime, now); ok {
+		return c, true
+	}
+	return OpenDeviceTokenClaims(e.secret, hostOnlyScope(r.Host, domain), token, e.deviceLifetime, now)
 }
 
-func (e *Engine) requestDeviceClaims(r *http.Request, now time.Time) (string, DeviceTokenClaims, bool) {
+// requestDeviceClaims returns the request's device credential. A host-only credential precedes
+// a parent domain one, because cookie order changes in browsers when a cookie is rewritten.
+func (e *Engine) requestDeviceClaims(r *http.Request, now time.Time) (token string, claims DeviceTokenClaims, ok bool) {
+	domain := MatchCookieDomain(r.Host, e.cookieDomains)
 	for _, cookie := range r.CookiesNamed(e.cookieName) {
-		if c, ok := e.openRequestDeviceClaims(r, cookie.Value, now); ok {
+		c, valid := e.openRequestDeviceClaims(r, cookie.Value, now)
+		if !valid {
+			continue
+		}
+		if _, shared := OpenDeviceTokenClaims(e.secret, domain, cookie.Value, e.deviceLifetime, now); domain == "" || !shared {
 			return cookie.Value, c, true
 		}
+		if !ok {
+			token, claims, ok = cookie.Value, c, true
+		}
 	}
-	return "", DeviceTokenClaims{}, false
+	return token, claims, ok
+}
+
+// otherDeviceOnDomain reports whether the request also carries a parent domain credential of a
+// device other than the current one. Overwriting it would drop that device's bans on other subdomains.
+func (e *Engine) otherDeviceOnDomain(r *http.Request, now time.Time) bool {
+	domain := MatchCookieDomain(r.Host, e.cookieDomains)
+	if domain == "" {
+		return false
+	}
+	_, current, _ := e.requestDeviceClaims(r, now)
+	return slices.ContainsFunc(r.CookiesNamed(e.cookieName), func(cookie *http.Cookie) bool {
+		c, ok := OpenDeviceTokenClaims(e.secret, domain, cookie.Value, e.deviceLifetime, now)
+		return ok && c.DeviceID != current.DeviceID
+	})
+}
+
+// hostOnlyScope is the token scope of a host-only cookie issued next to a parent domain cookie.
+// On the parent domain itself, the site scope alone would not tell the two apart.
+func hostOnlyScope(host, domain string) string {
+	if scope := SiteScope(host); scope != domain {
+		return scope
+	}
+	return "host-only:" + domain
 }
 
 func (e *Engine) requestDeviceIdentity(r *http.Request, now time.Time) (string, string, time.Time) {
@@ -1388,13 +1425,15 @@ func (e *Engine) deviceIdentifier(deviceID string) Identifier {
 
 func (e *Engine) issueDeviceClaims(w http.ResponseWriter, r *http.Request, claims DeviceTokenClaims, existingToken string, now time.Time) (string, DeviceTokenClaims) {
 	domain := MatchCookieDomain(r.Host, e.cookieDomains)
+	key := domain
+	if domain == "" {
+		key = SiteScope(r.Host)
+	} else if e.otherDeviceOnDomain(r, now) {
+		key, domain = hostOnlyScope(r.Host, domain), ""
+	}
 	token := existingToken
 	sealed := claims
 	if token == "" {
-		key := SiteScope(r.Host)
-		if domain != "" {
-			key = domain
-		}
 		if sealed.IssuedAt.IsZero() {
 			sealed.IssuedAt = now
 		}
