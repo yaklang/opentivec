@@ -481,6 +481,50 @@ func TestChannelSinkCloseContextBoundsBlockedTarget(t *testing.T) {
 	}
 }
 
+func TestChannelSinkFlushReturnsWhenCloseContextGivesUp(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	cs := NewChannelSink(ChannelConfig{
+		Target: SinkFunc(func(context.Context, Event) {
+			entered <- struct{}{}
+			<-release
+		}),
+	})
+	flush := func() <-chan error {
+		result := make(chan error, 1)
+		go func() { result <- cs.Flush(context.Background()) }()
+		return result
+	}
+	cs.Emit(t.Context(), Event{Kind: KindDecision})
+	<-entered
+	cs.Emit(t.Context(), Event{Kind: KindDecision})
+
+	// The worker accepts this flush, then blocks on the second event.
+	accepted := flush()
+	time.Sleep(10 * time.Millisecond)
+	release <- struct{}{}
+	<-entered
+	// The blocked worker cannot accept this one.
+	waiting := flush()
+	time.Sleep(10 * time.Millisecond)
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := cs.CloseContext(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CloseContext = %v, want %v", err, context.Canceled)
+	}
+	for name, result := range map[string]<-chan error{"accepted": accepted, "waiting": waiting, "later": flush()} {
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("%s Flush = %v, want %v", name, err, context.Canceled)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("%s Flush is still blocked", name)
+		}
+	}
+}
+
 func TestChannelSinkCloseContextDeliversBufferedEvents(t *testing.T) {
 	cs := NewChannelSink(ChannelConfig{})
 	for range 10 {

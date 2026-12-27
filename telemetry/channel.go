@@ -342,7 +342,7 @@ func (cs *ChannelSink) loop() {
 }
 
 // Flush waits until all events currently buffered in the ChannelSink have been delivered to Target.
-// It returns an error if CloseContext gave up on delivering them.
+// It returns an error as soon as CloseContext gives up on delivering them, even if Target is still blocked.
 func (cs *ChannelSink) Flush(ctx context.Context) error {
 	if cs == nil {
 		return nil
@@ -352,6 +352,8 @@ func (cs *ChannelSink) Flush(ctx context.Context) error {
 	case cs.flushCh <- ack:
 	case <-cs.doneCh:
 		return cs.ctx.Err()
+	case <-cs.ctx.Done():
+		return cs.ctx.Err()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -359,6 +361,8 @@ func (cs *ChannelSink) Flush(ctx context.Context) error {
 	case <-ack:
 		return cs.ctx.Err()
 	case <-cs.doneCh:
+		return cs.ctx.Err()
+	case <-cs.ctx.Done():
 		return cs.ctx.Err()
 	case <-ctx.Done():
 		return ctx.Err()
@@ -374,6 +378,7 @@ func (cs *ChannelSink) Close() error {
 // CloseContext is Close bounded by ctx. When ctx is done first, it cancels the context
 // passed to Target, counts the undelivered events as dropped, and returns ctx.Err()
 // without waiting for Target. An event Target is still handling is counted once Target returns.
+// With concurrent Close and CloseContext calls, Stats is final only after all of them and Target return.
 func (cs *ChannelSink) CloseContext(ctx context.Context) error {
 	if cs == nil {
 		return nil
