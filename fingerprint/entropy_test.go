@@ -93,3 +93,27 @@ func TestEntropyMatcherSeparatesIdenticalImageFleet(t *testing.T) {
 		t.Fatalf("expected same PC with external monitor to remain Same, got share=%.3f stableEq=%d stableMis=%d common=%d", share, se, sm, c)
 	}
 }
+
+func TestEntropyMatcherObserveIgnoresMapsWithoutUsableFeatures(t *testing.T) {
+	m := fingerprint.NewEntropyMatcher(nil)
+	m.Observe(fingerprint.Features{"gl": "a"})
+	m.Observe(fingerprint.Features{"gl": "b", "ft": "", "unknown": "x"})
+	want := m.IDF("gl", "a")
+
+	for _, f := range []fingerprint.Features{
+		nil,
+		{"gl": ""},
+		{"unknown": "x"},
+		{"gl": "", "unknown": "x"},
+	} {
+		m.Observe(f)
+		if got := m.IDF("gl", "a"); got != want {
+			t.Fatalf("IDF after observing %v = %v, want %v", f, got, want)
+		}
+	}
+
+	m.Observe(fingerprint.Features{"ft": "c"})
+	if got := m.IDF("gl", "a"); got <= want {
+		t.Fatalf("IDF after a usable observation = %v, want more than %v", got, want)
+	}
+}
