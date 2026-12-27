@@ -36,3 +36,13 @@ func TestClassifierRecordAcceptsPartialObservation(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifierRecordFixedCadence(t *testing.T) {
+	for _, cadence := range []string{"", `,"cadence_cv":0`} {
+		line := `{"label":"headless","observation":{"http":{"has_cookie":true}},"signals":["bot_cadence"]` + cadence + `}`
+		got, err := train.ReadClassifierSamples(strings.NewReader(line))
+		if err != nil || len(got) != 1 || got[0].Vector[vec.DimBehaviorCadenceCVInv] != 1 {
+			t.Errorf("fixed cadence not extracted from %s: %v", line, err)
+		}
+	}
+}

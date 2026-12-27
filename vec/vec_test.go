@@ -370,6 +370,25 @@ func TestTypeClassifierTrainAndJSON(t *testing.T) {
 	}
 }
 
+func TestExtract128FixedCadence(t *testing.T) {
+	for _, tc := range []struct {
+		signals []string
+		cv      float64
+		want    float32
+	}{
+		{[]string{"bot_cadence"}, 0, 1},
+		{[]string{"bot_cadence"}, 0.25, 0.5},
+		{nil, 0.25, 0.5},
+		{[]string{"webdriver"}, 0, 0},
+		{nil, 0, 0},
+	} {
+		v := Extract128(Input{Signals: tc.signals, CadenceCV: tc.cv})
+		if got := v[DimBehaviorCadenceCVInv]; got != tc.want {
+			t.Errorf("signals %v with CV %v: got %v, want %v", tc.signals, tc.cv, got, tc.want)
+		}
+	}
+}
+
 func TestTypeClassifierJSONRequiresExactDimensions(t *testing.T) {
 	encode := func(labels, bias, rows, cols int) []byte {
 		weights := make([][]float32, rows)
