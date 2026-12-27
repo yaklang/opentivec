@@ -14,6 +14,9 @@ func TestCheckHTTPHeaderConsistency(t *testing.T) {
 		chromeAndrUA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 		chromeIOSUA  = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.0.0 Mobile/15E148 Safari/604.1"
 		edgeIOSUA    = "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 EdgiOS/131.0.0.0 Mobile/15E148 Safari/605.1.15"
+		chromeCrOSUA = "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+		androidTabUA = "Mozilla/5.0 (Linux; Android 14; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+		ie11UA       = "Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; rv:11.0) like Gecko"
 		firefoxUA    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
 		safariUA     = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"
 	)
@@ -163,6 +166,204 @@ func TestCheckHTTPHeaderConsistency(t *testing.T) {
 				"Sec-CH-UA-Platform": `"iOS"`,
 			},
 			wantMatch: false,
+		},
+		{
+			name: "platform ios contradicts windows UA",
+			headers: map[string]string{
+				"User-Agent":         chromeWinUA,
+				"Sec-CH-UA-Platform": `"iOS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform ios contradicts macos UA",
+			headers: map[string]string{
+				"User-Agent":         chromeMacUA,
+				"Sec-CH-UA-Platform": `"iOS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform ios contradicts linux UA",
+			headers: map[string]string{
+				"User-Agent":         chromeLinUA,
+				"Sec-CH-UA-Platform": `"iOS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform ios contradicts android UA",
+			headers: map[string]string{
+				"User-Agent":         chromeAndrUA,
+				"Sec-CH-UA-Platform": `"iOS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform chrome os contradicts windows UA",
+			headers: map[string]string{
+				"User-Agent":         chromeWinUA,
+				"Sec-CH-UA-Platform": `"Chrome OS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform chrome os contradicts macos UA",
+			headers: map[string]string{
+				"User-Agent":         chromeMacUA,
+				"Sec-CH-UA-Platform": `"Chrome OS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform chrome os contradicts linux UA",
+			headers: map[string]string{
+				"User-Agent":         chromeLinUA,
+				"Sec-CH-UA-Platform": `"Chrome OS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform chrome os contradicts android UA",
+			headers: map[string]string{
+				"User-Agent":         chromeAndrUA,
+				"Sec-CH-UA-Platform": `"Chrome OS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform chrome os contradicts chrome ios UA",
+			headers: map[string]string{
+				"User-Agent":         chromeIOSUA,
+				"Sec-CH-UA-Platform": `"Chrome OS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform chromium os contradicts windows UA",
+			headers: map[string]string{
+				"User-Agent":         chromeWinUA,
+				"Sec-CH-UA-Platform": `"Chromium OS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "platform chrome os agrees with chrome os UA",
+			headers: map[string]string{
+				"User-Agent":         chromeCrOSUA,
+				"Sec-CH-UA-Platform": `"Chrome OS"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "platform chromium os agrees with chrome os UA",
+			headers: map[string]string{
+				"User-Agent":         chromeCrOSUA,
+				"Sec-CH-UA-Platform": `"Chromium OS"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "platform android with the linux UA of an android desktop site is clean",
+			headers: map[string]string{
+				"User-Agent":         chromeLinUA,
+				"Sec-CH-UA-Platform": `"Android"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "mobile hint contradicts windows UA",
+			headers: map[string]string{
+				"User-Agent":       chromeWinUA,
+				"Sec-CH-UA-Mobile": `?1`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_mobile_mismatch",
+		},
+		{
+			name: "mobile hint contradicts macos UA",
+			headers: map[string]string{
+				"User-Agent":       chromeMacUA,
+				"Sec-CH-UA-Mobile": `?1`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_mobile_mismatch",
+		},
+		{
+			name: "desktop hint contradicts iphone UA",
+			headers: map[string]string{
+				"User-Agent":       chromeIOSUA,
+				"Sec-CH-UA-Mobile": `?0`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_mobile_mismatch",
+		},
+		{
+			name: "desktop hint agrees with windows UA",
+			headers: map[string]string{
+				"User-Agent":       chromeWinUA,
+				"Sec-CH-UA-Mobile": `?0`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "mobile hint agrees with android UA",
+			headers: map[string]string{
+				"User-Agent":       chromeAndrUA,
+				"Sec-CH-UA-Mobile": `?1`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "desktop hint on an android tablet is clean",
+			headers: map[string]string{
+				"User-Agent":       androidTabUA,
+				"Sec-CH-UA-Mobile": `?0`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "mobile hint with the linux UA of an android desktop site is clean",
+			headers: map[string]string{
+				"User-Agent":       chromeLinUA,
+				"Sec-CH-UA-Mobile": `?1`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "desktop hint with a phone UA set by an android tablet app is clean",
+			headers: map[string]string{
+				"User-Agent":       chromeAndrUA,
+				"Sec-CH-UA-Mobile": `?0`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "mobile hint without a chromium UA is ignored",
+			headers: map[string]string{
+				"User-Agent":       ie11UA,
+				"Sec-CH-UA-Mobile": `?1`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "IE 11 UA cannot send Sec-Fetch-User",
+			headers: map[string]string{
+				"User-Agent":     ie11UA,
+				"Sec-Fetch-User": `?1`,
+			},
+			wantMatch:  true,
+			wantReason: "legacy_ua_with_sec_fetch",
 		},
 		{
 			name: "navigate mode paired with XMLHttpRequest",
