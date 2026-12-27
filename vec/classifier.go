@@ -3,7 +3,9 @@ package vec
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"slices"
 )
 
 // EntityType identifies the predicted visitor class.
@@ -347,19 +349,37 @@ func (c *TypeClassifier) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON restores classifier weights and biases from JSON.
+// Labels, bias and weights must have the exact dimensions.
 func (c *TypeClassifier) UnmarshalJSON(data []byte) error {
-	var payload classifierJSON
+	// encoding/json silently pads or truncates arrays, so decode slices.
+	var payload struct {
+		classifierJSON
+		Labels  []EntityType `json:"labels"`
+		Bias    []float32    `json:"bias"`
+		Weights [][]float32  `json:"weights"`
+	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return err
 	}
 	if payload.Version != 1 {
 		return errors.New("vec: unsupported classifier JSON version")
 	}
-	if payload.Labels != entityTypes {
+	if !slices.Equal(payload.Labels, entityTypes[:]) {
 		return errors.New("vec: classifier label layout mismatch")
 	}
+	if len(payload.Bias) != numEntityTypes || len(payload.Weights) != numEntityTypes {
+		return fmt.Errorf("vec: classifier requires %d biases and weight rows (got %d and %d)",
+			numEntityTypes, len(payload.Bias), len(payload.Weights))
+	}
+	var weights [numEntityTypes][Dim128]float32
+	for k, row := range payload.Weights {
+		if len(row) != Dim128 {
+			return fmt.Errorf("vec: classifier requires %d weights for class %d (got %d)", Dim128, k, len(row))
+		}
+		weights[k] = [Dim128]float32(row)
+	}
 	c.L2Reg = payload.L2Reg
-	c.bias = payload.Bias
-	c.weights = payload.Weights
+	c.bias = [numEntityTypes]float32(payload.Bias)
+	c.weights = weights
 	return nil
 }

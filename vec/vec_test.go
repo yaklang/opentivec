@@ -370,6 +370,46 @@ func TestTypeClassifierTrainAndJSON(t *testing.T) {
 	}
 }
 
+func TestTypeClassifierJSONRequiresExactDimensions(t *testing.T) {
+	encode := func(labels, bias, rows, cols int) []byte {
+		weights := make([][]float32, rows)
+		for i := range weights {
+			weights[i] = make([]float32, cols)
+		}
+		raw, err := json.Marshal(map[string]any{
+			"version": 1,
+			"labels":  append(AllEntityTypes(), "extra")[:labels],
+			"bias":    make([]float32, bias),
+			"weights": weights,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	const n = numEntityTypes
+	for _, dims := range [][4]int{
+		{n - 1, n, n, Dim128}, {n + 1, n, n, Dim128},
+		{n, n - 1, n, Dim128}, {n, n + 1, n, Dim128},
+		{n, n, n - 1, Dim128}, {n, n, n + 1, Dim128},
+		{n, n, n, Dim128 - 1}, {n, n, n, Dim128 + 1},
+	} {
+		clf := NewTypeClassifier()
+		if err := json.Unmarshal(encode(dims[0], dims[1], dims[2], dims[3]), clf); err == nil {
+			t.Errorf("labels, bias, rows, columns %v accepted", dims)
+		}
+		if *clf != *NewTypeClassifier() {
+			t.Errorf("labels, bias, rows, columns %v: rejected model changed the classifier", dims)
+		}
+	}
+
+	clf := NewTypeClassifier()
+	if err := json.Unmarshal(encode(n, n, n, Dim128), clf); err != nil || *clf != (TypeClassifier{}) {
+		t.Fatalf("model with exact dimensions could not be restored: %v", err)
+	}
+}
+
 func sliceNorm(s []float32) float64 {
 	var sum float64
 	for _, x := range s {
