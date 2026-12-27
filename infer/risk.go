@@ -148,7 +148,8 @@ func (m RiskModel) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON decodes both risk13.v1 (13 weights) and risk20.v2 (20 weights,
-// or 13 weights + 7 behavior_weights) JSON artifacts.
+// or 13 weights + 7 behavior_weights) JSON artifacts. Models that are not learned
+// may omit the weights to select the built-in priors.
 func (m *RiskModel) UnmarshalJSON(data []byte) error {
 	var wire riskModelWire
 	if err := json.Unmarshal(data, &wire); err != nil {
@@ -188,8 +189,8 @@ func unpackRiskWeights(out *RiskModel, weights, behavior []float64) error {
 	if len(behavior) > 0 {
 		return fmt.Errorf("infer: behavior_weights are only valid for %s", RiskFeatureSpaceV2)
 	}
-	if len(weights) > RiskDim {
-		return fmt.Errorf("infer: %s model accepts at most %d weights (got %d)",
+	if len(weights) != RiskDim && (out.Learned || len(weights) != 0) {
+		return fmt.Errorf("infer: %s model requires %d weights (got %d)",
 			RiskFeatureSpaceV1, RiskDim, len(weights))
 	}
 	copy(out.Weights[:], weights)

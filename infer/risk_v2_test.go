@@ -187,6 +187,29 @@ func TestRiskScorerV2Validation(t *testing.T) {
 	}
 }
 
+func TestRiskModelV1RequiresExactWeights(t *testing.T) {
+	const full = `[0,0,0,0,0,0,0,0,0,0,0,0,1]`
+	for _, tc := range []struct {
+		fields string
+		ok     bool
+	}{
+		{`"learned":true,"weights":` + full, true},
+		{`"learned":false,"weights":` + full, true},
+		{`"learned":false`, true},
+		{`"learned":true`, false},
+		{`"learned":true,"weights":[]`, false},
+		{`"learned":true,"weights":[1,2,3]`, false},
+		{`"learned":false,"weights":[1,2,3]`, false},
+	} {
+		for _, space := range []string{"", RiskFeatureSpaceV1} {
+			raw := `{"version":1,"feature_space":"` + space + `",` + tc.fields + `}`
+			if _, err := ParseRiskScorer([]byte(raw)); (err == nil) != tc.ok {
+				t.Errorf("%s: err = %v, want accepted = %v", raw, err, tc.ok)
+			}
+		}
+	}
+}
+
 func TestModulateDeduction(t *testing.T) {
 	cases := []struct {
 		name      string
