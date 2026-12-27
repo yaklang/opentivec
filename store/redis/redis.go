@@ -500,11 +500,11 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 			history = append(history, s.historyKey(owner, id))
 		}
 	}
-	update := pointerUpdate{keys: pointers, read: pointed, limits: limits, sources: sources, history: history, write: setPointers}
+	update := pointerUpdate{keys: pointers, read: pointed, limits: limits, sources: sources, moved: moved, history: history, write: setPointers}
 	entity, err = s.commitBan(ctx, entity, active[entity], graceKeys, update, func(hash, refs goredis.Pipeliner) {
 		setEntity(hash)
 		for source, ids := range moved {
-			s.removeIdentifiers(ctx, refs, source, ids)
+			s.removeIdentifiers(ctx, refs, source, sources[source].fields, ids)
 		}
 	})
 	return entity, target, err
@@ -582,36 +582,115 @@ func (b activeBan) pointerLeftMs(ttl time.Duration) int64 {
 	return min(ttl.Milliseconds(), b.leftMs)
 }
 
-// removeIdentifiersScript removes the members in ARGV from an entity and drops the entity once
-// it has no identifiers left. ListBans ignores the index entry, which expires by its score.
+// removeIdentifiersScript removes the members in ARGV after the first two from the entity in
+// KEYS[1] with ID ARGV[1] and drops the entity once it has no identifiers left. ListBans ignores
+// the index entry, which expires by its score. Otherwise the entity expires with the last
+// pointer to it among the remaining KEYS, or after ARGV[2] milliseconds if that is later. It
+// keeps its expiry if neither is known, and is not written at all if the members have left.
 var removeIdentifiersScript = goredis.NewScript(`
 local ids = redis.call("HGET", KEYS[1], "ids")
 if not ids then
 	return 0
 end
 local removed = {}
-for _, member in ipairs(ARGV) do
-	removed[member] = true
+for i = 3, #ARGV do
+	removed[ARGV[i]] = true
 end
+local former = cjson.decode(ids)
 local kept = {}
-for _, id in ipairs(cjson.decode(ids)) do
+for _, id in ipairs(former) do
 	if not removed[id.kind .. ":" .. id.digest] then
 		kept[#kept + 1] = id
 	end
+end
+if #kept == #former then
+	return 0
 end
 if #kept == 0 then
 	return redis.call("DEL", KEYS[1])
 end
 redis.call("HSET", KEYS[1], "ids", cjson.encode(kept))
+local left = tonumber(ARGV[2])
+for i = 2, #KEYS do
+	if redis.call("GET", KEYS[i]) == ARGV[1] then
+		left = math.max(left, redis.call("PTTL", KEYS[i]))
+	end
+end
+-- expires_ms follows the clock of the callers, so shift it by the change of the key's TTL.
+local ttl = redis.call("PTTL", KEYS[1])
+if left > 0 and left < ttl then
+	redis.call("HINCRBY", KEYS[1], "expires_ms", left - ttl)
+	redis.call("PEXPIRE", KEYS[1], left)
+end
 return 0
 `)
 
-func (s *Store) removeIdentifiers(ctx context.Context, pipe goredis.Pipeliner, entity string, ids []opentivec.Identifier) {
-	members := make([]any, len(ids))
-	for i, id := range ids {
-		members[i] = id.Kind + ":" + id.Digest
+// removeIdentifiers queues the removal of ids from entity, whose stored fields were read before.
+// With cluster hash tags the pointers live in another slot, so the entity keeps its expiry.
+func (s *Store) removeIdentifiers(ctx context.Context, pipe goredis.Pipeliner, entity string, fields map[string]string, ids []opentivec.Identifier) {
+	var pointers []string
+	if !s.clusterHashTags {
+		pointers = s.remainingPointers(fields, ids)
 	}
-	removeIdentifiersScript.Eval(ctx, pipe, []string{s.entityKey(entity)}, members...)
+	s.queueRemoval(ctx, pipe, entity, pointers, 0, ids)
+}
+
+func (s *Store) queueRemoval(ctx context.Context, pipe goredis.Pipeliner, entity string, pointers []string, leftMs int64, ids []opentivec.Identifier) {
+	args := []any{entity, leftMs}
+	for _, id := range ids {
+		args = append(args, memberKey(id))
+	}
+	removeIdentifiersScript.Eval(ctx, pipe, append([]string{s.entityKey(entity)}, pointers...), args...)
+}
+
+// remainingPointers returns the pointer keys of an entity's identifiers other than ids.
+func (s *Store) remainingPointers(fields map[string]string, ids []opentivec.Identifier) []string {
+	var known []opentivec.Identifier
+	_ = json.Unmarshal([]byte(fields["ids"]), &known)
+	var keys []string
+	for _, id := range known {
+		if !slices.ContainsFunc(ids, func(gone opentivec.Identifier) bool { return memberKey(gone) == memberKey(id) }) {
+			keys = append(keys, s.idKey(fields["scope"], id))
+		}
+	}
+	return keys
+}
+
+// removeAndShorten removes ids, whose pointers have moved, from entity and lets it expire with
+// its last remaining pointer. It is for cluster hash tags, where a script cannot read both.
+// Every extension writes the entity before its pointers and is pending in between, so the
+// pointers read here are current if the entity is neither pending nor written meanwhile.
+// Otherwise it fails and changes nothing.
+func (s *Store) removeAndShorten(ctx context.Context, entity string, ids []opentivec.Identifier) error {
+	key := s.entityKey(entity)
+	return s.client.Watch(ctx, func(tx *goredis.Tx) error {
+		pending, err := tx.Exists(ctx, s.pendingKey(entity)).Result()
+		if err != nil {
+			return err
+		}
+		if pending != 0 {
+			return errPending
+		}
+		fields, err := tx.HGetAll(ctx, key).Result()
+		if err != nil {
+			return err
+		}
+		values, lasts, err := readPointers(ctx, s.client, s.remainingPointers(fields, ids))
+		if err != nil {
+			return err
+		}
+		var left time.Duration
+		for i, value := range values {
+			if value == entity {
+				left = max(left, lasts[i])
+			}
+		}
+		_, err = tx.TxPipelined(ctx, func(pipe goredis.Pipeliner) error {
+			s.queueRemoval(ctx, pipe, entity, nil, left.Milliseconds(), ids)
+			return nil
+		})
+		return err
+	}, key)
 }
 
 // memberKey identifies id within an entity.
@@ -667,7 +746,8 @@ type pointerUpdate struct {
 	read    []any           // Entity that each key referenced, or nil.
 	limits  []time.Duration // A pointer that lasts longer by now has been extended.
 	sources map[string]activeBan
-	history []string // History keys that gain an offense.
+	moved   map[string][]opentivec.Identifier // Identifiers leaving each source.
+	history []string                          // History keys that gain an offense.
 	write   func(goredis.Pipeliner)
 }
 
@@ -1108,6 +1188,11 @@ func (s *Store) tryCommitBan(ctx context.Context, entity string, previous active
 			return "", err
 		}
 	}
+	for source, ids := range update.moved {
+		// If it fails, crossSlot still removes them. The entity then expires later than its
+		// last pointer, which does not extend any ban.
+		_ = s.removeAndShorten(ctx, source, ids)
+	}
 	if _, err = crossSlot.Exec(ctx); err != nil || len(update.keys) == 0 {
 		return entity, err
 	}
@@ -1370,6 +1455,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 		// Whoever banned from also bans to.
 		toOwners := recorded.of(from)
 		sources := make(map[string]activeBan)
+		moved := make(map[string][]opentivec.Identifier)
 		source, _ := pointed[0].(string)
 		current := ban
 		if source != "" && source != entity {
@@ -1385,6 +1471,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 			}
 			toOwners = addOwners(toOwners, others.of(to))
 			sources[source] = current
+			moved[source] = []opentivec.Identifier{to}
 		}
 		leftMs = max(leftMs, current.pointerLeftMs(lasts[0]))
 		left := time.Duration(leftMs) * time.Millisecond
@@ -1418,6 +1505,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 			read:    []any{entity, pointed[0]},
 			limits:  []time.Duration{math.MaxInt64, limit}, // from is not replaced.
 			sources: sources,
+			moved:   moved,
 			write: func(pipe goredis.Pipeliner) {
 				if leftMs > ban.leftMs {
 					pipe.ZAdd(ctx, s.indexKey(scope), goredis.Z{Score: float64(nowMs + leftMs), Member: entity})
@@ -1437,7 +1525,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 				hash.PExpire(ctx, s.entityKey(entity), left)
 			}
 			if moving {
-				s.removeIdentifiers(ctx, refs, source, []opentivec.Identifier{to})
+				s.removeIdentifiers(ctx, refs, source, current.fields, moved[source])
 			}
 		})
 		if err != nil {

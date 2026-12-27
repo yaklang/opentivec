@@ -238,3 +238,25 @@ func TestResolverKeepsSoftEntityStableWhenFull(t *testing.T) {
 		t.Errorf("recently seen address: entity key changed from %s to %s", first, got)
 	}
 }
+
+func TestStrictDriftLanguageFallback(t *testing.T) {
+	for _, tc := range []struct {
+		base, next string
+		want       bool
+	}{
+		{"zh,en", "zh", false},
+		{"zh,en,it", "zh,it,en", false},
+		{"zh-CN", "zh", false},
+		{"zh-CN,zh;q=0.9,en;q=0.8", "zh", false},
+		{"zh", "zh,it", true},
+		{"zh,en", "en", true},
+		{"zh", "ru", true},
+	} {
+		a, b := opentivec.ClientProfile{PrimaryLang: tc.base}, opentivec.ClientProfile{PrimaryLang: tc.next}
+		for _, p := range [][2]opentivec.ClientProfile{{a, b}, {b, a}} {
+			if got, reason := p[0].StrictDrift(p[1]); got != tc.want || got && reason != "drift_lang" {
+				t.Errorf("%q to %q: drift = %t (%q), want %t", p[0].PrimaryLang, p[1].PrimaryLang, got, reason, tc.want)
+			}
+		}
+	}
+}

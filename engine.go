@@ -1028,7 +1028,12 @@ func (e *Engine) resolveRequestEntity(ctx context.Context, r *http.Request, owne
 
 func (e *Engine) clientIP(r *http.Request) string {
 	if e.clientIPResolver != nil {
-		return strings.TrimSpace(e.clientIPResolver(r))
+		ip := strings.TrimSpace(e.clientIPResolver(r))
+		// Any other value, even one with a colon, can be a key of the caller's own.
+		if addr, err := netip.ParseAddrPort(ip); err == nil {
+			return addr.Addr().String()
+		}
+		return ip
 	}
 	return WithoutPort(r.RemoteAddr)
 }
