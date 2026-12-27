@@ -118,7 +118,7 @@ func platformContradictsUATraits(platform string, ua UATraits) bool {
 	case equalFoldASCII(platform, "chrome os"), equalFoldASCII(platform, "chromium os"):
 		// ChromeOS User-Agents ("X11; CrOS x86_64 14541.0.0") also set OSLinux.
 		return ua.OSWindows || ua.OSMacOS || ua.OSAndroid || ua.OSiOS ||
-			(ua.OSLinux && !strings.Contains(ua.Raw, "CrOS "))
+			(ua.OSLinux && !rawUAContainsLower(ua, "cros "))
 	case equalFoldASCII(platform, "android"):
 		// Android browsers showing the desktop site can send a Linux User-Agent with this hint.
 		return !ua.OSAndroid && (ua.OSWindows || ua.OSMacOS || ua.OSiOS)
@@ -134,8 +134,14 @@ func mobileContradictsUATraits(mobile string, ua UATraits) bool {
 	case "?1":
 		return !ua.IsMobile && (ua.OSWindows || ua.OSMacOS)
 	case "?0":
-		return strings.Contains(ua.Raw, "iPhone")
+		return rawUAContainsLower(ua, "iphone")
 	default:
 		return false
 	}
+}
+
+// rawUAContainsLower matches lowercase token in the raw User-Agent, ignoring ASCII case like ParseUA.
+func rawUAContainsLower(ua UATraits, token string) bool {
+	var buf [384]byte
+	return strings.Contains(lowerASCII(buf[:0], ua.Raw), token)
 }

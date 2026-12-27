@@ -334,15 +334,17 @@ func isGoodBotUALower(lu string) bool {
 // hasBotNameLower reports whether a name in lu ends in "bot" ("GPTBot/1.0", "examplebot").
 // CUBOT is a phone brand that appears as the device model of ordinary Android browsers.
 func hasBotNameLower(lu string) bool {
+	end := 0
 	for {
-		before, after, found := strings.Cut(lu, "bot")
-		if !found {
+		i := strings.Index(lu[end:], "bot")
+		if i < 0 {
 			return false
 		}
-		if (after == "" || strings.IndexByte("/;) ", after[0]) >= 0) && !isCubotPrefixLower(before) {
+		start := end + i
+		end = start + len("bot")
+		if (end == len(lu) || strings.IndexByte("/;) ", lu[end]) >= 0) && !isCubotPrefixLower(lu[:start]) {
 			return true
 		}
-		lu = after
 	}
 }
 

@@ -3,6 +3,7 @@ package opentivec
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -303,6 +304,49 @@ func TestCheckHTTPHeaderConsistency(t *testing.T) {
 			name: "desktop hint contradicts iphone UA",
 			headers: map[string]string{
 				"User-Agent":       chromeIOSUA,
+				"Sec-CH-UA-Mobile": `?0`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_mobile_mismatch",
+		},
+		{
+			name: "platform chrome os agrees with a lowercase chrome os UA",
+			headers: map[string]string{
+				"User-Agent":         strings.ToLower(chromeCrOSUA),
+				"Sec-CH-UA-Platform": `"Chrome OS"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "platform chrome os agrees with an uppercase chrome os UA",
+			headers: map[string]string{
+				"User-Agent":         strings.ToUpper(chromeCrOSUA),
+				"Sec-CH-UA-Platform": `"Chrome OS"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "platform chrome os contradicts a lowercase linux UA",
+			headers: map[string]string{
+				"User-Agent":         strings.ToLower(chromeLinUA),
+				"Sec-CH-UA-Platform": `"Chrome OS"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_platform_mismatch",
+		},
+		{
+			name: "desktop hint contradicts a lowercase iphone UA",
+			headers: map[string]string{
+				"User-Agent":       strings.ToLower(chromeIOSUA),
+				"Sec-CH-UA-Mobile": `?0`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_mobile_mismatch",
+		},
+		{
+			name: "desktop hint contradicts an uppercase iphone UA",
+			headers: map[string]string{
+				"User-Agent":       strings.ToUpper(chromeIOSUA),
 				"Sec-CH-UA-Mobile": `?0`,
 			},
 			wantMatch:  true,

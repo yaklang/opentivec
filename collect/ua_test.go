@@ -30,6 +30,7 @@ func TestParseUAFlagsClientClasses(t *testing.T) {
 		{name: "adsbot", ua: "AdsBot-Google (+http://www.google.com/adsbot.html)", bot: true},
 		{name: "crawler token ending in bot", ua: "Mozilla/5.0 (compatible; GPTBot/1.0)", bot: true},
 		{name: "crawler token ending in cubot", ua: "Mozilla/5.0 (compatible; DocuBot/1.0)", bot: true},
+		{name: "crawler token with bot before cubot", ua: "Mozilla/5.0 (compatible; BotcuBot/1.0)", bot: true},
 		{name: "bare bot name", ua: "examplebot", bot: true},
 		{name: "cubot phone", ua: "Mozilla/5.0 (Linux; Android 11; CUBOT X30) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36", mobile: true},
 		{name: "cubot phone without model", ua: "Mozilla/5.0 (Linux; Android 11; CUBOT) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36", mobile: true},
