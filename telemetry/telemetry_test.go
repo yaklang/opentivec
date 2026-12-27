@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -433,6 +434,71 @@ func TestFeedbackEventChannelPriority(t *testing.T) {
 	stats := cs.Stats()
 	if delivered != len(fixtures) || stats.EmittedByKind[KindFeedback] != uint64(len(fixtures)) {
 		t.Fatalf("unexpected KindFeedback channel stats: delivered=%d stats=%+v", delivered, stats)
+	}
+}
+
+func TestChannelSinkCloseContextBoundsBlockedTarget(t *testing.T) {
+	for _, honorsContext := range []bool{true, false} {
+		entered, release := make(chan struct{}), make(chan struct{})
+		var calls, discarded atomic.Uint64
+		cs := NewChannelSink(ChannelConfig{
+			Target: SinkFunc(func(ctx context.Context, _ Event) {
+				if calls.Add(1) == 1 {
+					close(entered)
+				}
+				if honorsContext {
+					<-ctx.Done()
+				} else {
+					<-release
+				}
+			}),
+			OnDrop: func(Event) { discarded.Add(1) },
+		})
+		cs.Emit(t.Context(), Event{Kind: KindDecision})
+		<-entered
+		cs.Emit(t.Context(), Event{Kind: KindDecision})
+		cs.Emit(t.Context(), Event{Kind: KindBan})
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Millisecond)
+		if err := cs.CloseContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("CloseContext = %v, want %v", err, context.DeadlineExceeded)
+		}
+		cancel()
+		close(release)
+		if err := cs.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := cs.Flush(t.Context()); err == nil {
+			t.Error("Flush reported discarded events as delivered")
+		}
+
+		stats := cs.Stats()
+		if calls.Load() != 1 || stats.Delivered != 0 || stats.Dropped != 3 || discarded.Load() != 3 ||
+			stats.DroppedByKind[KindDecision] != 2 || stats.DroppedByKind[KindBan] != 1 ||
+			len(stats.ObservationLosses) != 1 || len(stats.RiskFeedbackLosses) != 1 {
+			t.Fatalf("honorsContext=%v: %d calls, %d discarded, stats %+v", honorsContext, calls.Load(), discarded.Load(), stats)
+		}
+	}
+}
+
+func TestChannelSinkCloseContextDeliversBufferedEvents(t *testing.T) {
+	cs := NewChannelSink(ChannelConfig{})
+	for range 10 {
+		cs.Emit(t.Context(), Event{Kind: KindDecision})
+	}
+	if err := cs.CloseContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := cs.CloseContext(canceled); err != nil {
+		t.Errorf("closing a drained sink again: %v", err)
+	}
+	if err := cs.Flush(t.Context()); err != nil {
+		t.Errorf("Flush after a clean close: %v", err)
+	}
+	if stats := cs.Stats(); stats.Delivered != 10 || stats.Dropped != 0 {
+		t.Fatalf("unexpected stats: %+v", stats)
 	}
 }
 

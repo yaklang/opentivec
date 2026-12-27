@@ -61,3 +61,8 @@ The `telemetry` package SHALL provide a bounded non-blocking `ChannelSink` (and 
 
 - **WHEN** feedback continues arriving while the consumer processes a flush request
 - **THEN** the worker drains both lanes up to the buffered counts at that point. Later arrivals do not delay the flush. After close and all in-flight producers return, each emitted event has been delivered or accounted for as dropped.
+
+#### Scenario: Bounded close with a blocked consumer
+
+- **WHEN** the context given to `CloseContext` is done before the consumer has drained the buffers
+- **THEN** `CloseContext` cancels the context passed to the consumer, returns the context error without waiting for the consumer, and counts undelivered events as dropped with their loss intervals. `Close` keeps waiting for a full drain
