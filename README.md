@@ -202,7 +202,7 @@ Built on top of the vector representation, `TypeClassifier` categorizes visitors
 | `human_browser` | Standard interactive desktop browser with consistent TLS, HTTP, and JS signals |
 | `mobile_client` | Mobile browser or native mobile client with mobile-consistent touch/platform signals |
 | `good_bot` | Verified or benign crawler / search indexer |
-| `headless_browser` | Automated browser runtime (e.g., Playwright/Puppeteer/CDP, `webdriver`, missing browser internals) |
+| `headless` | Automated browser runtime (e.g., Playwright/Puppeteer/CDP, `webdriver`, missing browser internals) |
 | `script_client` | Non-browser HTTP client or script (e.g., `curl`, Python/Go HTTP libraries, missing JS telemetry) |
 | `scanner` | Automated vulnerability scanner or aggressive reconnaissance traffic |
 | `anti_detect` | Fingerprint-spoofing or anti-detect browser exhibiting cross-layer contradictions (e.g., `proto_tamper`, `worker_mismatch`, `gpu_os_mismatch`, `canvas_noise`) |

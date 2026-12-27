@@ -33,6 +33,7 @@ func NewEntropyMatcher(base *Profile) *EntropyMatcher {
 }
 
 // Observe records a device's feature map into the population frequency table.
+// A map without any weighted, non-empty feature is ignored.
 func (m *EntropyMatcher) Observe(f Features) {
 	if len(f) == 0 {
 		return
@@ -40,11 +41,12 @@ func (m *EntropyMatcher) Observe(f Features) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.total++
+	usable := false
 	for code, digest := range f {
 		if m.base.Weights[code] <= 0 || digest == "" {
 			continue
 		}
+		usable = true
 		bucket, ok := m.freq[code]
 		if !ok {
 			bucket = make(map[string]uint64, 64)
@@ -55,6 +57,9 @@ func (m *EntropyMatcher) Observe(f Features) {
 		} else if len(bucket) < m.maxDistinctPerFeature {
 			bucket[digest] = 1
 		}
+	}
+	if usable {
+		m.total++
 	}
 }
 
