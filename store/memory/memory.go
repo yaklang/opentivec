@@ -278,8 +278,9 @@ func (s *Store) bannedSinceLocked(scope string, id opentivec.Identifier, now tim
 }
 
 // takeOverLocked prepares id to point to entityID. If id is banned under another entity, it is
-// removed from that entity, which is dropped once it has no identifiers left. It returns how
-// long id stays banned and the owners that banned it under the entity it left.
+// removed from that entity, which then expires with its last remaining identifier or is dropped
+// if it has none left. It returns how long id stays banned and the owners that banned it under
+// the entity it left.
 func (s *Store) takeOverLocked(scope string, id opentivec.Identifier, entityID string, now time.Time) (time.Duration, []string) {
 	ent, left := s.activeBanLocked(scope, id, now)
 	if ent == nil || ent.ID == entityID {
@@ -291,6 +292,15 @@ func (s *Store) takeOverLocked(scope string, id opentivec.Identifier, entityID s
 	if len(ent.Identifiers) == 0 {
 		delete(s.entities, ent.ID)
 		delete(s.index[scope], ent.ID)
+	}
+	var last time.Time
+	for _, known := range ent.Identifiers {
+		if ptr := s.pointers[ptrKey(scope, known)]; ptr.entityID == ent.ID && ptr.expiresAt.After(last) {
+			last = ptr.expiresAt
+		}
+	}
+	if now.Before(last) && last.Before(ent.ExpiresAt) {
+		ent.ExpiresAt = last
 	}
 	owners := ent.owners[idKey(id)]
 	delete(ent.owners, idKey(id))

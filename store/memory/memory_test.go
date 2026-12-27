@@ -1601,3 +1601,65 @@ func TestLiftEntityKeepsHistoryOfOtherOwners(t *testing.T) {
 		})
 	}
 }
+
+func TestMovedIdentifierShortensEntityItLeft(t *testing.T) {
+	for _, inherit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inherit=%t", inherit), func(t *testing.T) {
+			ctx := t.Context()
+			s := memory.New()
+			now := time.Unix(1_800_000_000, 0)
+			const host = "example.com"
+			device := func(digest string, ttl time.Duration) opentivec.Identifier {
+				return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+			}
+			put := func(ids ...opentivec.Identifier) string {
+				t.Helper()
+				entity, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return entity
+			}
+			check := func(digest, entity string, want time.Duration) {
+				t.Helper()
+				hits, _, err := s.LookupBans(ctx, host, "", []opentivec.Identifier{device(digest, 0)}, now)
+				if err != nil || len(hits) != 1 || hits[0].Entity != entity || hits[0].Left != want {
+					t.Errorf("%s: hits = %+v, err=%v, want %v left under %s", digest, hits, err, want, entity)
+				}
+				bans, err := s.ListBans(ctx, opentivec.SiteScope(host), now)
+				i := slices.IndexFunc(bans, func(b opentivec.BanRecord) bool { return b.ID == entity })
+				if err != nil || i < 0 || !bans[i].ExpiresAt.Equal(now.Add(want)) {
+					t.Errorf("%s: bans = %+v, err=%v, want %s to expire in %v", digest, bans, err, entity, want)
+				}
+			}
+
+			first := put(device("a", time.Hour), device("b", time.Minute), device("c", 10*time.Minute))
+			second := put(device("d", 2*time.Hour))
+			now = now.Add(30 * time.Second)
+			move := func(digest string) {
+				t.Helper()
+				if !inherit {
+					put(device("d", time.Minute), device(digest, time.Minute))
+				} else if err := s.InheritBan(ctx, host, "", device("d", 0), device(digest, 0), now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			move("a")
+			check("b", first, 9*time.Minute+30*time.Second)
+			check("a", second, 2*time.Hour-30*time.Second)
+			move("c")
+			check("b", first, 30*time.Second)
+
+			// The entity can still be extended.
+			if got := put(device("b", 5*time.Minute)); got != first {
+				t.Fatalf("extension returned %q, want %q", got, first)
+			}
+			check("b", first, 5*time.Minute)
+			now = now.Add(5 * time.Minute)
+			if hits, _, err := s.LookupBans(ctx, host, "", []opentivec.Identifier{device("b", 0)}, now); err != nil || len(hits) != 0 {
+				t.Errorf("b is still banned: %+v, err=%v", hits, err)
+			}
+			check("a", second, 2*time.Hour-5*time.Minute-30*time.Second)
+		})
+	}
+}

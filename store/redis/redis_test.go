@@ -3856,3 +3856,129 @@ func TestLiftEntityRejectsStaleIdentifierOwners(t *testing.T) {
 		})
 	}
 }
+
+func TestMovedIdentifierShortensEntityItLeft(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		for _, inherit := range []bool{false, true} {
+			t.Run(fmt.Sprintf("cluster_tags=%t/inherit=%t", tagged, inherit), func(t *testing.T) {
+				ctx := t.Context()
+				s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+				now := time.Unix(1_800_000_000, 0)
+				const host = "example.com"
+				device := func(digest string, ttl time.Duration) opentivec.Identifier {
+					return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+				}
+				put := func(ids ...opentivec.Identifier) string {
+					t.Helper()
+					entity, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return entity
+				}
+				check := func(digest, entity string, want time.Duration) {
+					t.Helper()
+					hits, _, err := s.LookupBans(ctx, host, "", []opentivec.Identifier{device(digest, 0)}, now)
+					if err != nil || len(hits) != 1 || hits[0].Entity != entity || hits[0].Left != want {
+						t.Errorf("%s: hits = %+v, err=%v, want %v left under %s", digest, hits, err, want, entity)
+					}
+					bans, err := s.ListBans(ctx, opentivec.SiteScope(host), now)
+					i := slices.IndexFunc(bans, func(b opentivec.BanRecord) bool { return b.ID == entity })
+					if err != nil || i < 0 || !bans[i].ExpiresAt.Equal(now.Add(want)) {
+						t.Errorf("%s: bans = %+v, err=%v, want %s to expire in %v", digest, bans, err, entity, want)
+					}
+				}
+
+				first := put(device("a", time.Hour), device("b", time.Minute), device("c", 10*time.Minute))
+				second := put(device("d", 2*time.Hour))
+				now = now.Add(30 * time.Second)
+				mr.FastForward(30 * time.Second)
+				move := func(digest string) {
+					t.Helper()
+					if !inherit {
+						put(device("d", time.Minute), device(digest, time.Minute))
+					} else if err := s.InheritBan(ctx, host, "", device("d", 0), device(digest, 0), now); err != nil {
+						t.Fatal(err)
+					}
+				}
+				move("a")
+				check("b", first, 9*time.Minute+30*time.Second)
+				check("a", second, 2*time.Hour-30*time.Second)
+				move("c")
+				check("b", first, 30*time.Second)
+
+				// The entity can still be extended.
+				if got := put(device("b", 5*time.Minute)); got != first {
+					t.Fatalf("extension returned %q, want %q", got, first)
+				}
+				check("b", first, 5*time.Minute)
+				now = now.Add(5 * time.Minute)
+				mr.FastForward(5 * time.Minute)
+				if hits, _, err := s.LookupBans(ctx, host, "", []opentivec.Identifier{device("b", 0)}, now); err != nil || len(hits) != 0 {
+					t.Errorf("b is still banned: %+v, err=%v", hits, err)
+				}
+				check("a", second, 2*time.Hour-5*time.Minute-30*time.Second)
+			})
+		}
+	}
+}
+
+// afterPointerRead runs action once, after a pipeline has read the pointer key.
+type afterPointerRead struct {
+	key    string
+	once   sync.Once
+	action func()
+}
+
+func (h *afterPointerRead) DialHook(next goredis.DialHook) goredis.DialHook          { return next }
+func (h *afterPointerRead) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook { return next }
+func (h *afterPointerRead) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		err := next(ctx, cmds)
+		if slices.ContainsFunc(cmds, func(cmd goredis.Cmder) bool { return cmd.Name() == "get" && cmd.Args()[1] == h.key }) {
+			h.once.Do(h.action)
+		}
+		return err
+	}
+}
+
+// The extension leaves the stored fields of the entity as they were and only renews the pointer.
+func TestMovedIdentifierKeepsConcurrentExtension(t *testing.T) {
+	ctx := t.Context()
+	opts := []redis.Option{redis.WithClusterHashTags(true), redis.WithTimeout(10 * time.Second)}
+	s, mr := newTestStore(t, opts...)
+	now := time.Unix(1_800_000_000, 0)
+	const host = "example.com"
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	put := func(s *redis.Store, ids ...opentivec.Identifier) {
+		t.Helper()
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(s, device("a", time.Hour), device("b", time.Minute))
+	put(s, device("c", time.Hour))
+	now = now.Add(30 * time.Second)
+	mr.FastForward(30 * time.Second)
+
+	extended := false
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	client.AddHook(&afterPointerRead{key: s.IDKey(opentivec.SiteScope(host), device("b", 0)), action: func() {
+		extended = true
+		put(s, device("b", time.Minute))
+	}})
+	put(redis.New(client, opts...), device("c", time.Minute), device("a", time.Minute))
+	if !extended {
+		t.Fatal("the pointer of the remaining identifier was not read")
+	}
+
+	now = now.Add(45 * time.Second)
+	mr.FastForward(45 * time.Second)
+	hits, _, err := s.LookupBans(ctx, host, "", []opentivec.Identifier{device("b", 0)}, now)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("the move cut the extended ban short: hits=%+v err=%v", hits, err)
+	}
+}
