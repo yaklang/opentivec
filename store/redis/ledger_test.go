@@ -987,6 +987,7 @@ func TestIsolatedBanStateCoversBanAndProfile(t *testing.T) {
 		{"ban outlives the profile TTL", time.Minute, 15 * time.Minute, 15 * time.Minute},
 		{"ban with a fractional second", time.Minute, 15*time.Minute + time.Millisecond, 15*time.Minute + time.Second},
 		{"stored profile outlives both", time.Hour, 15 * time.Minute, time.Hour},
+		{"stored profile with a fractional second", time.Hour + 400*time.Millisecond, 15 * time.Minute, time.Hour + time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, mr := newTestStore(t)

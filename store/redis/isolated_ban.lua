@@ -228,5 +228,5 @@ if redis.call('TTL', pKey) == -1 then
 end
 redis.call('HSET', scoredKey, 'id', newEntityID, 'epoch', epoch, 'created', nowMsStr, 'revision', revision)
 -- Keep the state while the ban is active and while the profile still holds the consumed revision.
-redis.call('EXPIRE', scoredKey, math.max(profileTTLSec, math.ceil(ttlMs / 1000), redis.call('TTL', pKey)))
+redis.call('EXPIRE', scoredKey, math.max(profileTTLSec, math.ceil(ttlMs / 1000), math.ceil(redis.call('PTTL', pKey) / 1000)))
 return { 'CREATED', newEntityID, tostring(ttlMs), nowMsStr }
