@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -390,6 +391,24 @@ func TestFeedbackEventJSONLRoundTrip(t *testing.T) {
 		if ev.Feedback.Behavior == nil || ev.Feedback.Behavior.ActiveDays != 10 {
 			t.Fatalf("event %d missing behavior features: %+v", i, ev.Feedback)
 		}
+	}
+}
+
+func TestJSONLRoundTripLongLine(t *testing.T) {
+	reason := strings.Repeat("a", 4<<20)
+	var buf bytes.Buffer
+	jw := NewJSONLWriter(&buf)
+	jw.Emit(t.Context(), Event{Kind: KindFeedback, Feedback: &FeedbackEvent{Reason: reason}})
+	jw.Emit(t.Context(), Event{Kind: KindDecision})
+	if err := jw.Err(); err != nil {
+		t.Fatal(err)
+	}
+	events, err := ReadJSONL(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].Feedback.Reason != reason || events[1].Kind != KindDecision {
+		t.Fatalf("events changed in the round trip: got %d", len(events))
 	}
 }
 
