@@ -974,3 +974,49 @@ func TestIsolatedBanProfileExpires(t *testing.T) {
 		})
 	}
 }
+
+func TestIsolatedBanStateCoversBanAndProfile(t *testing.T) {
+	const profileTTL = 5 * time.Minute
+	for _, tc := range []struct {
+		name    string
+		profile time.Duration // TTL of the existing profile
+		banTTL  time.Duration
+		want    time.Duration
+	}{
+		{"profile TTL outlives the ban", time.Minute, 2 * time.Minute, profileTTL},
+		{"ban outlives the profile TTL", time.Minute, 15 * time.Minute, 15 * time.Minute},
+		{"ban with a fractional second", time.Minute, 15*time.Minute + time.Millisecond, 15*time.Minute + time.Second},
+		{"stored profile outlives both", time.Hour, 15 * time.Minute, time.Hour},
+		{"stored profile with a fractional second", time.Hour + 400*time.Millisecond, 15 * time.Minute, time.Hour + time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mr := newTestStore(t)
+			now := time.Unix(1_800_000_000, 0)
+			dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d1"}
+			key := s.ProfileKey("app.example.com", dev.Kind, dev.Digest)
+			mr.HSet(key, "risk_ts", "0")
+			mr.SetTTL(key, tc.profile)
+			req := redis.IsolatedBanRequest{
+				Host: "app.example.com", ID: dev, Revision: "0:0", TTL: tc.banTTL, ProfileTTL: profileTTL, Now: now,
+			}
+			hit, err := s.PutIsolatedBan(t.Context(), req)
+			if err != nil || hit.Entity == "" {
+				t.Fatalf("PutIsolatedBan = %+v, err=%v", hit, err)
+			}
+			if got := mr.TTL(s.IsolatedBanKey("app.example.com", "", "", dev.Kind, dev.Digest)); got != tc.want {
+				t.Fatalf("ban state TTL = %v, want %v", got, tc.want)
+			}
+
+			elapsed := tc.banTTL - time.Second
+			mr.FastForward(elapsed)
+			req.Now = now.Add(elapsed)
+			query := redis.IsolatedBanQuery{Host: req.Host, ID: dev, Now: req.Now}
+			if got, err := s.IsIsolatedBanned(t.Context(), query); err != nil || got.Entity != hit.Entity {
+				t.Fatalf("IsIsolatedBanned before expiry = %+v, err=%v, want entity %q", got, err, hit.Entity)
+			}
+			if got, err := s.PutIsolatedBan(t.Context(), req); err != nil || got.Entity != hit.Entity {
+				t.Fatalf("repeated PutIsolatedBan = %+v, err=%v, want entity %q", got, err, hit.Entity)
+			}
+		})
+	}
+}
