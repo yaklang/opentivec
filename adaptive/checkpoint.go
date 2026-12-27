@@ -165,6 +165,9 @@ func FromCheckpoint(cp Checkpoint, cfg Config) (*Learner, error) {
 	if cp.Version != CurrentCheckpointVersion {
 		return nil, fmt.Errorf("adaptive: unsupported checkpoint version %d", cp.Version)
 	}
+	if n := len(cp.Window.RiskNamespaces); n > maxRiskNamespaces {
+		return nil, fmt.Errorf("adaptive: checkpoint has %d risk namespaces, limit is %d", n, maxRiskNamespaces)
+	}
 	cpProfile := cp.BaseProfile
 	if cfg.BaseProfile != nil && !infer.SameBaseProfile(cfg.BaseProfile, &cpProfile) {
 		return nil, errors.New("adaptive: checkpoint BaseProfile conflicts with configured BaseProfile")
