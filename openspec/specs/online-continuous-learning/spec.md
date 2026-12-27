@@ -116,7 +116,7 @@ Both `train.BuildRiskDataset` (via `EntityLinkWindow`) and `adaptive.Learner` SH
 
 ### Requirement: Stratified decision buckets, deduplication rings, and model blocklist synchronization demote blocked training anchors
 
-The learner SHALL restore the seen-key FIFO and sample ordinals exactly for unchanged layouts. If a capacity change invalidates the bucket IDs or limits, it SHALL resample by event time under the new layout. A discarded request SHALL be counted as lost only if no copy remains after restoring the other containers. Version 2 checkpoints include loss namespaces and owner-specific collision data. Version 1 checkpoints SHALL be rejected because they lack the scope information needed for safe recovery.
+The learner SHALL restore the seen-key FIFO and sample ordinals exactly for unchanged layouts. If a capacity change invalidates the bucket IDs or limits, or if bucket IDs repeat, it SHALL resample by event time under the current layout. A discarded request SHALL be counted as lost only if no copy remains after restoring the other containers. Version 2 checkpoints include loss namespaces and owner-specific collision data. Version 1 checkpoints SHALL be rejected because they lack the scope information needed for safe recovery.
 
 Standalone publication SHALL commit only on callback success. Attached learners SHALL use `ModelsAndBlockedDigests()` to read one model and blocklist generation. A blocked training anchor falls back to the unblocked cold baseline, then to the unblocked serving incumbent. Without either, only the affected training cycle pauses with `no_unblocked_anchor` until an eligible prior is available.
 

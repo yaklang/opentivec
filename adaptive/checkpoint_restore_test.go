@@ -59,3 +59,40 @@ func TestFromCheckpointEnforcesRiskNamespaceLimit(t *testing.T) {
 		t.Fatal("checkpoint above the namespace limit was accepted")
 	}
 }
+
+func TestRestoreMergesBucketsWithTheSameID(t *testing.T) {
+	l, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	at := time.Unix(1_800_000_000, 0)
+	for _, id := range []string{"a", "b"} {
+		l.Ingest(telemetry.Event{ID: id, Kind: telemetry.KindDecision, Owner: "o", Time: at,
+			Decision: &telemetry.DecisionEvent{Allowed: true, DeviceDigest: id}}, "")
+	}
+	cp := l.Checkpoint()
+	cp.Window.TriggerDecisions = nil
+	bucket := cp.Window.DecisionBuckets[0]
+	if len(cp.Window.DecisionBuckets) != 1 || len(bucket.Items) != 2 {
+		t.Fatalf("unexpected buckets: %+v", cp.Window.DecisionBuckets)
+	}
+	cp.Window.DecisionBuckets = []DecisionBucketSnapshot{
+		{ID: bucket.ID, Items: bucket.Items[:1]},
+		{ID: bucket.ID, Items: bucket.Items[1:]},
+	}
+	resumed, err := FromCheckpoint(cp, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.Close()
+	w := resumed.window
+	if got := len(w.riskEvents(at)); got != 2 {
+		t.Errorf("restored %d decisions, want 2", got)
+	}
+	w.compact(at.Add(365 * 24 * time.Hour))
+	if len(w.decisionReservoir.buckets) != 0 || len(w.residentDecCount) != 0 || len(w.residentIDs) != 0 {
+		t.Errorf("references outlived their decisions: buckets=%d decisions=%v ids=%v",
+			len(w.decisionReservoir.buckets), w.residentDecCount, w.residentIDs)
+	}
+}

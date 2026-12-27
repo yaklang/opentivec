@@ -520,8 +520,11 @@ func (r *decisionReservoir) bucketID(ts time.Time) int64 {
 // A bucket ID only has meaning at the width that produced it. Preserve the
 // original slot order and ordinals whenever they fit the current layout.
 func (r *decisionReservoir) restoreBuckets(saved []DecisionBucketSnapshot, retain func(string, telEvent)) (rebinned bool) {
+	seen := make(map[int64]bool, len(saved))
 	rebinned = len(saved) > r.maxActiveBuckets || slices.ContainsFunc(saved, func(b DecisionBucketSnapshot) bool {
-		return len(b.Items) > r.bucketCap || slices.ContainsFunc(b.Items, func(it ReservoirEntrySnapshot) bool {
+		duplicate := seen[b.ID]
+		seen[b.ID] = true
+		return duplicate || len(b.Items) > r.bucketCap || slices.ContainsFunc(b.Items, func(it ReservoirEntrySnapshot) bool {
 			return r.bucketID(it.Event.Time) != b.ID
 		})
 	})
