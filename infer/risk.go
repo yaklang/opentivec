@@ -151,6 +151,9 @@ func (m RiskModel) MarshalJSON() ([]byte, error) {
 // or 13 weights + 7 behavior_weights) JSON artifacts. Models that are not learned
 // may omit the weights to select the built-in priors.
 func (m *RiskModel) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return nil
+	}
 	var wire riskModelWire
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
