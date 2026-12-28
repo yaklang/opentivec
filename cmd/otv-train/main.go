@@ -192,8 +192,8 @@ func runRisk(args []string, stdout, stderr io.Writer) error {
 	epochs := fs.Int("epochs", 250, "Training epochs")
 	lr := fs.Float64("lr", 0.6, "Initial learning rate")
 	l2 := fs.Float64("l2", 1e-2, "Prior-anchored L2 regularization")
-	minPos := fs.Int("min-positives", 10, "Minimum confirmed ban trigger positives")
-	minNeg := fs.Int("min-negatives", 10, "Minimum clean/FP-lift negatives")
+	minPos := fs.Int("min-positives", 10, "Minimum total weight of positives, counting each sample at most once")
+	minNeg := fs.Int("min-negatives", 10, "Minimum total weight of negatives, counting each sample at most once")
 
 	if err := fs.Parse(args); err != nil {
 		return err

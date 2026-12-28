@@ -132,3 +132,80 @@ func TestNonFiniteTrainingInputs(t *testing.T) {
 		}
 	}
 }
+
+// weightedRiskGateCase returns samples in which the positives rank between two groups of clean
+// samples, and scorers that rank only the heavy or only the light group below the positives.
+func weightedRiskGateCase(t *testing.T) (ds *RiskDataset, heavy, light *infer.RiskScorer) {
+	t.Helper()
+	positive := infer.RiskInput{HeaderMismatch: true}
+	heavyClean, lightClean := infer.RiskInput{EnvMismatch: true}, infer.RiskInput{CanvasNoise: true}
+	scorer := func(high infer.RiskInput) *infer.RiskScorer {
+		m := infer.RiskModel{Version: infer.CurrentRiskModelVersion, FeatureSpace: infer.RiskFeatureSpaceV1, Learned: true, Bias: -2}
+		mid, top := infer.EncodeRiskVector(positive), infer.EncodeRiskVector(high)
+		for d := range m.Weights {
+			m.Weights[d] = 2*mid[d] + 4*top[d]
+		}
+		s, err := infer.NewRiskScorer(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	ds = &RiskDataset{}
+	add := func(n int, input infer.RiskInput, label, weight float64) {
+		for range n {
+			ds.Samples = append(ds.Samples, RiskSample{Input: input, Label: label, Weight: weight})
+		}
+	}
+	add(3, positive, 1, 1)
+	add(6, heavyClean, 0, 1)
+	add(100, lightClean, 0, 0.04)
+	ds.Positives, ds.Negatives = 3, 106
+	return ds, scorer(lightClean), scorer(heavyClean)
+}
+
+func TestRiskGateWeighsSamples(t *testing.T) {
+	ds, heavy, light := weightedRiskGateCase(t)
+	if auc := EvaluateRiskScorer(ds, heavy).AUC; math.Abs(auc-0.6) > 1e-9 {
+		t.Errorf("AUC of the heavy group scorer = %v, want 0.6", auc)
+	}
+	if auc := EvaluateRiskScorer(ds, light).AUC; math.Abs(auc-0.4) > 1e-9 {
+		t.Errorf("AUC of the light group scorer = %v, want 0.4", auc)
+	}
+	if gate := EvaluateRiskIncumbentGate(ds, light, heavy, 3, 3); gate.Admitted || gate.Reason != "auc_regression" {
+		t.Errorf("candidate with a lower weighted AUC: %+v", gate)
+	}
+}
+
+func TestRiskGateMinimumsUseWeight(t *testing.T) {
+	bad, good := infer.RiskInput{CanvasNoise: true, ProtoTamper: true}, infer.RiskInput{}
+	for _, c := range []struct {
+		name                 string
+		negatives, positives int
+		negWeight, posWeight float64
+		reason               string
+	}{
+		{"full weight", 10, 10, 1, 1, "admitted"},
+		{"unset weight", 10, 10, 0, 0, "admitted"},
+		{"scaled to exactly the minimum", 30, 10, 1.0 / 3, 1, "admitted"},
+		{"negatives below the minimum", 10, 10, 0.4, 1, "insufficient_negatives"},
+		{"positives below the minimum", 10, 10, 1, 0.4, "insufficient_positives"},
+		{"heavy samples count once", 5, 10, 2, 1, "insufficient_negatives"},
+	} {
+		ds := &RiskDataset{Positives: c.positives, Negatives: c.negatives}
+		for range c.positives {
+			ds.Samples = append(ds.Samples, RiskSample{Input: bad, Label: 1, Weight: c.posWeight})
+		}
+		for range c.negatives {
+			ds.Samples = append(ds.Samples, RiskSample{Input: good, Weight: c.negWeight})
+		}
+		rep, err := TrainRisk(ds, RiskTrainConfig{MinPositives: 10, MinNegatives: 10})
+		if err != nil || rep.Gate.Reason != c.reason {
+			t.Errorf("%s: train gate %+v err=%v, want %s", c.name, rep.Gate, err, c.reason)
+		}
+		scorer := infer.NewDefaultRiskScorer()
+		if gate := EvaluateRiskIncumbentGate(ds, scorer, scorer, 10, 10); gate.Reason != c.reason {
+			t.Errorf("%s: incumbent gate %+v, want %s", c.name, gate, c.reason)
+		}
+	}
+}

@@ -238,7 +238,9 @@ func TestCLIRiskRejectsEmptyAndRegressingHoldout(t *testing.T) {
 			})
 		}
 	}
-	addDevice("d", false)
+	for _, dev := range []string{"a", "c", "d"} {
+		addDevice(dev, false)
+	}
 	for _, stage := range []string{"empty", "regressing"} {
 		if stage == "regressing" {
 			addDevice("b", true)

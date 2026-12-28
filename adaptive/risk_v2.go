@@ -1,6 +1,7 @@
 package adaptive
 
 import (
+	"cmp"
 	"encoding/binary"
 	"hash/fnv"
 	"math"
@@ -168,12 +169,13 @@ func trainRiskV2(
 	baseline := infer.NewDefaultRiskScorerV2()
 	baseMetrics := evalRiskV2Metrics(ds, baseline)
 
-	if ds.positives < cfg.MinTrainRiskPositives {
+	posEvidence, negEvidence := riskV2Evidence(ds)
+	if !sufficientEvidence(posEvidence, cfg.MinTrainRiskPositives) {
 		return baseline.Model(), train.RiskGateVerdict{
 			Admitted: false, Reason: "insufficient_positives", Candidate: baseMetrics, Baseline: baseMetrics,
 		}, nil
 	}
-	if ds.negatives < cfg.MinTrainRiskNegatives {
+	if !sufficientEvidence(negEvidence, cfg.MinTrainRiskNegatives) {
 		return baseline.Model(), train.RiskGateVerdict{
 			Admitted: false, Reason: "insufficient_negatives", Candidate: baseMetrics, Baseline: baseMetrics,
 		}, nil
@@ -315,10 +317,14 @@ func evaluateRiskIncumbentGateV2(
 	if candidate != nil {
 		candMetrics = evalRiskV2Metrics(valDS, candidate)
 	}
-	if valDS == nil || valDS.positives < minValPos {
+	var posEvidence, negEvidence float64
+	if valDS != nil {
+		posEvidence, negEvidence = riskV2Evidence(valDS)
+	}
+	if !sufficientEvidence(posEvidence, minValPos) {
 		return train.RiskGateVerdict{Admitted: false, Reason: "insufficient_positives", Candidate: candMetrics, Baseline: baseMetrics}
 	}
-	if valDS.negatives < minValNeg {
+	if !sufficientEvidence(negEvidence, minValNeg) {
 		return train.RiskGateVerdict{Admitted: false, Reason: "insufficient_negatives", Candidate: candMetrics, Baseline: baseMetrics}
 	}
 	if candidate == nil {
@@ -333,52 +339,88 @@ func evaluateRiskIncumbentGateV2(
 	return train.RiskGateVerdict{Admitted: true, Reason: "admitted", Candidate: candMetrics, Baseline: baseMetrics}
 }
 
+// riskV2Evidence sums the sample weights of each class. A sample counts at most once, so
+// corrective weights above 1 do not stand in for missing samples.
+func riskV2Evidence(ds *riskV2Dataset) (positives, negatives float64) {
+	for _, s := range ds.samples {
+		w := min(positiveFinite(s.weight, 1.0), 1.0)
+		if s.label >= 0.5 {
+			positives += w
+		} else {
+			negatives += w
+		}
+	}
+	return positives, negatives
+}
+
+// sufficientEvidence compares a class weight with its minimum, tolerating rounding in scaled weights.
+func sufficientEvidence(weight float64, minimum int) bool {
+	return weight+1e-9 >= float64(minimum)
+}
+
+type weightedScore struct {
+	score, weight float64
+}
+
+func compareWeightedScores(a, b weightedScore) int {
+	return cmp.Or(cmp.Compare(a.score, b.score), cmp.Compare(a.weight, b.weight))
+}
+
 func evalRiskV2Metrics(ds *riskV2Dataset, scorer *infer.RiskScorer) train.RiskEvalMetrics {
 	var m train.RiskEvalMetrics
 	if ds == nil || scorer == nil {
 		return m
 	}
-	var posScores, negScores []float64
-	var posSum, negSum float64
+	var posScores, negScores []weightedScore
+	var posSum, negSum, posWeight, negWeight float64
 	for _, s := range ds.samples {
 		score, _ := scorer.ScoreV2(s.input)
+		w := positiveFinite(s.weight, 1.0)
 		if s.label >= 0.5 {
-			posScores = append(posScores, score)
-			posSum += score
+			posScores = append(posScores, weightedScore{score, w})
+			posSum += w * score
+			posWeight += w
 		} else {
-			negScores = append(negScores, score)
-			negSum += score
+			negScores = append(negScores, weightedScore{score, w})
+			negSum += w * score
+			negWeight += w
 		}
 	}
 	if len(posScores) > 0 {
-		m.MeanPositive = posSum / float64(len(posScores))
+		m.MeanPositive = posSum / posWeight
 	}
 	if len(negScores) > 0 {
-		m.MeanNegative = negSum / float64(len(negScores))
+		m.MeanNegative = negSum / negWeight
 	}
 	m.ScoreGap = m.MeanPositive - m.MeanNegative
 	if len(posScores) > 0 && len(negScores) > 0 {
-		m.AUC = pairwiseAUC(posScores, negScores)
+		m.AUC = pairwiseWins(posScores, negScores) / (posWeight * negWeight)
 	}
 	return m
 }
 
-func pairwiseAUC(posScores, negScores []float64) float64 {
-	slices.Sort(posScores)
-	slices.Sort(negScores)
+// pairwiseWins sums the weight products of pairs in which the positive ranks higher, and half
+// of those that tie.
+func pairwiseWins(posScores, negScores []weightedScore) float64 {
+	slices.SortFunc(posScores, compareWeightedScores)
+	slices.SortFunc(negScores, compareWeightedScores)
 	var lower, upper int
-	var wins float64
+	var lowerWeight, upperWeight, wins float64
 	for _, ps := range posScores {
-		for lower < len(negScores) && ps-negScores[lower] > 1e-12 {
+		for lower < len(negScores) && ps.score-negScores[lower].score > 1e-12 {
+			lowerWeight += negScores[lower].weight
 			lower++
 		}
-		upper = max(upper, lower)
-		for upper < len(negScores) && negScores[upper]-ps <= 1e-12 {
+		if upper < lower {
+			upper, upperWeight = lower, lowerWeight
+		}
+		for upper < len(negScores) && negScores[upper].score-ps.score <= 1e-12 {
+			upperWeight += negScores[upper].weight
 			upper++
 		}
-		wins += float64(lower) + 0.5*float64(upper-lower)
+		wins += ps.weight * (lowerWeight + 0.5*(upperWeight-lowerWeight))
 	}
-	return wins / (float64(len(posScores)) * float64(len(negScores)))
+	return wins
 }
 
 func sigmoidV2(z float64) float64 {
