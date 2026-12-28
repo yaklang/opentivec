@@ -150,6 +150,41 @@ func TestMiddlewareExemptsOnlyCollectorRoutes(t *testing.T) {
 	}
 }
 
+func TestMountedCustomPathsAreExempt(t *testing.T) {
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret",
+		Store:  &testStore{hits: []opentivec.Hit{{Entity: "ent-1", Left: time.Hour, MatchedKind: opentivec.KindIP}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ script, report string }{
+		{"/otv/my collector.js", "/otv/my report"},
+		{"/otv/my%20collector.js", "/otv/my%20report"},
+	} {
+		h := New(eng)
+		h.ScriptPath, h.ReportPath = tc.script, tc.report
+		mux := http.NewServeMux()
+		h.Mount(mux)
+		mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
+		srv := h.Middleware(mux)
+
+		for path, want := range map[string]int{
+			"/otv/my%20collector.js":   http.StatusOK,
+			"/otv/m%79%20collector.js": http.StatusOK,
+			"/otv/my%20report":         http.StatusMethodNotAllowed,
+			"/otv%2Fmy%20collector.js": http.StatusForbidden,
+			"/otv/my%2520collector.js": http.StatusForbidden,
+		} {
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.com"+path, nil))
+			if rec.Code != want {
+				t.Errorf("ScriptPath %q: GET %s = %d, want %d", tc.script, path, rec.Code, want)
+			}
+		}
+	}
+}
+
 func TestMiddlewareEvaluationError(t *testing.T) {
 	storeErr := errors.New("store down")
 	for _, tc := range []struct {

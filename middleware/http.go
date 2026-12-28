@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/yaklang/opentivec"
@@ -31,7 +33,9 @@ func DecisionFromContext(ctx context.Context) (opentivec.Decision, bool) {
 
 // Handler integrates an opentivec.Engine with standard net/http servers.
 type Handler struct {
-	Engine     *opentivec.Engine
+	Engine *opentivec.Engine
+	// ScriptPath and ReportPath may contain spaces or percent-escapes, which are
+	// interpreted per segment as in http.ServeMux patterns.
 	ScriptPath string
 	ReportPath string
 	OnBlock    func(w http.ResponseWriter, r *http.Request, d opentivec.Decision)
@@ -53,8 +57,8 @@ func New(engine *opentivec.Engine) *Handler {
 
 // Mount registers the collector script and report handlers on mux.
 func (h *Handler) Mount(mux *http.ServeMux) {
-	mux.HandleFunc(h.scriptPath(), h.ScriptHandler())
-	mux.HandleFunc(h.reportPath(), h.ReportHandler())
+	mux.HandleFunc(muxPattern(h.scriptPath()), h.ScriptHandler())
+	mux.HandleFunc(muxPattern(h.reportPath()), h.ReportHandler())
 }
 
 // Middleware evaluates each incoming request, stores the Decision in r.Context(),
@@ -161,9 +165,32 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 // http.ServeMux splits the escaped path into segments, so an encoded slash routes differently
 // even though the decoded path is equal.
 func (h *Handler) servesCollector(r *http.Request) bool {
-	path := r.URL.Path
-	return (path == h.scriptPath() || path == h.reportPath()) &&
-		strings.Count(r.URL.EscapedPath(), "/") == strings.Count(path, "/")
+	path := r.URL.EscapedPath()
+	return sameRoute(path, h.scriptPath()) || sameRoute(path, h.reportPath())
+}
+
+// muxPattern escapes the blanks in path, which http.ServeMux would otherwise parse as the
+// separator between a method and a path.
+func muxPattern(path string) string {
+	if !strings.HasPrefix(path, "/") {
+		return path
+	}
+	return strings.NewReplacer(" ", "%20", "\t", "%09").Replace(path)
+}
+
+// sameRoute reports whether two paths have equal segments once each segment is unescaped.
+func sameRoute(a, b string) bool {
+	return slices.EqualFunc(strings.Split(a, "/"), strings.Split(b, "/"), func(x, y string) bool {
+		return unescapeSegment(x) == unescapeSegment(y)
+	})
+}
+
+// unescapeSegment keeps malformed escapes verbatim, as http.ServeMux does.
+func unescapeSegment(s string) string {
+	if u, err := url.PathUnescape(s); err == nil {
+		return u
+	}
+	return s
 }
 
 func (h *Handler) scriptPath() string {
