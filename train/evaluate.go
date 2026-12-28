@@ -85,6 +85,9 @@ func sufficientPositives(ds *Dataset, minPositives int) bool {
 // HardNegativeDevices counts the devices that contributed hard negatives, so repeated
 // recoveries of one device do not add up to sufficient evidence.
 func (ds *Dataset) HardNegativeDevices() int {
+	if ds == nil {
+		return 0
+	}
 	devices := make(map[[2]string]struct{})
 	for _, s := range ds.Samples {
 		if s.Kind == PairHardNegative {
