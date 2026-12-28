@@ -48,6 +48,10 @@ type MatcherTrainReport struct {
 	WeakNegatives     int                      `json:"weak_negatives"`
 	UnlabeledRecovers int                      `json:"unlabeled_recovers"`
 	AmbiguousRecovers int                      `json:"ambiguous_recovers"`
+
+	// HardNegativeDevices is the number of distinct devices behind HardNegatives, which
+	// MinHardNegatives is compared against.
+	HardNegativeDevices int `json:"hard_negative_devices"`
 }
 
 type encodedSample struct {
@@ -110,16 +114,17 @@ func TrainMatcher(ds *Dataset, cfg MatcherTrainConfig) (*MatcherTrainReport, err
 	}
 
 	report := &MatcherTrainReport{
-		Model:             baselineModel,
-		Features:          featReports,
-		HardNegatives:     ds.HardNegatives,
-		WeakPositives:     ds.WeakPositives,
-		WeakNegatives:     ds.WeakNegatives,
-		UnlabeledRecovers: ds.UnlabeledRecovers,
-		AmbiguousRecovers: ds.AmbiguousRecovers,
+		Model:               baselineModel,
+		Features:            featReports,
+		HardNegatives:       ds.HardNegatives,
+		HardNegativeDevices: ds.HardNegativeDevices(),
+		WeakPositives:       ds.WeakPositives,
+		WeakNegatives:       ds.WeakNegatives,
+		UnlabeledRecovers:   ds.UnlabeledRecovers,
+		AmbiguousRecovers:   ds.AmbiguousRecovers,
 	}
 
-	if !sufficientPositives(ds, minPos) || hardNegativeDevices(ds) < minHardNeg {
+	if !sufficientPositives(ds, minPos) || ds.HardNegativeDevices() < minHardNeg {
 		report.Gate = EvaluateMatcherGate(ds, nil, baselineMatcher, minPos, minHardNeg, minRecall)
 		return report, nil
 	}

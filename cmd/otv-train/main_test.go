@@ -274,3 +274,59 @@ func TestCLIRiskUsesExternalFeedback(t *testing.T) {
 		t.Fatalf("feedback positives should train a risk model: err=%v", err)
 	}
 }
+
+func TestCLIMatcherReportsHardNegativeDevices(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	var buf bytes.Buffer
+	sink := telemetry.NewJSONLWriter(&buf)
+	for _, dev := range []string{"a", "b"} { // One training and one validation device.
+		for i := range 5 {
+			token := fmt.Sprintf("%s-%d", dev, i)
+			sink.Emit(t.Context(), telemetry.Event{
+				Owner: "site", Kind: telemetry.KindRecover, Time: now,
+				Recover: &telemetry.RecoverEvent{
+					DeviceDigest: dev, TokenDigest: token,
+					Candidate: fingerprint.Features{"pf": "one"}, Current: fingerprint.Features{"pf": "two"},
+				},
+			})
+			sink.Emit(t.Context(), telemetry.Event{
+				Owner: "site", Kind: telemetry.KindTwinSplit, Time: now.Add(time.Minute),
+				TwinSplit: &telemetry.TwinSplitEvent{OldDeviceDigest: dev, OldTokenDigest: token, NewDeviceDigest: "new-" + token},
+			})
+		}
+	}
+	dir := t.TempDir()
+	input, reportFile := filepath.Join(dir, "events.jsonl"), filepath.Join(dir, "report.json")
+	if err := os.WriteFile(input, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"matcher", "--events", input, "--out", filepath.Join(dir, "matcher.json"), "--report", reportFile}, &stdout, &stderr); code != 0 {
+		t.Fatalf("training exited with %d: %s", code, stderr.String())
+	}
+	rawReport, err := os.ReadFile(reportFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+		want map[string]float64
+	}{
+		{"summary", stdout.Bytes(), map[string]float64{
+			"hard_negatives": 5, "hard_negative_devices": 1,
+			"validation_hard_negatives": 5, "validation_hard_negative_devices": 1,
+		}},
+		{"report", rawReport, map[string]float64{"hard_negatives": 5, "hard_negative_devices": 1}},
+	} {
+		var got map[string]any
+		if err := json.Unmarshal(tc.raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		for key, want := range tc.want {
+			if got[key] != want {
+				t.Errorf("%s %s = %v, want %v", tc.name, key, got[key], want)
+			}
+		}
+	}
+}
