@@ -34,8 +34,9 @@ func DecisionFromContext(ctx context.Context) (opentivec.Decision, bool) {
 // Handler integrates an opentivec.Engine with standard net/http servers.
 type Handler struct {
 	Engine *opentivec.Engine
-	// ScriptPath and ReportPath may contain spaces or percent-escapes, which are
-	// interpreted per segment as in http.ServeMux patterns.
+	// ScriptPath and ReportPath are literal URL paths starting with "/", without
+	// http.ServeMux wildcards. They may contain spaces or percent-escapes, which are
+	// interpreted per segment as in http.ServeMux patterns; write a literal % as %25.
 	ScriptPath string
 	ReportPath string
 	OnBlock    func(w http.ResponseWriter, r *http.Request, d opentivec.Decision)
@@ -95,7 +96,7 @@ func (h *Handler) Middleware(next http.Handler) http.Handler {
 
 // ScriptHandler serves the embedded collector.js with the configured ReportPath substituted.
 func (h *Handler) ScriptHandler() http.HandlerFunc {
-	body := bytes.ReplaceAll(collectweb.CollectorJS, []byte(collectweb.ReportEndpointPlaceholder), []byte(h.reportPath()))
+	body := bytes.ReplaceAll(collectweb.CollectorJS, []byte(collectweb.ReportEndpointPlaceholder), []byte(muxPattern(h.reportPath())))
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -166,11 +167,11 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 // even though the decoded path is equal.
 func (h *Handler) servesCollector(r *http.Request) bool {
 	path := r.URL.EscapedPath()
-	return sameRoute(path, h.scriptPath()) || sameRoute(path, h.reportPath())
+	return sameRoute(path, muxPattern(h.scriptPath())) || sameRoute(path, muxPattern(h.reportPath()))
 }
 
 // muxPattern escapes the blanks in path, which http.ServeMux would otherwise parse as the
-// separator between a method and a path.
+// separator between a method and a path, and browsers would partly strip from a URL.
 func muxPattern(path string) string {
 	if !strings.HasPrefix(path, "/") {
 		return path

@@ -185,6 +185,36 @@ func TestMountedCustomPathsAreExempt(t *testing.T) {
 	}
 }
 
+func TestMalformedEscapeInCustomPathIsNotExempt(t *testing.T) {
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret",
+		Store:  &testStore{hits: []opentivec.Hit{{Entity: "ent-1", Left: time.Hour, MatchedKind: opentivec.KindIP}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(eng)
+	h.ScriptPath, h.ReportPath = "/otv/my 100% collector.js", "/otv/my 100% report"
+	mux := http.NewServeMux()
+	h.Mount(mux)
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
+	srv := h.Middleware(mux)
+
+	// ServeMux keeps a segment with a malformed escape verbatim, including the escaped blanks.
+	for path, want := range map[string]int{
+		"/otv/my%20100%25%20collector.js":     http.StatusForbidden,
+		"/otv/my%20100%25%20report":           http.StatusForbidden,
+		"/otv/my%2520100%25%2520collector.js": http.StatusOK,
+		"/otv/my%2520100%25%2520report":       http.StatusMethodNotAllowed,
+	} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.com"+path, nil))
+		if rec.Code != want {
+			t.Errorf("GET %s = %d, want %d", path, rec.Code, want)
+		}
+	}
+}
+
 func TestMiddlewareEvaluationError(t *testing.T) {
 	storeErr := errors.New("store down")
 	for _, tc := range []struct {
@@ -263,6 +293,21 @@ func TestScriptHandler(t *testing.T) {
 	h.ScriptHandler().ServeHTTP(recPost, httptest.NewRequest(http.MethodPost, "http://example.com/otv/collector.js", nil))
 	if recPost.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405, got %d", recPost.Code)
+	}
+}
+
+func TestScriptHandlerEscapesBlanksInReportPath(t *testing.T) {
+	for path, want := range map[string]string{
+		"/otv/my\treport":  `"/otv/my%09report"`,
+		"/otv/my report":   `"/otv/my%20report"`,
+		"/otv/my%20report": `"/otv/my%20report"`,
+	} {
+		h := &Handler{ReportPath: path}
+		rec := httptest.NewRecorder()
+		h.ScriptHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://example.com/otv/collector.js", nil))
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("ReportPath %q: collector.js does not contain %s", path, want)
+		}
 	}
 }
 
