@@ -9,8 +9,10 @@ import (
 	"os"
 	"time"
 
+	"github.com/yaklang/opentivec/adaptive"
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/infer"
+	"github.com/yaklang/opentivec/telemetry"
 	"github.com/yaklang/opentivec/train"
 )
 
@@ -57,7 +59,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  matcher      Train and validate a read-only infer.MatcherModel from telemetry JSONL")
-	fmt.Fprintln(w, "  risk         Train and validate a read-only infer.RiskModel from decision/ban/lift JSONL")
+	fmt.Fprintln(w, "  risk         Train and validate a read-only infer.RiskModel from decision/ban/lift/feedback JSONL")
 	fmt.Fprintln(w, "  classifier   Train and validate a read-only infer.ClassifierModel from labeled JSONL")
 }
 
@@ -192,8 +194,8 @@ func runRisk(args []string, stdout, stderr io.Writer) error {
 	epochs := fs.Int("epochs", 250, "Training epochs")
 	lr := fs.Float64("lr", 0.6, "Initial learning rate")
 	l2 := fs.Float64("l2", 1e-2, "Prior-anchored L2 regularization")
-	minPos := fs.Int("min-positives", 10, "Minimum confirmed ban trigger positives")
-	minNeg := fs.Int("min-negatives", 10, "Minimum clean/FP-lift negatives")
+	minPos := fs.Int("min-positives", 10, "Minimum total weight of positives, counting each sample at most once")
+	minNeg := fs.Int("min-negatives", 10, "Minimum total weight of negatives, counting each sample at most once")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -202,14 +204,20 @@ func runRisk(args []string, stdout, stderr io.Writer) error {
 		return errors.New("--events and --out are required")
 	}
 
-	ds, err := train.LoadRiskDataset(*eventsPath, train.RiskDatasetOptions{
+	eventsFile, err := os.Open(*eventsPath)
+	if err != nil {
+		return fmt.Errorf("load risk dataset: %w", err)
+	}
+	defer eventsFile.Close()
+	events, err := telemetry.ReadJSONL(eventsFile)
+	if err != nil {
+		return fmt.Errorf("load risk dataset: %w", err)
+	}
+	ds := adaptive.BuildRiskDataset(events, train.RiskDatasetOptions{
 		TriggerWindow:        *triggerWin,
 		QuarantineWindow:     *quarantineWin,
 		MaxEntityCleanWeight: train.DefaultMaxEntityWeight,
 	})
-	if err != nil {
-		return fmt.Errorf("load risk dataset: %w", err)
-	}
 
 	fit, holdout := train.SplitRiskDatasetByEntity(ds, train.DefaultValidationRatio, train.DefaultSplitSeed)
 	report, err := train.TrainRisk(fit, train.RiskTrainConfig{

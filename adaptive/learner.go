@@ -82,6 +82,7 @@ type Config struct {
 	MinPositiveRecall     float64
 	MinWeightSamples      int
 
+	// Total sample weight per class, counting each sample at most once.
 	MinTrainRiskPositives int
 	MinTrainRiskNegatives int
 	MinValRiskPositives   int

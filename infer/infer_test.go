@@ -282,13 +282,19 @@ func TestModelsDecodeIntoReusedVariable(t *testing.T) {
 	classifier := NewDefaultClassifier().Model()
 	classifier.Bias[0] = 99
 	classifier.Learned = true
+	risk := NewDefaultRiskScorer().Model()
+	risk.Bias = -1.5
+	risk.Learned = true
 
-	gotMatcher, gotClassifier := matcher, classifier
+	gotMatcher, gotClassifier, gotRisk := matcher, classifier, risk
 	if err := json.Unmarshal([]byte("null"), &gotMatcher); err != nil || !reflect.DeepEqual(gotMatcher, matcher) {
 		t.Errorf("null changed matcher model: err=%v", err)
 	}
 	if err := json.Unmarshal([]byte("null"), &gotClassifier); err != nil || gotClassifier != classifier {
 		t.Errorf("null changed classifier model: err=%v", err)
+	}
+	if err := json.Unmarshal([]byte("null"), &gotRisk); err != nil || gotRisk != risk {
+		t.Errorf("null changed risk model: %+v err=%v", gotRisk, err)
 	}
 
 	if err := json.Unmarshal([]byte(`{"learned": false}`), &gotMatcher); err != nil || !reflect.DeepEqual(gotMatcher, MatcherModel{}) {
@@ -296,6 +302,9 @@ func TestModelsDecodeIntoReusedVariable(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(`{"learned": false}`), &gotClassifier); err != nil || gotClassifier != (ClassifierModel{}) {
 		t.Errorf("classifier model kept earlier parameters: bias=%v err=%v", gotClassifier.Bias, err)
+	}
+	if err := json.Unmarshal([]byte(`{"learned": false}`), &gotRisk); err != nil || gotRisk != (RiskModel{}) {
+		t.Errorf("risk model kept earlier parameters: %+v err=%v", gotRisk, err)
 	}
 }
 

@@ -595,6 +595,8 @@ func overlapsBanSupervisionLoss(
 //   - Confirmed false-positive lifts (FalsePositive=true) convert the ban trigger into a corrective negative (y=0).
 //   - Unlifted bans overlapping FeedbackLosses or LiftLosses are excluded from y=1 positives.
 //   - Decisions sharing any identifier with a ban within QuarantineWindow or overlapping FeedbackLosses/BanLosses are excluded from y=0.
+//
+// External feedback events are not used. adaptive.BuildRiskDataset combines them with these samples.
 func BuildRiskDataset(events []telemetry.Event, opts RiskDatasetOptions) *RiskDataset {
 	triggerWin := opts.TriggerWindow
 	if triggerWin <= 0 {
@@ -943,7 +945,8 @@ func toInferRiskInput(r telemetry.RiskFeatures) infer.RiskInput {
 	}
 }
 
-// RiskEvalMetrics summarizes ranking and score separation on a RiskDataset.
+// RiskEvalMetrics summarizes ranking and score separation on a RiskDataset, weighing samples by
+// RiskSample.Weight.
 type RiskEvalMetrics struct {
 	AUC          float64 `json:"auc"`
 	MeanPositive float64 `json:"mean_positive"`
@@ -967,8 +970,8 @@ type RiskTrainConfig struct {
 	Epochs       int
 	LearningRate float64
 	L2           float64
-	MinPositives int
-	MinNegatives int
+	MinPositives int // Total weight of positives, counting each sample at most once.
+	MinNegatives int // Total weight of negatives, counting each sample at most once.
 }
 
 // RiskTrainReport bundles the exported infer.RiskModel and offline diagnostics.
@@ -983,51 +986,86 @@ type RiskTrainReport struct {
 	UnpairedBans          int             `json:"unpaired_bans"`
 }
 
-// EvaluateRiskScorer computes pairwise ROC-AUC and positive/negative mean score separation.
+type weightedScore struct {
+	score, weight float64
+}
+
+func compareWeightedScores(a, b weightedScore) int {
+	return cmp.Or(cmp.Compare(a.score, b.score), cmp.Compare(a.weight, b.weight))
+}
+
+// EvaluateRiskScorer computes pairwise ROC-AUC and positive/negative mean score separation,
+// weighing each sample by RiskSample.Weight.
 func EvaluateRiskScorer(ds *RiskDataset, scorer *infer.RiskScorer) RiskEvalMetrics {
 	var m RiskEvalMetrics
 	if ds == nil || scorer == nil {
 		return m
 	}
-	var posScores, negScores []float64
-	var posSum, negSum float64
+	var posScores, negScores []weightedScore
+	var posSum, negSum, posWeight, negWeight float64
 	for _, s := range ds.Samples {
 		score, _ := scorer.Score(s.Input)
+		w := positiveOr(s.Weight, 1.0)
 		if s.Label >= 0.5 {
-			posScores = append(posScores, score)
-			posSum += score
+			posScores = append(posScores, weightedScore{score, w})
+			posSum += w * score
+			posWeight += w
 		} else {
-			negScores = append(negScores, score)
-			negSum += score
+			negScores = append(negScores, weightedScore{score, w})
+			negSum += w * score
+			negWeight += w
 		}
 	}
 	if len(posScores) > 0 {
-		m.MeanPositive = posSum / float64(len(posScores))
+		m.MeanPositive = posSum / posWeight
 	}
 	if len(negScores) > 0 {
-		m.MeanNegative = negSum / float64(len(negScores))
+		m.MeanNegative = negSum / negWeight
 	}
 	m.ScoreGap = m.MeanPositive - m.MeanNegative
 	if len(posScores) > 0 && len(negScores) > 0 {
-		// Count strictly lower and tied negative ranks with two monotone
+		// Sum the weight of strictly lower and tied negatives with two monotone
 		// cursors, preserving the pairwise scorer's 1e-12 tie tolerance.
-		slices.Sort(posScores)
-		slices.Sort(negScores)
+		slices.SortFunc(posScores, compareWeightedScores)
+		slices.SortFunc(negScores, compareWeightedScores)
 		var lower, upper int
-		var wins float64
+		var lowerWeight, upperWeight, wins float64
 		for _, ps := range posScores {
-			for lower < len(negScores) && ps-negScores[lower] > 1e-12 {
+			for lower < len(negScores) && ps.score-negScores[lower].score > 1e-12 {
+				lowerWeight += negScores[lower].weight
 				lower++
 			}
-			upper = max(upper, lower)
-			for upper < len(negScores) && negScores[upper]-ps <= 1e-12 {
+			if upper < lower {
+				upper, upperWeight = lower, lowerWeight
+			}
+			for upper < len(negScores) && negScores[upper].score-ps.score <= 1e-12 {
+				upperWeight += negScores[upper].weight
 				upper++
 			}
-			wins += float64(lower) + 0.5*float64(upper-lower)
+			wins += ps.weight * (lowerWeight + 0.5*(upperWeight-lowerWeight))
 		}
-		m.AUC = wins / (float64(len(posScores)) * float64(len(negScores)))
+		m.AUC = wins / (posWeight * negWeight)
 	}
 	return m
+}
+
+// riskEvidence sums the sample weights of each class. A sample counts at most once, so
+// corrective weights above 1 do not stand in for missing samples.
+func riskEvidence(ds *RiskDataset) (positives, negatives float64) {
+	for _, s := range ds.Samples {
+		w := min(positiveOr(s.Weight, 1.0), 1.0)
+		if s.Label >= 0.5 {
+			positives += w
+		} else {
+			negatives += w
+		}
+	}
+	return positives, negatives
+}
+
+// sufficientEvidence compares a class weight with its minimum, tolerating rounding in scaled weights.
+func sufficientEvidence(weight float64, minimum int) bool {
+	return weight+1e-9 >= float64(minimum)
 }
 
 // TrainRisk trains an upward-only (non-negative weight) L2-regularized RiskModel anchored
@@ -1065,7 +1103,8 @@ func TrainRisk(ds *RiskDataset, cfg RiskTrainConfig) (*RiskTrainReport, error) {
 		UnpairedBans:          ds.UnpairedBans,
 	}
 
-	if ds.Positives < minPos {
+	posEvidence, negEvidence := riskEvidence(ds)
+	if !sufficientEvidence(posEvidence, minPos) {
 		report.Gate = RiskGateVerdict{
 			Admitted:  false,
 			Reason:    "insufficient_positives",
@@ -1074,7 +1113,7 @@ func TrainRisk(ds *RiskDataset, cfg RiskTrainConfig) (*RiskTrainReport, error) {
 		}
 		return report, nil
 	}
-	if ds.Negatives < minNeg {
+	if !sufficientEvidence(negEvidence, minNeg) {
 		report.Gate = RiskGateVerdict{
 			Admitted:  false,
 			Reason:    "insufficient_negatives",
@@ -1191,6 +1230,7 @@ func TrainRisk(ds *RiskDataset, cfg RiskTrainConfig) (*RiskTrainReport, error) {
 
 // EvaluateRiskIncumbentGate evaluates candidate against the currently serving online incumbent
 // (or built-in heuristic priors when incumbent is nil) on an entity-disjoint holdout RiskDataset.
+// minValPositives and minValNegatives are total sample weights, counting each sample at most once.
 func EvaluateRiskIncumbentGate(
 	valDS *RiskDataset,
 	candidate *infer.RiskScorer,
@@ -1212,7 +1252,11 @@ func EvaluateRiskIncumbentGate(
 	if candidate != nil {
 		candMetrics = EvaluateRiskScorer(valDS, candidate)
 	}
-	if valDS == nil || valDS.Positives < minValPositives {
+	var posEvidence, negEvidence float64
+	if valDS != nil {
+		posEvidence, negEvidence = riskEvidence(valDS)
+	}
+	if !sufficientEvidence(posEvidence, minValPositives) {
 		return RiskGateVerdict{
 			Admitted:  false,
 			Reason:    "insufficient_positives",
@@ -1220,7 +1264,7 @@ func EvaluateRiskIncumbentGate(
 			Baseline:  baseMetrics,
 		}
 	}
-	if valDS.Negatives < minValNegatives {
+	if !sufficientEvidence(negEvidence, minValNegatives) {
 		return RiskGateVerdict{
 			Admitted:  false,
 			Reason:    "insufficient_negatives",
