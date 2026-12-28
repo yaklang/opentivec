@@ -595,6 +595,8 @@ func overlapsBanSupervisionLoss(
 //   - Confirmed false-positive lifts (FalsePositive=true) convert the ban trigger into a corrective negative (y=0).
 //   - Unlifted bans overlapping FeedbackLosses or LiftLosses are excluded from y=1 positives.
 //   - Decisions sharing any identifier with a ban within QuarantineWindow or overlapping FeedbackLosses/BanLosses are excluded from y=0.
+//
+// External feedback events are not used. adaptive.BuildRiskDataset combines them with these samples.
 func BuildRiskDataset(events []telemetry.Event, opts RiskDatasetOptions) *RiskDataset {
 	triggerWin := opts.TriggerWindow
 	if triggerWin <= 0 {

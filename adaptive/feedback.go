@@ -108,6 +108,14 @@ func RiskDatasetOptionsForConfig(now time.Time, cfg Config, feedbackLosses []tel
 	}
 }
 
+// BuildRiskDataset builds the risk samples a Learner trains on: those of train.BuildRiskDataset
+// combined with external feedback events, whose positives also quarantine nearby clean decisions.
+func BuildRiskDataset(events []telemetry.Event, opts train.RiskDatasetOptions) *train.RiskDataset {
+	ds := train.BuildRiskDataset(events, opts)
+	mergeExternalFeedback(ds, events, opts)
+	return ds
+}
+
 func evaluateMatcherCycle(
 	events []telemetry.Event,
 	cfg normalizedConfig,

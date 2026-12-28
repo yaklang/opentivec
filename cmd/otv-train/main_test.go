@@ -251,3 +251,26 @@ func TestCLIRiskRejectsEmptyAndRegressingHoldout(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIRiskUsesExternalFeedback(t *testing.T) {
+	ts := time.Unix(1_800_000_000, 0)
+	var events []telemetry.Event
+	for i := range 24 {
+		bad := []telemetry.DigestRef{{Kind: "device", Digest: fmt.Sprintf("bad-%d", i)}}
+		good := []telemetry.DigestRef{{Kind: "device", Digest: fmt.Sprintf("good-%d", i)}}
+		events = append(events, telemetry.Event{
+			Owner: "site", Kind: telemetry.KindDecision, Time: ts,
+			Decision: &telemetry.DecisionEvent{Identifiers: bad, Allowed: true, Risk: telemetry.RiskFeatures{CanvasNoise: true, ProtoTamper: true}},
+		}, telemetry.Event{
+			Owner: "site", Kind: telemetry.KindFeedback, Time: ts.Add(time.Minute),
+			Feedback: &telemetry.FeedbackEvent{Scope: "site", Label: telemetry.FeedbackFalseNegative, Identifiers: bad},
+		}, telemetry.Event{
+			Owner: "site", Kind: telemetry.KindDecision, Time: ts,
+			Decision: &telemetry.DecisionEvent{Identifiers: good, Allowed: true},
+		})
+	}
+	got, err := infer.LoadRiskScorer(runTraining(t, "risk", events))
+	if err != nil || !got.Learned() {
+		t.Fatalf("feedback positives should train a risk model: err=%v", err)
+	}
+}

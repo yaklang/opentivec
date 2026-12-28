@@ -12,6 +12,7 @@ import (
 	"github.com/yaklang/opentivec/infer"
 	"github.com/yaklang/opentivec/store/memory"
 	"github.com/yaklang/opentivec/telemetry"
+	"github.com/yaklang/opentivec/train"
 )
 
 func emitMixedV1ExternalFeedback(eng *opentivec.Engine, learner *adaptive.Learner, t0 time.Time, setNow func(time.Time)) {
@@ -336,5 +337,26 @@ func TestExternalFeedbackRejectsNonFiniteAndNonWhitelistManualLift(t *testing.T)
 	rep := l.Step(t0.Add(time.Hour))
 	if rep.Risk.ExternalFeedbackNegatives != 3 {
 		t.Fatalf("expected exactly 3 allowlisted manual_lift negatives, got %+v", rep.Risk)
+	}
+}
+
+func TestBuildRiskDatasetIncludesExternalFeedback(t *testing.T) {
+	ids := []telemetry.DigestRef{{Kind: "device", Digest: "d1"}}
+	events := []telemetry.Event{
+		{
+			ID: "clean", Kind: telemetry.KindDecision, Time: riskEpoch, Owner: "app.example",
+			Decision: &telemetry.DecisionEvent{Identifiers: ids, Allowed: true},
+		},
+		{
+			ID: "fn", Kind: telemetry.KindFeedback, Time: riskEpoch.Add(time.Hour), Owner: "app.example",
+			Feedback: &telemetry.FeedbackEvent{
+				Label: telemetry.FeedbackFalseNegative, Identifiers: ids, Features: &telemetry.RiskFeatures{ProtoTamper: true},
+			},
+		},
+	}
+	ds := adaptive.BuildRiskDataset(events, train.RiskDatasetOptions{})
+	if len(ds.Samples) != 1 || ds.Samples[0].Kind != adaptive.RiskSampleExternalFalseNegative ||
+		ds.Positives != 1 || ds.Negatives != 0 || ds.QuarantinedDecisions != 1 {
+		t.Fatalf("unexpected risk dataset: %+v", ds)
 	}
 }
