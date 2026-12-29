@@ -26,5 +26,21 @@ across restarts.
 The drawn fingerprint has one ridge per feature, with gaps set by its digest, so equal features give equal ridges.
 
 Visits stay in memory (at most 500) and nothing is sent to third parties. Raw feature values reach this demo server for
-display only; OpenTIVec itself receives and stores digests. Key presses are counted and timed, never identified.
-Connect clients directly: behind a reverse proxy the handshake data describes the proxy.
+display only; OpenTIVec itself receives and stores digests. Key presses are counted and timed, never identified. A
+visitor who resembles an earlier one learns which features match, but nothing else about that visit. The engine starts
+afresh every 20000 requests, which bounds its memory.
+
+## On a public domain
+
+Connect clients directly, or through a gateway that forwards TCP by server name without ending TLS. A reverse proxy
+would show its own handshakes instead of the visitor's.
+
+```sh
+OTV_SECRET=... visitor-report -domain demo.example.com -certs /var/lib/visitor-report \
+  -addr :18443 -gateway 192.0.2.10 -direct :3478
+```
+
+- `-domain` gets a Let's Encrypt certificate over TLS-ALPN-01, so TCP port 443 of the domain has to lead to `-addr`.
+- `-gateway` is the only address that may connect to `-addr`. It has to send PROXY protocol v1.
+- `-direct` has to be reachable at the same port of the domain without the gateway, over UDP for STUN and over TCP. Each
+  page sends one request there, because the gateway hides the visitor's TCP handshake. Without it that part stays empty.

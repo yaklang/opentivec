@@ -18,6 +18,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -30,12 +31,20 @@ import (
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/infer"
 	"github.com/yaklang/opentivec/store/memory"
+	"golang.org/x/crypto/acme"
+	"golang.org/x/crypto/acme/autocert"
 )
 
 //go:embed page
 var page embed.FS
 
-const maxVisits = 500
+// Limits on what a public server keeps in memory.
+const (
+	maxVisits     = 500
+	maxUses       = 20000 // requests per engine
+	maxProbeBytes = 128 << 10
+	maxAddresses  = 8 // STUN addresses per visit
+)
 
 // visit is everything one page load revealed. The server's mutex guards it.
 type visit struct {
@@ -61,16 +70,24 @@ type visit struct {
 }
 
 type server struct {
-	engine *opentivec.Engine
+	secret string
+	direct string // "host:port" that visitors reach without the gateway, or ""
 	geo    func(ip string) string
 	html   string
 
-	mu     sync.Mutex
-	visits []*visit // oldest first
+	mu      sync.Mutex
+	visits  []*visit // oldest first
+	current *opentivec.Engine
+	uses    int // of current
 }
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:18443", "HTTPS address; STUN uses the same UDP port")
+	addr := flag.String("addr", "127.0.0.1:18443", "HTTPS address; STUN uses the same UDP port unless -direct is set")
+	domain := flag.String("domain", "", "public domain; gets a Let's Encrypt certificate for it, which needs port 443 of the domain to lead to -addr")
+	certs := flag.String("certs", "certs", "directory for the certificates of -domain")
+	acmeURL := flag.String("acme", acme.LetsEncryptURL, "ACME directory; use Let's Encrypt's staging directory while testing")
+	gateway := flag.String("gateway", "", "IP address of a TCP gateway in front of -addr that sends PROXY protocol v1; other clients are refused")
+	direct := flag.String("direct", "", "address that visitors of -domain reach without the gateway, for STUN and TCP handshakes")
 	geoPath := flag.String("geo", "", "optional IP2Location BIN database for IP locations")
 	flag.Parse()
 
@@ -82,22 +99,56 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ln, err := listen(*addr)
-	if err != nil {
+	ln := &tracedListener{}
+	if *gateway != "" {
+		if ln.gateway, err = netip.ParseAddr(*gateway); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if ln.Listener, err = listen(*addr); err != nil {
 		log.Fatal(err)
 	}
-	if pc, err := net.ListenPacket("udp", *addr); err != nil {
+
+	var certificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	if *domain != "" {
+		m := &autocert.Manager{Prompt: autocert.AcceptTOS, HostPolicy: autocert.HostWhitelist(*domain), Cache: autocert.DirCache(*certs), Client: &acme.Client{DirectoryURL: *acmeURL}}
+		certificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			cert, err := m.GetCertificate(hello)
+			if err != nil && hello.ServerName == *domain {
+				log.Printf("certificate: %v", err)
+			}
+			return cert, err
+		}
+		log.Printf("open https://%s", *domain)
+	} else {
+		host, _, _ := net.SplitHostPort(*addr)
+		cert, err := selfSigned(host)
+		if err != nil {
+			log.Fatal(err)
+		}
+		certificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil }
+		log.Printf("open https://%s (self-signed certificate)", *addr)
+	}
+
+	stunAddr := *addr
+	if *direct != "" {
+		_, port, err := net.SplitHostPort(*direct)
+		if err != nil || *domain == "" {
+			log.Fatalf("-direct needs host:port and -domain: %v", err)
+		}
+		directLn, err := listen(*direct)
+		if err != nil {
+			log.Fatal(err)
+		}
+		s.direct, stunAddr = net.JoinHostPort(*domain, port), *direct
+		go func() { log.Fatal(serve(&tracedListener{Listener: directLn}, certificate, s.directRoutes())) }()
+	}
+	if pc, err := net.ListenPacket("udp", stunAddr); err != nil {
 		log.Printf("STUN disabled: %v", err)
 	} else {
 		go func() { log.Printf("STUN stopped: %v", collect.ServeSTUN(pc)) }()
 	}
-	host, _, _ := net.SplitHostPort(*addr)
-	cert, err := selfSigned(host)
-	if err != nil {
-		log.Fatal(err)
-	}
-	log.Printf("open https://%s (self-signed certificate)", *addr)
-	log.Fatal(serve(ln, cert, s.routes()))
+	log.Fatal(serve(ln, certificate, s.routes()))
 }
 
 func newServer(secret string, geo func(string) string) (*server, error) {
@@ -105,8 +156,26 @@ func newServer(secret string, geo func(string) string) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &server{geo: geo, html: string(body)}
-	s.engine, err = opentivec.NewEngine(opentivec.Config{
+	s := &server{secret: secret, geo: geo, html: string(body)}
+	s.current, err = newEngine(secret)
+	return s, err
+}
+
+// engine returns the engine for one request. Its store keeps fingerprints for weeks, so a new engine
+// replaces it after maxUses requests. Cookies stay valid because the secret stays the same.
+func (s *server) engine() *opentivec.Engine {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uses++; s.uses > maxUses {
+		if e, err := newEngine(s.secret); err == nil {
+			s.current, s.uses = e, 1
+		}
+	}
+	return s.current
+}
+
+func newEngine(secret string) (*opentivec.Engine, error) {
+	return opentivec.NewEngine(opentivec.Config{
 		Secret:     secret,
 		Store:      memory.New(),
 		RiskScorer: infer.NewDefaultRiskScorer(),
@@ -123,7 +192,6 @@ func newServer(secret string, geo func(string) string) (*server, error) {
 			return h2
 		},
 	})
-	return s, err
 }
 
 func (s *server) routes() http.Handler {
@@ -142,16 +210,41 @@ func (s *server) routes() http.Handler {
 		http.SetCookie(w, &http.Cookie{Name: opentivec.DefaultDeviceCookieName, Path: "/", MaxAge: -1, Secure: true, HttpOnly: true})
 		w.WriteHeader(http.StatusNoContent)
 	})
+	connect := "'self'"
+	if s.direct != "" {
+		connect += " https://" + s.direct
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Cache-Control", "no-store")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Content-Security-Policy", "default-src 'self'; img-src data:; worker-src blob:; base-uri 'none'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'self'; connect-src "+connect+"; img-src data:; worker-src blob:; base-uri 'none'; frame-ancestors 'none'")
 		// Ask Chromium for the details that its User-Agent no longer carries.
 		h.Set("Accept-CH", "Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch, Sec-CH-UA-Model")
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// directRoutes serves connections that bypass the gateway. They carry the visitor's own TCP handshake.
+func (s *server) directRoutes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /connection/{visit}", func(w http.ResponseWriter, r *http.Request) {
+		v := s.find(r.PathValue("visit"))
+		if v == nil {
+			http.NotFound(w, r)
+			return
+		}
+		facts := factsFrom(r.Context())
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		s.mu.Lock()
+		if host == v.ip { // otherwise it took another route than the page
+			v.obs.TCP, v.rtt = facts.syn, facts.rtt()
+		}
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	return mux
 }
 
 func asset(name, contentType string) http.HandlerFunc {
@@ -167,7 +260,7 @@ func asset(name, contentType string) http.HandlerFunc {
 
 // open starts a visit with what the server alone can see.
 func (s *server) open(w http.ResponseWriter, r *http.Request) {
-	decision, err := s.engine.Evaluate(w, r)
+	decision, err := s.engine().Evaluate(w, r)
 	if err != nil {
 		http.Error(w, "evaluation failed", http.StatusInternalServerError)
 		return
@@ -190,7 +283,7 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = strings.NewReplacer("{{visit}}", v.id, "{{host}}", html.EscapeString(r.Host)).WriteString(w, s.html)
+	_, _ = strings.NewReplacer("{{visit}}", v.id, "{{direct}}", s.direct, "{{stun}}", html.EscapeString(cmp.Or(s.direct, r.Host))).WriteString(w, s.html)
 }
 
 func (s *server) find(id string) *visit {
@@ -209,7 +302,8 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	rep, status, err := collect.ParseReport(r, s.engine.FingerprintProfile(), s.engine.FingerprintScope(r), s.engine.AllowedSignals())
+	engine := s.engine()
+	rep, status, err := collect.ParseReport(r, engine.FingerprintProfile(), engine.FingerprintScope(r), engine.AllowedSignals())
 	if err != nil {
 		http.Error(w, err.Error(), status)
 		return
@@ -217,12 +311,12 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 	if rep.Type != collect.ReportTypeFinger {
 		signal := rep.Action
 		if rep.Type == collect.ReportTypeAbnormal {
-			s.engine.ReportSignal(r.Context(), r, rep.Action, rep.Detail)
-		} else if s.engine.ReportWebRTCAddress(r.Context(), r, rep.Address) {
+			engine.ReportSignal(r.Context(), r, rep.Action, rep.Detail)
+		} else if engine.ReportWebRTCAddress(r.Context(), r, rep.Address) {
 			signal = opentivec.SignalWebRTCMismatch
 		}
 		s.mu.Lock()
-		if rep.Address != "" {
+		if rep.Address != "" && len(v.stun) < maxAddresses && !slices.Contains(v.stun, rep.Address) {
 			v.stun = append(v.stun, rep.Address)
 		}
 		if signal != "" && !slices.Contains(v.signals, signal) {
@@ -233,7 +327,7 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	token, claims, source, churn, err := s.engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
+	token, claims, source, churn, err := engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
 	if err != nil {
 		http.Error(w, "fingerprint not stored", http.StatusInternalServerError)
 		return
@@ -270,12 +364,12 @@ func (s *server) report(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var p probe
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&p); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxProbeBytes)).Decode(&p); err != nil {
 		http.Error(w, "invalid report", http.StatusBadRequest)
 		return
 	}
 	// By now the engine knows the signals that the browser reported after the page was opened.
-	decision, err := s.engine.Evaluate(w, r)
+	decision, err := s.engine().Evaluate(w, r)
 	if err != nil {
 		http.Error(w, "evaluation failed", http.StatusInternalServerError)
 		return

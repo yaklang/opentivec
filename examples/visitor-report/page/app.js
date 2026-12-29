@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const visit = document.currentScript.dataset.visit;
+  const { visit, direct } = document.currentScript.dataset;
   const RECORD_SECONDS = 10;
   const $ = (id) => document.getElementById(id);
   const attempt = async (fn, fallback) => {
@@ -52,6 +52,8 @@
       attempt(() => navigator.userAgentData.getHighEntropyValues(["platformVersion", "architecture", "bitness", "model"]), {}),
       attempt(media, [0, 0, 0]),
       attempt(ping, 0),
+      // A gateway hides the TCP handshake, so make one connection around it. The port may be blocked.
+      attempt(() => direct && within(1500, fetch(`https://${direct}/connection/${visit}`, { method: "POST", mode: "no-cors" }))),
     ]);
     return {
       system: Object.fromEntries(["platform", "platformVersion", "architecture", "bitness", "model"].map((k) => [k, system[k] || ""])),
@@ -177,6 +179,10 @@
 
   const clip = (text, length) => (text.length > length ? `${text.slice(0, length)}…` : text);
 
+  // Another visitor's digests stay hidden, but equal ones are known.
+  const earlierDigest = (f) => (!f.previous.hidden ? f.previous.digest : f.state === "same" ? f.digest : "");
+  const isSomebodyElse = (features) => features.some((f) => f.previous.hidden);
+
   function renderPrint(report) {
     const print = drawPrint(report.features, (f) => f.digest, $("print").firstChild ? "" : "fresh");
     const byCode = Object.fromEntries(report.features.map((f) => [f.code, f]));
@@ -187,8 +193,8 @@
     if (report.compared) {
       const same = report.features.filter((f) => f.state === "same").length;
       $("previous").replaceChildren(
-        drawPrint(report.features.map((f) => ({ ...f, state: "" })), (f) => f.previous.digest, "small"),
-        el("div", "", el("div", "", `上次留下的，${same} 圈相同`), el("div", "soft", report.compared)));
+        drawPrint(report.features.map((f) => ({ ...f, digest: earlierDigest(f), state: "" })), (f) => f.digest, "small"),
+        el("div", "", el("div", "", `${isSomebodyElse(report.features) ? "旧访客的" : "上次留下的"}，${same} 圈相同`), el("div", "soft", report.compared)));
     }
   }
 
@@ -220,7 +226,7 @@
     }
     if (f.code === "au" && source) out.prepend(renderWave(source));
     if (f.note) out.append(el("div", "note", f.note));
-    if (f.state === "changed") out.append(el("div", "was", `上次：${clip(f.previous.value || "没有读到", 200)}`));
+    if (f.state === "changed") out.append(el("div", "was", f.previous.hidden ? "和那位旧访客不同" : `上次：${clip(f.previous.value || "没有读到", 200)}`));
     return out;
   }
 
@@ -231,7 +237,7 @@
     const groups = [[3, "最可靠"], [2, "较可靠"], [1, "容易变"]];
     return el("section", "",
       el("h2", "", "26 项特征"),
-      el("p", "soft", `读到 ${present} 项${compared ? `，和上次比${changed ? `变了 ${changed} 项` : "没有变化"}` : ""}。左边是名字，中间是浏览器给的原始值，右边是用来比对的摘要。`),
+      el("p", "soft", `读到 ${present} 项${compared ? `，和${isSomebodyElse(features) ? "那位旧访客" : "上次"}比${changed ? `有 ${changed} 项不同` : "没有不同"}` : ""}。左边是名字，中间是浏览器给的原始值，右边是用来比对的摘要。`),
       ...groups.flatMap(([weight, name]) => [
         el("h3", "", `${name}（权重 ${weight}）`),
         ...features.filter((f) => f.weight === weight).map((f) => {
