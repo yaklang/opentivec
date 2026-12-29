@@ -1688,6 +1688,26 @@ func TestRecordMachine(t *testing.T) {
 	if want := map[string]string{"first": "1@-1h0m0s", "second": "3@0s"}; !maps.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
+	if got := record("a.com", "net", "second", "late", now.Add(-time.Second)); len(got) != 0 {
+		t.Errorf("a late report got %v", got)
+	}
+	if got := record("a.com", "net", "first", "1", now); got["second"] != "3@0s" {
+		t.Errorf("a late report replaced a newer one: %v", got)
+	}
+
+	var wg sync.WaitGroup
+	for i := range 2 * opentivec.MaxMachineSightings {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = s.RecordMachine(ctx, "a.com", "busy", opentivec.MachineSighting{DeviceID: fmt.Sprint(i), Features: fingerprint.Features{"sc": "1"}, SeenAt: now})
+		}()
+	}
+	wg.Wait()
+	if got := record("a.com", "busy", "0", "1", now); len(got) != opentivec.MaxMachineSightings {
+		t.Errorf("%d sightings after concurrent reports", len(got))
+	}
+
 	for i := range opentivec.MaxMachineSightings {
 		got = record("a.com", "net", fmt.Sprint("dev", i), "1", now.Add(time.Duration(i+1)*time.Second))
 	}

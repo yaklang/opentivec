@@ -840,9 +840,12 @@ func (s *Store) RecordMachine(_ context.Context, owner, network string, m openti
 		seen = make(map[string]opentivec.MachineSighting)
 		s.machines[k] = seen
 	}
+	m.SeenAt = time.UnixMilli(m.SeenAt.UnixMilli())
+	if seen[m.DeviceID].SeenAt.After(m.SeenAt) {
+		return nil, nil
+	}
 	dropOldSightings(seen, m.SeenAt)
 	m.Features = maps.Clone(m.Features)
-	m.SeenAt = m.SeenAt.Truncate(time.Millisecond)
 	seen[m.DeviceID] = m
 	if len(seen) > opentivec.MaxMachineSightings {
 		oldest := m
