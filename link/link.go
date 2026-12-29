@@ -77,7 +77,8 @@ type Pair struct {
 	Relation Relation   `json:"relation"`
 	Evidence []Evidence `json:"evidence"`
 	// Overlap reports that both were active at the same time, which speaks
-	// against one person but not against one crew.
+	// against one person but not against one crew. Requests that merely carry the
+	// same timestamp do not count, since their order is unknown.
 	Overlap bool `json:"overlap"`
 }
 
@@ -107,8 +108,8 @@ type Options struct {
 	// Public lists paths, parameter names, header names, payloads and hosts from
 	// public tools and wordlists. They are never evidence.
 	Public []string
-	// Orders lists known scan orders, such as public wordlists, used to detect
-	// relays. Complete runs by other sources in the logs are used as well.
+	// Orders lists wordlists in scan order, complete and without comments.
+	// Relays are only looked for in these.
 	Orders [][]string
 	// SiteHosts lists this site's own hosts, which are never callbacks.
 	SiteHosts []string

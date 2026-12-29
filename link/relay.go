@@ -8,228 +8,231 @@ import (
 )
 
 const (
-	// relayRun is how many consecutive scan steps must match on each side.
+	// relayRun is how many scan steps must match on each side of the break.
 	relayRun = 5
-	// relayGap is how many steps a scan may skip or repeat around the break.
+	// relayGap is how many steps may be skipped, repeated or swapped there.
 	relayGap = 2
-	// blockedRun is how many refusals in a row count as being blocked when the
-	// logs only have a status: single paths are often forbidden for everybody.
-	blockedRun = 3
+	// relayStray is how many unrelated hits on the wordlist, such as
+	// /favicon.ico, may come before a continuation.
+	relayStray = 2
+	// forbiddenRun is how many 403 in a row count as being blocked. Fewer may
+	// just be paths the server protects.
+	forbiddenRun = 3
 )
 
-// step is the first request of a source for a path.
+// step is one request in a source's visit.
 type step struct {
-	path             string
-	at               time.Time
-	missing, refused bool
-	// blocked reports that a security product said so, not only the status.
-	blocked bool
+	path   string
+	at     time.Time
+	status int
+	// refused reports a limit or a security product, not a protected path.
+	refused bool
 }
 
-func (s *source) visit(path string, r Request, missing bool) {
-	refused := r.Blocked || r.Status == 403 || r.Status == 429
-	if n := len(s.steps); n > 0 && s.steps[n-1].path == path {
-		s.steps[n-1].refused = refused
-		s.steps[n-1].blocked = r.Blocked || r.Status == 429
-		return
-	}
-	s.steps = append(s.steps, step{path, r.Time, missing, refused, r.Blocked || r.Status == 429})
+// scanStep is one or more requests in a row for the same wordlist position.
+type scanStep struct {
+	at          int
+	first, last time.Time
+	refused     bool
+	forbidden   bool
 }
 
-// breakPoint returns the index of the first step of the refusals that end the
-// visit, or -1 when the source was not blocked at the end.
-func (s *source) breakPoint() int {
-	k := len(s.steps)
-	blocked := false
-	for k > 0 && s.steps[k-1].refused {
-		k--
-		blocked = blocked || s.steps[k].blocked
-	}
-	if n := len(s.steps) - k; n == 0 || !blocked && n < blockedRun {
-		return -1
-	}
-	return k
+// scanBreak is where a source was refused and gave up.
+type scanBreak struct {
+	source    string
+	stop, end int
+	at        time.Time
 }
 
-// scanStart returns the index at which the source starts scanning, or -1. Only
-// pages the site served, such as the front page, may come before it.
-func (s *source) scanStart() int {
-	i := 0
-	for i < len(s.steps) && !s.steps[i].missing && !s.steps[i].refused {
-		i++
-	}
-	if len(s.steps)-i < relayRun || !scanning(s.steps[i:i+relayRun]) {
-		return -1
-	}
-	return i
-}
-
-type order struct {
-	owner string
-	at    map[string]int
-	size  int
+// scanStart is where a source began to scan.
+type scanStart struct {
+	source string
+	at     int
+	time   time.Time
+	// second is the second lowest position the source ever asked for.
+	second int
 }
 
 // linkRelays connects a scan that was blocked with the source that continued it.
-// The order of the scan must be known from elsewhere; otherwise there is no
-// telling a continuation from an unrelated scan of other paths.
+// The scan order must be supplied: an order learned from other visitors shifts
+// with every extra or missing path, and then ordinary split scans look like
+// continuations.
 func linkRelays(sources map[string]*source, opts Options, add func(a, b string, e Evidence)) {
-	var blocked, starts []*source
-	for _, name := range slices.Sorted(maps.Keys(sources)) {
-		s := sources[name]
-		if k := s.breakPoint(); k >= relayRun && scanning(s.steps[k-relayRun:k]) {
-			blocked = append(blocked, s)
+	served, absent := map[string]bool{}, map[string]bool{}
+	for _, s := range sources {
+		for path, ok := range s.paths {
+			served[path] = served[path] || ok
 		}
-		if s.scanStart() >= 0 {
-			starts = append(starts, s)
-		}
-	}
-	if len(blocked) == 0 || len(starts) == 0 {
-		return
-	}
-
-	// Orders by the paths a continuation may start with.
-	orders := map[string][]*order{}
-	wanted := map[string]bool{}
-	for _, s := range starts {
-		wanted[s.steps[s.scanStart()].path] = true
-	}
-	addOrder := func(owner string, paths []string) {
-		o := newOrder(owner, paths)
-		for path := range o.at {
-			if wanted[path] {
-				orders[path] = append(orders[path], o)
-			}
+		for _, st := range s.steps {
+			absent[st.path] = absent[st.path] || st.status == 404
 		}
 	}
+	names := slices.Sorted(maps.Keys(sources))
 	for _, paths := range opts.Orders {
-		addOrder("", paths)
-	}
-	for _, s := range starts {
-		steps := s.steps[s.scanStart():]
-		if len(steps) < 2*relayRun {
-			continue
-		}
-		paths := make([]string, len(steps))
-		for i, st := range steps {
-			paths[i] = st.path
-		}
-		addOrder(s.name, paths)
-	}
-
-	for _, a := range blocked {
-		k := a.breakPoint()
-		for _, b := range starts {
-			i := b.scanStart()
-			// Measured from the last refusal: a scan that still runs was not continued.
-			pause := b.steps[i].at.Sub(a.last)
-			if a == b || pause < 0 || pause > opts.RelayWindow {
-				continue
+		at := make(map[string]int, len(paths))
+		for i, p := range paths {
+			if _, ok := at[p]; !ok {
+				at[p] = i
 			}
-			for _, o := range orders[b.steps[i].path] {
-				if o.owner == a.name || o.owner == b.name || !o.continues(a.steps, k, b.steps[i:i+relayRun]) {
-					continue
+		}
+		var breaks []scanBreak
+		var starts []scanStart
+		for _, name := range names {
+			steps := project(sources[name].steps, at, served, absent)
+			if b, ok := findBreak(steps); ok {
+				b.source = name
+				breaks = append(breaks, b)
+			}
+			if s, ok := findStart(steps); ok && !shardBoundary(s.at, len(paths)) {
+				s.source = name
+				starts = append(starts, s)
+			}
+		}
+		slices.SortStableFunc(starts, func(a, b scanStart) int { return a.time.Compare(b.time) })
+
+		type relay struct {
+			from scanBreak
+			to   scanStart
+		}
+		var relays []relay
+		into := map[string]int{}
+		for _, b := range breaks {
+			i, _ := slices.BinarySearchFunc(starts, b.at, func(s scanStart, t time.Time) int { return s.time.Compare(t) })
+			var next []relay
+			for ; i < len(starts) && starts[i].time.Sub(b.at) <= opts.RelayWindow; i++ {
+				s := starts[i]
+				if s.source != b.source && s.at >= b.stop-relayGap && s.at <= b.end+1+relayGap && s.second >= b.stop-relayGap {
+					next = append(next, relay{b, s})
 				}
-				if repeats(b, a.steps[:k-relayGap]) {
+				if len(next) >= opts.MaxSources {
 					break
 				}
-				add(a.name, b.name, Evidence{
-					Kind: Relay, Count: relayRun, Sources: 2, strong: true,
-					Examples: []string{clip(a.steps[k].path), clip(b.steps[i].path)},
-					Text: fmt.Sprintf("%s was blocked from %q on and stopped; %s later %s went on from %q in the same scan order without repeating the earlier part",
-						a.name, clip(a.steps[k].path), pause.Round(time.Second), b.name, clip(b.steps[i].path)),
-				})
-				break
 			}
+			// When many go on from one point, the point explains it, not the block.
+			if len(next) >= opts.MaxSources {
+				continue
+			}
+			for _, r := range next {
+				into[r.to.source]++
+			}
+			relays = append(relays, next...)
+		}
+		for _, r := range relays {
+			if into[r.to.source] >= opts.MaxSources {
+				continue
+			}
+			from, to := paths[r.from.stop], paths[r.to.at]
+			add(r.from.source, r.to.source, Evidence{
+				Kind: Relay, Count: 1, Sources: 2, strong: true,
+				Examples: []string{clip(from), clip(to)},
+				Text: fmt.Sprintf("%s was blocked from %q on and stopped; %s later %s went on from %q in the same wordlist without repeating the earlier part",
+					r.from.source, clip(from), r.to.time.Sub(r.from.at).Round(time.Second), r.to.source, clip(to)),
+			})
 		}
 	}
 }
 
-// scanning reports whether nearly all steps hit nothing, unlike a visitor whose
-// browser loads the pages and files of the site in a natural order.
-func scanning(steps []step) bool {
-	hits := 0
+// project keeps the steps that are on the wordlist and that the site never
+// served to anybody, so that ordinary browsing cannot look like a scan.
+func project(steps []step, at map[string]int, served, absent map[string]bool) []scanStep {
+	var out []scanStep
 	for _, s := range steps {
-		if !s.missing && !s.refused {
-			hits++
+		i, ok := at[s.path]
+		if !ok || served[s.path] {
+			continue
 		}
+		// A path that is 403 for everybody is protected and says nothing about
+		// this visitor.
+		forbidden := s.status == 403 && absent[s.path]
+		if n := len(out); n > 0 && out[n-1].at == i {
+			out[n-1].last, out[n-1].refused, out[n-1].forbidden = s.at, s.refused, forbidden
+			continue
+		}
+		out = append(out, scanStep{i, s.at, s.at, s.refused, forbidden})
 	}
-	return hits <= 1
+	return out
 }
 
-// repeats reports whether b also scanned the earlier part. One path in common
-// may be a coincidence.
-func repeats(b *source, earlier []step) bool {
-	paths := map[string]bool{}
-	for _, s := range earlier {
-		if s.missing {
-			paths[s.path] = true
-		}
+func findBreak(steps []scanStep) (scanBreak, bool) {
+	k, refused := len(steps), false
+	for k > 0 && (steps[k-1].refused || steps[k-1].forbidden) {
+		k--
+		refused = refused || steps[k].refused
 	}
-	n := 0
-	for _, s := range b.steps {
-		if s.missing && paths[s.path] {
-			n++
-		}
+	n := len(steps) - k
+	if n == 0 || !refused && n < forbiddenRun || k < relayRun {
+		return scanBreak{}, false
 	}
-	return n > 1
-}
-
-func newOrder(owner string, paths []string) *order {
-	o := &order{owner: owner, at: make(map[string]int, len(paths)), size: len(paths)}
-	for i, p := range paths {
-		if _, ok := o.at[p]; !ok {
-			o.at[p] = i
-		}
+	if _, ok := run(steps[k-relayRun : k+1]); !ok {
+		return scanBreak{}, false
 	}
-	return o
-}
-
-// continues reports whether a ran up to step k and b went on from there.
-func (o *order) continues(a []step, k int, b []step) bool {
-	if !o.follows(a[k-relayRun:k+1]) || !o.follows(b) {
-		return false
-	}
-	stop := o.at[a[k].path]
-	end := stop
-	for _, s := range a[k+1:] {
-		at, ok := o.at[s.path]
-		if !ok || at <= end || at > end+1+relayGap {
+	b := scanBreak{stop: steps[k].at, end: steps[k].at, at: steps[len(steps)-1].last}
+	for _, s := range steps[k+1:] {
+		if s.at > b.end+1+relayGap || s.at < b.stop-relayGap {
 			break
 		}
-		end = at
+		b.end = max(b.end, s.at)
 	}
-	start := o.at[b[0].path]
-	return start >= stop-relayGap && start <= end+1 && !o.shardBoundary(start)
+	return b, true
 }
 
-// follows reports whether steps appear in the order one after another. Few may
-// be skipped in total: a scan that takes every third path is one of several
-// that share the work.
-func (o *order) follows(steps []step) bool {
-	first, previous := 0, 0
-	for i, s := range steps {
-		at, ok := o.at[s.path]
-		if !ok || i > 0 && at <= previous {
-			return false
+func findStart(steps []scanStep) (scanStart, bool) {
+	for i := 0; i <= relayStray && i+relayRun <= len(steps); i++ {
+		first, ok := run(steps[i : i+relayRun])
+		if !ok {
+			continue
 		}
-		if i == 0 {
-			first = at
+		through := 0
+		for _, s := range steps[i : i+relayRun] {
+			if !s.refused && !s.forbidden {
+				through++
+			}
 		}
-		previous = at
+		// Whoever is refused as well did not get around the block.
+		if through <= relayRun/2 {
+			return scanStart{}, false
+		}
+		positions := make([]int, 0, len(steps))
+		for _, s := range steps {
+			positions = append(positions, s.at)
+		}
+		slices.Sort(positions)
+		positions = slices.Compact(positions)
+		return scanStart{at: first, time: steps[i].first, second: positions[1]}, true
 	}
-	return previous-first <= len(steps)-1+relayGap
+	return scanStart{}, false
+}
+
+// run reports whether steps are neighbours on the wordlist, in roughly rising
+// order and without a long pause, and returns the lowest position. Scanners with
+// several threads swap neighbours. A scan of every third path is one of several
+// that share the work, not a run.
+func run(steps []scanStep) (int, bool) {
+	const pause = 10 * time.Minute
+	low, high := steps[0].at, steps[0].at
+	for i, s := range steps {
+		if i > 0 && (s.at < steps[i-1].at-relayGap || s.first.Sub(steps[i-1].last) > pause) {
+			return 0, false
+		}
+		for _, earlier := range steps[:i] {
+			if earlier.at == s.at {
+				return 0, false
+			}
+		}
+		low, high = min(low, s.at), max(high, s.at)
+	}
+	return low, steps[len(steps)-1].at > steps[0].at && high-low <= len(steps)-1+relayGap
 }
 
 // shardBoundary reports whether a scan split over several machines would start
 // here anyway, block or no block.
-func (o *order) shardBoundary(at int) bool {
+func shardBoundary(at, size int) bool {
 	if at%50 == 0 || at%64 == 0 {
 		return true
 	}
 	for n := 2; n <= 10; n++ {
 		for i := 1; i < n; i++ {
-			if at == o.size*i/n || at == (o.size*i+n-1)/n {
+			if at == size*i/n || at == (size*i+n-1)/n {
 				return true
 			}
 		}

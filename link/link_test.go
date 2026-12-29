@@ -2,6 +2,7 @@ package link
 
 import (
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -64,6 +65,9 @@ func TestRareTraitsAreOnlySomethingInCommon(t *testing.T) {
 		{"payload", "/api/search?q=kei%27+or+7331%3D7331--", "/api/search?q=kei'%20or%207331=7331--", []Kind{Payload}},
 		{"callback under a random name", "/api/search?q=http://a1.x.example.org/", "/api/search?q=http://b2.x.example.org/", []Kind{Callback}},
 		{"shared public callback service", "/api/search?q=http://a1.oast.fun/", "/api/search?q=http://b2.oast.fun/", nil},
+		{"short own domain", "/api/search?q=http://a1.c2.io/", "/api/search?q=http://b2.c2.io/", []Kind{Callback}},
+		{"shared hosting", "/api/search?q=http://alice.github.io/", "/api/search?q=http://bob.github.io/", nil},
+		{"shared cloud", "/api/search?q=http://a.s3.eu-west-1.amazonaws.com/", "/api/search?q=http://b.s3.eu-west-1.amazonaws.com/", nil},
 		{"registry suffix", "/api/search?q=http://one.com.cn/", "/api/search?q=http://two.com.cn/", nil},
 		{"metadata address", "/api/search?q=http://169.254.169.254/", "/api/search?q=http://169.254.169.254/x", nil},
 		{"advertising parameter", "/?gclid=1", "/?gclid=2", nil},
@@ -211,9 +215,24 @@ func TestLongInputs(t *testing.T) {
 	for _, name := range []string{"a", "b"} {
 		logs = append(logs, get(name, "/?q=http://"+strings.Repeat("a.", 500000)+"org", 200, 0), get(name, "/?"+params.String(), 200, 0))
 	}
-	if p := pair(Analyze(logs, Options{}), "a", "b"); p == nil {
+	const marker = "prefix-1234567890123456"
+	logs = append(logs, get("c", "/?q="+strings.Repeat("1234567890123456-", 60000), 200, 0))
+	if p := pair(Analyze(logs, Options{Markers: map[string]string{marker: "a"}}), "a", "b"); p == nil {
 		t.Fatal("not connected")
 	}
+	var words []string
+	for i := range 230 {
+		words = append(words, fmt.Sprintf("/w%d", i))
+	}
+	logs = nil
+	for i := range 3000 {
+		name := fmt.Sprintf("bot-%d", i)
+		for k := 91; k < 98; k++ {
+			logs = append(logs, get(name, words[k], 404, time.Duration(i)*100*time.Millisecond))
+		}
+		logs = append(logs, get(name, words[98], 429, time.Duration(i)*100*time.Millisecond))
+	}
+	Analyze(logs, Options{Orders: [][]string{words}})
 	if d := time.Since(began); d > 20*time.Second {
 		t.Fatalf("took %v", d)
 	}
@@ -224,58 +243,127 @@ func TestRelay(t *testing.T) {
 	for i := range 230 {
 		words = append(words, fmt.Sprintf("/w%d.bak", i*7919%1000))
 	}
-	scan := func(source string, from, to int, after time.Duration, status int) []Request {
+	const (
+		stop   = 91 // not where an even split of 230 words would start
+		second = time.Second
+		minute = time.Minute
+	)
+	list := func(source string, status int, after time.Duration, positions ...int) []Request {
 		var out []Request
-		for i := from; i < to; i++ {
-			out = append(out, get(source, words[i], status, after+time.Duration(i-from)*time.Second))
+		for i, p := range positions {
+			out = append(out, get(source, words[p], status, after+time.Duration(i)*second))
 		}
 		return out
 	}
-	const stop = 91 // not where an even split of 230 words would start
-	blockedAt := func(at int) []Request {
-		return append(scan("a", 0, at, 0, 404), scan("a", at, at+4, 3*time.Minute, 403)...)
+	scan := func(source string, from, to int, after time.Duration, status int) []Request {
+		var positions []int
+		for i := from; i < to; i++ {
+			positions = append(positions, i)
+		}
+		return list(source, status, after, positions...)
 	}
+	a := slices.Concat(scan("a", 0, stop, 0, 404), scan("a", stop, stop+4, 2*minute, 429))
+	b := scan("b", stop, 120, 5*minute, 404)
+	var everybody []Request
+	for i := range 5 {
+		everybody = append(everybody, scan(fmt.Sprintf("visitor-%d", i), 0, 230, -time.Hour, 200)...)
+	}
+	onlyForbidden := slices.Concat(scan("a", 0, stop, 0, 404), scan("a", stop, stop+4, 2*minute, 403))
+
 	for _, tt := range []struct {
 		name string
 		logs []Request
-		opts Options
 		want bool
 	}{
-		{"goes on where it was blocked", append(blockedAt(stop), scan("b", stop, 120, 5*time.Minute, 404)...), Options{Orders: [][]string{words}}, true},
-		{"goes on after the refusals", append(blockedAt(stop), scan("b", stop+4, 120, 5*time.Minute, 404)...), Options{Orders: [][]string{words}}, true},
-		{"order known from another source", slices.Concat(scan("c", 0, 230, -48*time.Hour, 404), blockedAt(stop), scan("b", stop, 120, 5*time.Minute, 404)), Options{}, true},
-		{"order unknown", append(blockedAt(stop), scan("b", stop, 120, 5*time.Minute, 404)...), Options{}, false},
-		{"starts over", append(blockedAt(stop), scan("b", 0, 120, 5*time.Minute, 404)...), Options{Orders: [][]string{words}}, false},
-		{"starts elsewhere", append(blockedAt(stop), scan("b", 141, 180, 5*time.Minute, 404)...), Options{Orders: [][]string{words}}, false},
-		{"shard of a split scan", append(blockedAt(100), scan("b", 100, 150, 5*time.Minute, 404)...), Options{Orders: [][]string{words}}, false},
-		{"much later", append(blockedAt(stop), scan("b", stop, 120, 5*time.Hour, 404)...), Options{Orders: [][]string{words}}, false},
-		{"before the block", append(blockedAt(stop), scan("b", stop, 120, 0, 404)...), Options{Orders: [][]string{words}}, false},
-		{"opens the front page first", slices.Concat(blockedAt(stop), []Request{get("b", "/", 200, 4*time.Minute)}, scan("b", stop, 120, 5*time.Minute, 404)), Options{Orders: [][]string{words}}, true},
-		{"meets one earlier path a day later", slices.Concat(blockedAt(stop), scan("b", stop, 120, 5*time.Minute, 404), scan("b", 3, 4, 24*time.Hour, 404)), Options{Orders: [][]string{words}}, true},
-		{"blocked again later", slices.Concat(blockedAt(stop), scan("a", stop+3, stop+4, time.Hour, 403), scan("b", stop, 120, time.Hour+time.Minute, 404)), Options{Orders: [][]string{words}}, true},
-		{"the first scan still runs", slices.Concat(blockedAt(stop), scan("a", stop+4, stop+8, 6*time.Minute, 403), scan("b", stop, 120, 5*time.Minute, 404)), Options{Orders: [][]string{words}}, false},
-		{"start near a stray refusal", slices.Concat(blockedAt(stop), scan("a", 145, 146, 4*time.Minute, 403), scan("b", 143, 180, 5*time.Minute, 404)), Options{Orders: [][]string{words}}, false},
-		{"every third path", slices.Concat(blockedAt(stop), scan("b", stop, stop+1, 5*time.Minute, 404), scan("b", stop+3, stop+4, 6*time.Minute, 404), scan("b", stop+6, stop+7, 7*time.Minute, 404), scan("b", stop+9, stop+10, 8*time.Minute, 404), scan("b", stop+12, stop+13, 9*time.Minute, 404)), Options{Orders: [][]string{words}}, false},
-		{"shard known from another source", slices.Concat([]Request{get("c", "/", 200, -49*time.Hour)}, scan("c", 0, 230, -48*time.Hour, 404), blockedAt(100), scan("b", 100, 150, 5*time.Minute, 404)), Options{}, false},
-		{"never blocked", append(scan("a", 0, stop, 0, 404), scan("b", stop, 120, 5*time.Minute, 404)...), Options{Orders: [][]string{words}}, false},
-		{"ordinary pages", slices.Concat(scan("a", 0, stop, 0, 200), scan("a", stop, stop+4, 3*time.Minute, 403), scan("b", stop, 120, 5*time.Minute, 200)), Options{Orders: [][]string{words}}, false},
+		{"goes on where it was blocked", slices.Concat(a, b), true},
+		{"goes on after the refusals", slices.Concat(a, scan("b", stop+4, 120, 5*minute, 404)), true},
+		{"skips a step", slices.Concat(a, scan("b", stop+5, 120, 5*minute, 404)), true},
+		{"several threads", slices.Concat(a, list("b", 404, 5*minute, 92, 91, 94, 93, 95, 96)), true},
+		{"opens the front page first", slices.Concat(a, []Request{get("b", "/", 200, 4*minute), get("b", "/favicon.ico", 404, 4*minute)}, b), true},
+		{"the blocked source browses later", slices.Concat(a, b, []Request{get("a", "/", 200, 2*time.Hour)}), true},
+		{"meets one earlier path twice later", slices.Concat(a, b, list("b", 404, 24*time.Hour, 3), []Request{get("b", "/", 200, 25*time.Hour)}, list("b", 404, 26*time.Hour, 3)), true},
+		{"retries until limited", slices.Concat(scan("a", 0, stop, 0, 404), list("a", 429, 2*minute, stop), list("a", 503, 3*minute, stop), b), true},
+		{"403 where others get 404", slices.Concat(onlyForbidden, b), true},
+
+		{"403 for everybody", slices.Concat(onlyForbidden, scan("c", stop, stop+4, 0, 403), scan("b", stop+4, 120, 5*minute, 404)), false},
+		{"pages that exist", slices.Concat(everybody, a, b), false},
+		{"refused as well", slices.Concat(a, scan("b", stop, 120, 5*minute, 429)), false},
+		{"starts over", slices.Concat(a, scan("b", 0, 120, 5*minute, 404)), false},
+		{"scans the earlier part afterwards", slices.Concat(a, b, scan("b", 20, 30, 10*minute, 429)), false},
+		{"starts elsewhere", slices.Concat(a, scan("b", 141, 180, 5*minute, 404)), false},
+		{"starts near a stray refusal", slices.Concat(a, list("a", 429, 3*minute, 145), scan("b", 143, 180, 5*minute, 404)), false},
+		{"every third path", slices.Concat(a, list("b", 404, 5*minute, 91, 94, 97, 100, 103, 106)), false},
+		{"shard of a split scan", slices.Concat(scan("a", 0, 100, 0, 404), list("a", 429, 2*minute, 100), scan("b", 100, 150, 5*minute, 404)), false},
+		{"shard, with a shifted scan in the logs", slices.Concat(
+			[]Request{get("c", "/favicon.ico", 404, -2*time.Hour)}, scan("c", 10, 230, -time.Hour, 404),
+			scan("a", 0, 100, 0, 404), list("a", 429, 2*minute, 100), scan("b", 100, 150, 5*minute, 404)), false},
+		{"much later", slices.Concat(a, scan("b", stop, 120, 5*time.Hour, 404)), false},
+		{"before the block", slices.Concat(a, scan("b", stop, 120, 0, 404)), false},
+		{"the first scan still runs", slices.Concat(a, scan("a", stop+4, stop+8, 6*minute, 429), b), false},
+		{"refused a day after the scan", slices.Concat(scan("a", 0, stop, -24*time.Hour, 404), list("a", 429, 2*minute, stop), b), false},
+		{"never blocked", slices.Concat(scan("a", 0, stop, 0, 404), b), false},
+		{"many start at one point", slices.Concat(a, b, scan("c", stop, 120, 5*minute, 404), scan("d", stop, 120, 6*minute, 404)), false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			p := pair(Analyze(tt.logs, tt.opts), "a", "b")
+			p := pair(Analyze(tt.logs, Options{Orders: [][]string{words}}), "a", "b")
 			if got := p != nil && p.Relation == Likely; got != tt.want {
 				t.Fatalf("got %+v, want linked %v", p, tt.want)
 			}
 		})
 	}
+	if r := Analyze(slices.Concat(a, b), Options{}); len(r.Pairs) != 0 {
+		t.Fatalf("linked without a wordlist: %+v", r.Pairs)
+	}
+}
+
+func TestSignedTokensAsMarkers(t *testing.T) {
+	const header = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+	markers := map[string]string{header + "eyJ1IjoxfQ.aB3-dE6_gH9": "a", header + "eyJ1IjoyfQ.xY1-zW2_vU3": "c", header + "eyJ1IjozfQ.pQ4-rS5_tU6": "d"}
+	for value, owner := range markers {
+		r := Analyze([]Request{get(owner, "/", 200, 0), get("b", "/?t="+url.QueryEscape(value), 200, 0)}, Options{Markers: markers})
+		if len(r.Pairs) != 1 || r.Pairs[0].Relation != Likely {
+			t.Fatalf("%s: got %+v", owner, r.Pairs)
+		}
+	}
+	var all []string
+	for value := range markers {
+		all = append(all, value)
+	}
+	all = all[:1]
+	owner := markers[all[0]]
+	second := "AKIAKEI4QZ7PLMN2XW9T"
+	r := Analyze([]Request{get(owner, "/", 200, 0), get("b", "/?t="+all[0]+"&k="+second, 200, 0)},
+		Options{Markers: map[string]string{all[0]: owner, second: owner}})
+	if len(r.Pairs) != 1 || r.Pairs[0].Evidence[0].Count != 2 {
+		t.Fatalf("two markers: got %+v", r.Pairs)
+	}
+}
+
+func TestSecretsStayOutOfReports(t *testing.T) {
+	const secret = "My$ecret'2026"
+	for _, uri := range []string{
+		"/api/search?pw=" + secret, "/api/search?user_pw=" + secret, "/api/search?credentials=admin:" + secret, "/api/search?PHPSESSID=" + secret,
+		"/api/search?q=mutation{login(user:\"a\",password:\"" + secret + "\")}", "/api/search?q=https://admin:" + secret + "@site.example/",
+		"/api/search?password=abc&" + secret,
+	} {
+		logs := append(crowd(), get("a", uri, 200, 0), get("b", uri, 200, 0))
+		if r := Analyze(logs, Options{}); strings.Contains(fmt.Sprintf("%+v", r), secret) {
+			t.Errorf("%s: printed in %+v", uri, r.Pairs)
+		}
+	}
+	p := pair(Analyze(append(crowd(), get("a", "/?keyword=1'--7331", 200, 0), get("b", "/?keyword=1'--7331", 200, 0)), Options{}), "a", "b")
+	if !slices.Contains(kinds(p), Payload) {
+		t.Errorf("keyword is not a secret: got %+v", p)
+	}
 }
 
 func TestBodyParametersKeepOrder(t *testing.T) {
 	got := bodyParameters(`{"b": 1, "a": {"x": "y"}, "c": "it's"}`)
-	want := []parameter{{"b", ""}, {"a", ""}, {"c", "it's"}}
+	want := []parameter{{name: "b"}, {name: "a"}, {name: "c", value: "it's"}}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %v", got)
 	}
-	if got := bodyParameters("b=1&a=%27"); !slices.Equal(got, []parameter{{"b", "1"}, {"a", "'"}}) {
+	if got := bodyParameters("b=1&a=%27"); !slices.Equal(got, []parameter{{name: "b", value: "1"}, {name: "a", value: "'"}}) {
 		t.Fatalf("got %v", got)
 	}
 	for _, body := range []string{"{", `{"a"`, `{"a":`, "[1]", "\x00\xff", "<a b='c'/>"} {

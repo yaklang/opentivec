@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,7 +37,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	format := fs.String("format", "combined", "log format: combined (nginx, Apache) or jsonl (one link.Request per line)")
 	markers := fs.String("markers", "", "JSON object mapping each issued marker to the source it was issued to")
 	public := fs.String("public", "", "file with public paths, names, payloads and hosts, one per line; never evidence")
-	order := fs.String("order", "", "wordlist in scan order, one path per line, used to detect relays")
+	order := fs.String("order", "", "complete wordlist in scan order, one path per line; needed to detect relays")
 	hosts := fs.String("site-hosts", "", "comma-separated hosts of this site")
 	maxSources := fs.Int("max-sources", 0, "most sources a rare value may have (default 3)")
 	minSources := fs.Int("min-sources", 0, "sources needed to judge what is rare (default 200)")
@@ -50,7 +51,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 	opts := link.Options{MaxSources: *maxSources, MinSources: *minSources}
 	if *hosts != "" {
-		opts.SiteHosts = strings.Split(*hosts, ",")
+		for _, h := range strings.Split(*hosts, ",") {
+			if h = strings.TrimSpace(h); h != "" {
+				opts.SiteHosts = append(opts.SiteHosts, h)
+			}
+		}
 	}
 	if *markers != "" {
 		data, err := os.ReadFile(*markers)
@@ -66,13 +71,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		opts.Public = lines
+		opts.Public = withoutComments(lines)
 	}
 	if *order != "" {
 		lines, err := readLines(*order)
 		if err != nil {
 			return err
 		}
+		lines = withoutComments(lines)
 		for i, l := range lines {
 			lines[i] = "/" + strings.TrimPrefix(l, "/")
 		}
@@ -153,17 +159,23 @@ func readLines(name string) ([]string, error) {
 	}
 	defer f.Close()
 	var lines []string
-	s := bufio.NewScanner(f)
-	s.Buffer(nil, 16<<20)
-	for s.Scan() {
-		if l := strings.TrimSpace(s.Text()); l != "" {
+	r := bufio.NewReader(f) // not a Scanner, which gives up on long lines
+	for {
+		line, err := r.ReadString('\n')
+		if l := strings.TrimSpace(line); l != "" {
 			lines = append(lines, l)
 		}
+		if err == io.EOF {
+			return lines, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	if err := s.Err(); err != nil {
-		return nil, fmt.Errorf("%s: %w", name, err)
-	}
-	return lines, nil
+}
+
+func withoutComments(lines []string) []string {
+	return slices.DeleteFunc(lines, func(l string) bool { return strings.HasPrefix(l, "#") })
 }
 
 func parseJSON(line string) (link.Request, error) {
@@ -178,7 +190,7 @@ func parseJSON(line string) (link.Request, error) {
 }
 
 var (
-	combined = regexp.MustCompile(`^(\S+) \S+ .*?\[([^\]]+)\] "[A-Z]+ (\S.*?)(?: HTTP/[0-9.]+)?" (\d{3}) `)
+	combined = regexp.MustCompile(`^(\S+) \S+ .*?\[([^\]]+)\] "[A-Z-]+ (\S.*?)(?: HTTP/[0-9.]+)?" (\d{3}) `)
 	escaped  = regexp.MustCompile(`\\x[0-9A-Fa-f]{2}|\\["\\]`)
 )
 

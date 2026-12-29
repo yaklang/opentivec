@@ -22,6 +22,20 @@ func TestCombinedLog(t *testing.T) {
 	}
 }
 
+func TestReadLinesTakesLongLines(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "long")
+	if err := os.WriteFile(name, []byte("# list\n"+strings.Repeat("a", 17<<20)+"\nlast"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := readLines(name)
+	if err != nil || len(lines) != 3 {
+		t.Fatalf("got %d lines, %v", len(lines), err)
+	}
+	if got := withoutComments(lines); len(got) != 2 {
+		t.Fatalf("got %d lines without comments", len(got))
+	}
+}
+
 func TestRunExplainsTheConnection(t *testing.T) {
 	var log strings.Builder
 	line := func(ip, uri string) {

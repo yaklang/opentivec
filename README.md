@@ -298,14 +298,15 @@ Fingerprints follow a browser or a machine. `link` instead looks for habits and 
 ```bash
 go run ./cmd/otv-link --log access.log --site-hosts example.com            # nginx / Apache combined format
 go run ./cmd/otv-link --log requests.jsonl --format jsonl --markers m.json # link.Request per line: also headers and bodies
+go run ./cmd/otv-link --log access.log --order wordlist.txt                # also look for scans continued from another address
 ```
 
 | Result | Basis |
 | --- | --- |
-| `likely_linked` | One source sent an unguessable marker this site had issued to the other (`--markers`), or continued a blocked scan from the point where it stopped. |
-| `common` | Both have something few sources on this site have: a callback host, payload, odd parameter name or order, header name, or at least five missing paths. |
+| likely linked (`likely_linked`) | One source sent an unguessable marker this site had issued to the other (needs `--markers`), or continued a blocked scan of a known wordlist from the point where it stopped (needs `--order`). |
+| something in common (`common`) | Both have something few sources on this site have: a callback host, payload, odd parameter name or order, header name, or at least five paths the site never served. |
 
-Every result states its reasons and how many sources share them. There are no probabilities, because no labelled data exists to calibrate them. Neither result means "one person": a crew, or a class with the same script, looks alike. Do not ban or merge identities on it. Rarity needs logs with at least 200 sources, and paths and payloads of public tools should be listed with `--public`. Reports quote the logs, so protect them like the logs.
+Every result states its reasons, and for rare values how many sources have them. There are no probabilities, because no labelled data exists to calibrate them. Neither result means "one person": a crew, or a class with the same script, looks alike. Do not ban or merge identities on it. Rarity needs logs with at least 200 sources, and paths and payloads of public tools should be listed with `--public`. Values that look like passwords or tokens are left out where they can be recognised, but reports quote the logs, so protect them like the logs.
 
 ## Testing
 

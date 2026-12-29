@@ -1,9 +1,9 @@
 package link
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -37,14 +37,35 @@ var callbackServices = []string{
 	"oast.fun", "oast.live", "oast.me", "oast.online", "oast.pro", "oast.site", "interact.sh",
 	"oastify.com", "burpcollaborator.net", "dnslog.cn", "ceye.io", "webhook.site", "requestbin.net",
 	"ngrok.io", "ngrok.app", "ngrok-free.app", "trycloudflare.com",
+	"github.io", "gitlab.io", "vercel.app", "netlify.app", "pages.dev", "workers.dev", "herokuapp.com",
+	"web.app", "firebaseapp.com", "onrender.com", "cloudfront.net", "azurewebsites.net", "blogspot.com",
+	"cn.com", "uk.com", "us.com", "eu.org",
 }
 
-type parameter struct{ name, value string }
+// wholeHosts name customers at varying depth, so only the full host tells anything.
+var wholeHosts = []string{".amazonaws.com", ".aliyuncs.com", ".myqcloud.com", ".windows.net", ".googleapis.com"}
+
+// registries are second-level labels under country domains that anybody can
+// register names under.
+var registries = []string{"com", "net", "org", "gov", "edu", "mil", "ac", "co", "or", "ne", "go"}
+
+var (
+	secretName = regexp.MustCompile(`(?i)pass|pwd|secret|token|sess|cookie|cred|authoriz|api_?key|(?:^|[_-])(?:pw|key|auth|sid|pin|otp)$`)
+	// secretInText finds a secret written inside a larger value, such as a query
+	// or an address with a login.
+	secretInText = regexp.MustCompile(`(?i)(?:pass|pwd|secret|token|sess|cookie|cred|api_?key)[a-z_]*["'\\]*\s*[:=]|://[^/\s@]*:[^/\s@]*@`)
+)
+
+type parameter struct {
+	name, value string
+	// bare means the name stood without "=".
+	bare bool
+}
 
 type extractor struct {
 	public    map[string]bool
 	siteHosts []string
-	markers   map[string]string          // normalized marker to the issued value
+	markers   map[string][]string        // a word of the marker to the issued values
 	issued    map[string]string          // issued value to source
 	replayed  map[string]map[string]bool // issued value to sources that sent it
 }
@@ -52,7 +73,7 @@ type extractor struct {
 func newExtractor(opts Options) *extractor {
 	x := &extractor{
 		public:   map[string]bool{},
-		markers:  map[string]string{},
+		markers:  indexMarkers(opts.Markers),
 		issued:   opts.Markers,
 		replayed: map[string]map[string]bool{},
 	}
@@ -63,11 +84,6 @@ func newExtractor(opts Options) *extractor {
 	}
 	for _, h := range opts.SiteHosts {
 		x.siteHosts = append(x.siteHosts, strings.ToLower(h))
-	}
-	for value := range opts.Markers {
-		if key := longestWord(value); len(key) >= minMarkerLength {
-			x.markers[key] = value
-		}
 	}
 	return x
 }
@@ -84,7 +100,7 @@ func (x *extractor) add(s *source, r Request) {
 	if missing {
 		x.keep(s, MissingPath, path)
 	}
-	s.visit(path, r, missing)
+	s.steps = append(s.steps, step{path, r.Time, r.Status, r.Blocked || r.Status == 429 || r.Status == 503})
 
 	x.parameters(s, path, formParameters(query))
 	x.parameters(s, path, bodyParameters(r.Body))
@@ -102,8 +118,23 @@ func (x *extractor) add(s *source, r Request) {
 		return
 	}
 	for _, text := range texts {
-		for _, w := range word.FindAllString(text, -1) {
-			if value, ok := x.markers[w]; ok && (strings.Contains(text, value) || strings.Contains(unescape(text), value)) {
+		x.findMarkers(s, text)
+		if plain := unescape(text); plain != text {
+			x.findMarkers(s, plain)
+		}
+	}
+}
+
+func (x *extractor) findMarkers(s *source, text string) {
+	seen := map[string]bool{}
+	for _, w := range word.FindAllString(text, -1) {
+		values := x.markers[w]
+		if len(values) == 0 || seen[w] {
+			continue
+		}
+		seen[w] = true
+		for _, value := range values {
+			if !x.replayed[value][s.name] && strings.Contains(text, value) {
 				if x.replayed[value] == nil {
 					x.replayed[value] = map[string]bool{}
 				}
@@ -111,6 +142,33 @@ func (x *extractor) add(s *source, r Request) {
 			}
 		}
 	}
+}
+
+// indexMarkers files every marker under its least common word: signed tokens
+// share their header, so the longest word may be the same for all of them.
+func indexMarkers(markers map[string]string) map[string][]string {
+	count := map[string]int{}
+	for value := range markers {
+		for _, w := range word.FindAllString(value, -1) {
+			count[w]++
+		}
+	}
+	index := map[string][]string{}
+	for value := range markers {
+		var key, longest string
+		for _, w := range word.FindAllString(value, -1) {
+			if len(w) > len(longest) {
+				longest = w
+			}
+			if key == "" || count[w] < count[key] || count[w] == count[key] && len(w) > len(key) {
+				key = w
+			}
+		}
+		if len(longest) >= minMarkerLength {
+			index[key] = append(index[key], value)
+		}
+	}
+	return index
 }
 
 func (x *extractor) keep(s *source, kind Kind, value string) {
@@ -122,27 +180,34 @@ func (x *extractor) keep(s *source, kind Kind, value string) {
 func (x *extractor) parameters(s *source, path string, params []parameter) {
 	var names []string
 	seen := map[string]bool{}
+	allPublic, afterSecret := true, false
 	for _, p := range params {
 		if p.name == "" {
 			continue
 		}
+		// An unescaped & cuts a password in two and makes the rest look like a name.
+		if p.bare && afterSecret {
+			continue
+		}
+		afterSecret = secretName.MatchString(p.name)
 		if !seen[p.name] {
 			seen[p.name] = true
 			names = append(names, p.name)
 		}
 		if lower := strings.ToLower(p.name); !x.public[lower] && !strings.HasPrefix(lower, "utm_") {
+			allPublic = false
 			s.traits[trait{Parameter, path + "?" + p.name}] = true
 			s.traits[trait{parameterName, p.name}] = true
 		}
-		if secretName(p.name) {
+		if afterSecret {
 			continue
 		}
 		x.callbacks(s, p.value)
-		if len(p.value) >= minPayloadLength && strings.ContainsAny(p.value, "<>'\"`;|$(){}\\") {
+		if len(p.value) >= minPayloadLength && strings.ContainsAny(p.value, "<>'\"`;|$(){}\\") && !secretInText.MatchString(p.value) {
 			x.keep(s, Payload, p.value)
 		}
 	}
-	if len(names) >= 3 {
+	if len(names) >= 3 && !allPublic {
 		order := strings.Join(names, "&")
 		s.traits[trait{ParameterOrder, path + "?" + order}] = true
 		s.traits[trait{parameterSet, path + "?" + sortedNames(order)}] = true
@@ -163,10 +228,14 @@ func (x *extractor) callbacks(s *source, text string) {
 		if len(host) > maxHostLength || x.ownHost(host) {
 			continue
 		}
+		if slices.ContainsFunc(wholeHosts, func(h string) bool { return strings.HasSuffix(host, h) }) {
+			x.keep(s, Callback, host)
+			continue
+		}
 		labels := strings.Split(host, ".")
 		for i := 0; i+2 <= len(labels); i++ {
-			// Two labels such as com.cn or co.uk are a registry, not somebody's domain.
-			if i+2 == len(labels) && len(labels[i]) <= 3 && len(labels[i+1]) == 2 {
+			// com.cn or co.uk is nobody's own domain.
+			if i+2 == len(labels) && len(labels[i+1]) == 2 && slices.Contains(registries, labels[i]) {
 				continue
 			}
 			x.keep(s, Callback, strings.Join(labels[i:], "."))
@@ -184,8 +253,13 @@ func (x *extractor) ownHost(host string) bool {
 // came back from few sources is strong, and only towards its owner: the others
 // may have found it in the same place.
 func (x *extractor) linkMarkers(sources map[string]*source, maxSources int, add func(a, b string, e Evidence)) {
-	for _, value := range slices.Sorted(maps.Keys(x.replayed)) {
-		by := x.replayed[value]
+	type link struct {
+		a, b   string
+		strong bool
+	}
+	found := map[link][]string{}
+	senders := map[string]int{}
+	for value, by := range x.replayed {
 		owner := x.issued[value]
 		var others []string
 		for name := range by {
@@ -193,25 +267,38 @@ func (x *extractor) linkMarkers(sources map[string]*source, maxSources int, add 
 				others = append(others, name)
 			}
 		}
-		slices.Sort(others)
+		senders[value] = len(others)
 		if len(others) > 10*maxSources {
 			continue
 		}
+		slices.Sort(others)
 		for i, b := range others {
 			if sources[owner] != nil {
-				add(owner, b, Evidence{
-					Kind: Marker, Count: 1, Examples: []string{clip(value)}, Sources: len(others) + 1,
-					Text:   fmt.Sprintf("%s sent a marker this site had issued to %s; sources other than the owner that sent it: %d", b, owner, len(others)),
-					strong: len(others)+1 <= maxSources,
-				})
+				l := link{owner, b, len(others) < maxSources}
+				found[l] = append(found[l], value)
 			}
 			for _, c := range others[i+1:] {
-				add(b, c, Evidence{
-					Kind: Marker, Count: 1, Examples: []string{clip(value)}, Sources: len(others) + 1,
-					Text: fmt.Sprintf("both sent a marker this site had issued to %s; sources other than the owner that sent it: %d", owner, len(others)),
-				})
+				l := link{b, c, false}
+				found[l] = append(found[l], value)
 			}
 		}
+	}
+	for l, values := range found {
+		slices.SortFunc(values, func(a, b string) int {
+			return cmp.Or(cmp.Compare(senders[a], senders[b]), cmp.Compare(a, b))
+		})
+		n := senders[values[0]]
+		e := Evidence{Kind: Marker, Count: len(values), Sources: n, strong: l.strong}
+		for _, v := range values[:min(len(values), maxExamples)] {
+			e.Examples = append(e.Examples, clip(v))
+		}
+		if owner := x.issued[values[0]]; owner == l.a {
+			e.Sources++
+			e.Text = fmt.Sprintf("%s sent a marker this site had issued to %s; sources other than the owner that sent it: %d", l.b, owner, n)
+		} else {
+			e.Text = fmt.Sprintf("both sent a marker this site had issued to %s; sources other than the owner that sent it: %d", owner, n)
+		}
+		add(l.a, l.b, e)
 	}
 }
 
@@ -221,7 +308,7 @@ func formParameters(query string) []parameter {
 	for _, part := range strings.Split(query, "&") {
 		name, value, _ := strings.Cut(part, "=")
 		if name != "" {
-			out = append(out, parameter{unescape(name), unescape(value)})
+			out = append(out, parameter{unescape(name), unescape(value), !strings.Contains(part, "=")})
 		}
 	}
 	return out
@@ -263,26 +350,10 @@ func unescape(s string) string {
 	return s
 }
 
-func secretName(name string) bool {
-	name = strings.ToLower(name)
-	return slices.ContainsFunc([]string{"pass", "pwd", "secret", "token", "key", "auth", "session", "cookie"},
-		func(part string) bool { return strings.Contains(name, part) })
-}
-
 func sortedNames(order string) string {
 	names := strings.Split(order, "&")
 	slices.Sort(names)
 	return strings.Join(names, "&")
-}
-
-func longestWord(s string) string {
-	var longest string
-	for _, w := range word.FindAllString(s, -1) {
-		if len(w) > len(longest) {
-			longest = w
-		}
-	}
-	return longest
 }
 
 // longestHosts drops a domain when a name below it is shared as well.
