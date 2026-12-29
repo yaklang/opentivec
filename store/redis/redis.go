@@ -2019,25 +2019,29 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 	// The network index lives in another Cluster slot, so it cannot join the transaction.
 	nk := s.netKey(owner, network)
 	devID := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: deviceDigest}
+	observedMs := now.UnixMilli()
+	if err := s.recordNetworkIndex(ctx, nk, deviceDigest, observedMs, now); err != nil {
+		return 0, false, err
+	}
+	if err := updateDeviceNetworkScript.Run(ctx, s.client, []string{s.devNetKey(owner, deviceDigest)},
+		observedMs, encodeDeviceNetwork(network, now), networkTTL.Milliseconds()).Err(); err != nil {
+		return 0, false, err
+	}
 	pipe := s.client.Pipeline()
-	pipe.ZAdd(ctx, nk, goredis.Z{Score: float64(now.UnixMilli()), Member: deviceDigest})
-	pipe.ZRemRangeByRank(ctx, nk, 0, -(maxPerNetwork + 1))
-	pipe.Expire(ctx, nk, networkTTL)
-	pipe.Set(ctx, s.devNetKey(owner, deviceDigest), encodeDeviceNetwork(network, now), networkTTL)
 	histExists := pipe.Exists(ctx, s.historyKey(owner, devID))
 	ptrExists := pipe.Exists(ctx, s.idKey(owner, devID))
 	if _, err := pipe.Exec(ctx); err != nil {
 		return 0, false, err
 	}
 	if histExists.Val() > 0 || ptrExists.Val() > 0 {
-		if err := s.recordFlaggedNetwork(ctx, owner, network, deviceDigest, now.UnixMilli(), now); err != nil {
+		if err := s.recordFlaggedNetwork(ctx, owner, network, deviceDigest, observedMs, now); err != nil {
 			return 0, false, err
 		}
 	}
 	return churn, false, nil
 }
 
-var flaggedNetworkScript = goredis.NewScript(`
+var networkIndexScript = goredis.NewScript(`
 local key = KEYS[1]
 local member = ARGV[1]
 local score = tonumber(ARGV[2])
@@ -2046,12 +2050,31 @@ local ttlMs = tonumber(ARGV[4])
 local prev = tonumber(redis.call('ZSCORE', key, member))
 if not prev or score > prev then
 	redis.call('ZADD', key, score, member)
+	redis.call('ZREMRANGEBYRANK', key, 0, -(maxKeep + 1))
+	local cur = redis.call('PTTL', key)
+	if cur < 0 or ttlMs > cur then
+		redis.call('PEXPIRE', key, ttlMs)
+	end
 end
-redis.call('ZREMRANGEBYRANK', key, 0, -(maxKeep + 1))
-local cur = redis.call('PTTL', key)
-if cur < 0 or ttlMs > cur then
-	redis.call('PEXPIRE', key, ttlMs)
+return 1
+`)
+
+var updateDeviceNetworkScript = goredis.NewScript(`
+local key = KEYS[1]
+local observedMs = tonumber(ARGV[1])
+local value = ARGV[2]
+local ttlMs = tonumber(ARGV[3])
+local cur = redis.call('GET', key)
+if cur then
+	local sep = string.find(cur, '|', 1, true)
+	if sep then
+		local prevMs = tonumber(string.sub(cur, 1, sep - 1))
+		if prevMs and observedMs < prevMs then
+			return 0
+		end
+	end
 end
+redis.call('SET', key, value, 'PX', ttlMs)
 return 1
 `)
 
@@ -2071,7 +2094,7 @@ func decodeDeviceNetwork(raw string) (network string, observedMs int64, ok bool)
 	return net, ms, true
 }
 
-func (s *Store) recordFlaggedNetwork(ctx context.Context, owner, network, deviceDigest string, observedMs int64, now time.Time) error {
+func (s *Store) recordNetworkIndex(ctx context.Context, key, deviceDigest string, observedMs int64, now time.Time) error {
 	ttlMs := observedMs + networkTTL.Milliseconds() - now.UnixMilli()
 	if ttlMs <= 0 {
 		return nil
@@ -2079,8 +2102,12 @@ func (s *Store) recordFlaggedNetwork(ctx context.Context, owner, network, device
 	if maxTTL := networkTTL.Milliseconds(); ttlMs > maxTTL {
 		ttlMs = maxTTL
 	}
-	return flaggedNetworkScript.Run(ctx, s.client, []string{s.flaggedNetKey(owner, network)},
+	return networkIndexScript.Run(ctx, s.client, []string{key},
 		deviceDigest, observedMs, maxPerNetwork, ttlMs).Err()
+}
+
+func (s *Store) recordFlaggedNetwork(ctx context.Context, owner, network, deviceDigest string, observedMs int64, now time.Time) error {
+	return s.recordNetworkIndex(ctx, s.flaggedNetKey(owner, network), deviceDigest, observedMs, now)
 }
 
 func (s *Store) indexFlaggedDeviceNetworks(ctx context.Context, owner string, ids []opentivec.Identifier, now time.Time) {

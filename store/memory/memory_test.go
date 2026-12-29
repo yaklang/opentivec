@@ -1886,3 +1886,107 @@ func TestRecoverFingerprintBanPreservesNetworkWindow(t *testing.T) {
 		}
 	})
 }
+
+func TestRecoverFingerprintOutOfOrderNetworkWrites(t *testing.T) {
+	const (
+		host       = "example.com"
+		owner      = "example.com"
+		network    = "192.0.2.0/24"
+		oldNetwork = "198.51.100.0/24"
+	)
+
+	for _, reverse := range []bool{false, true} {
+		name := "in_order"
+		if reverse {
+			name = "out_of_order"
+		}
+		t.Run("normal_device/"+name, func(t *testing.T) {
+			ctx := context.Background()
+			s := memory.New()
+			base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			targetFeats := makeFeatures("target-device")
+			otherFeats := makeFeatures("other-device")
+
+			first, second := base, base.Add(time.Second)
+			if reverse {
+				first, second = second, first
+			}
+			if _, err := s.StoreFingerprint(ctx, owner, "dig-target", "target-id", "tok-target", targetFeats, network, nil, first); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.StoreFingerprint(ctx, owner, "dig-target", "target-id", "tok-target", targetFeats, network, nil, second); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.StoreFingerprint(ctx, owner, "dig-other", "other-id", "tok-other", otherFeats, network, nil, base.Add(2*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+
+			inWindow := base.Add(7*24*time.Hour + 500*time.Millisecond)
+			if match, err := s.RecoverFingerprint(ctx, owner, targetFeats, network, nil, nil, inWindow); err != nil || match.ID != "target-id" {
+				t.Fatalf("within 7d of newer observation: match=%+v err=%v, want target-id", match, err)
+			}
+			afterWindow := base.Add(7*24*time.Hour + 1500*time.Millisecond)
+			if match, err := s.RecoverFingerprint(ctx, owner, targetFeats, network, nil, nil, afterWindow); err != nil || match.ID != "" {
+				t.Fatalf("past 7d of newer observation: match=%+v err=%v, want empty", match, err)
+			}
+		})
+
+		for _, sameNetwork := range []bool{true, false} {
+			netCase := "different_network"
+			if sameNetwork {
+				netCase = "same_network"
+			}
+			t.Run("flagged_after_writes/"+netCase+"/"+name, func(t *testing.T) {
+				ctx := context.Background()
+				s := memory.New()
+				base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+				targetFeats := makeFeatures("target-device")
+
+				olderNet := oldNetwork
+				if sameNetwork {
+					olderNet = network
+				}
+				type write struct {
+					at  time.Time
+					net string
+				}
+				writes := []write{
+					{at: base, net: olderNet},
+					{at: base.Add(time.Second), net: network},
+				}
+				if reverse {
+					writes[0], writes[1] = writes[1], writes[0]
+				}
+				for _, w := range writes {
+					if _, err := s.StoreFingerprint(ctx, owner, "dig-target", "target-id", "tok-target", targetFeats, w.net, nil, w.at); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				banTime := base.Add(6 * 24 * time.Hour)
+				if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{
+					{Kind: opentivec.KindDevice, Digest: "dig-target", TTLMs: (4 * 24 * time.Hour).Milliseconds()},
+				}, banTime); err != nil {
+					t.Fatal(err)
+				}
+				for i := range 210 {
+					t1 := banTime.Add(time.Duration(i+1) * time.Second)
+					dig := fmt.Sprintf("dig-more-%03d", i)
+					id := fmt.Sprintf("id-more-%03d", i)
+					if _, err := s.StoreFingerprint(ctx, owner, dig, id, "tok", makeFeatures(id), network, nil, t1); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				inWindow := base.Add(7*24*time.Hour + 500*time.Millisecond)
+				if match, err := s.RecoverFingerprint(ctx, owner, targetFeats, network, nil, nil, inWindow); err != nil || match.ID != "target-id" {
+					t.Fatalf("flagged within 7d of newer observation: match=%+v err=%v, want target-id", match, err)
+				}
+				afterWindow := base.Add(7*24*time.Hour + 1500*time.Millisecond)
+				if match, err := s.RecoverFingerprint(ctx, owner, targetFeats, network, nil, nil, afterWindow); err != nil || match.ID != "" {
+					t.Fatalf("flagged past 7d of newer observation: match=%+v err=%v, want empty", match, err)
+				}
+			})
+		}
+	}
+}

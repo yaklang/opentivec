@@ -688,11 +688,15 @@ func (s *Store) StoreFingerprintWithStatus(_ context.Context, owner, deviceDiges
 	churn := 0
 	lastNet := network
 	lastNetAt := now
+	expiresAt := now.Add(fingerprintTTL)
 	if prev, ok := s.fingerprints[fk]; ok && now.Before(prev.expiresAt) {
 		if matcher.Churned(prev.features, features) {
 			churn = s.addChurnLocked(churnKey(owner, deviceDigest), now)
 		}
-		if lastNet == "" {
+		if prev.expiresAt.After(expiresAt) {
+			expiresAt = prev.expiresAt
+		}
+		if lastNet == "" || (prev.network != "" && !prev.networkAt.IsZero() && prev.networkAt.UnixMilli() > lastNetAt.UnixMilli()) {
 			lastNet = prev.network
 			lastNetAt = prev.networkAt
 		}
@@ -706,7 +710,7 @@ func (s *Store) StoreFingerprintWithStatus(_ context.Context, owner, deviceDiges
 		features:  maps.Clone(features),
 		network:   lastNet,
 		networkAt: lastNetAt,
-		expiresAt: now.Add(fingerprintTTL),
+		expiresAt: expiresAt,
 	}
 
 	if network != "" {

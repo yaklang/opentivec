@@ -141,7 +141,7 @@ func TestTwinSplitInheritsLongerOriginalBan(t *testing.T) {
 		t.Fatal("expected replacement cookie after twin split")
 	}
 
-	// Give the replacement a shorter ban, then give the original a longer ban.
+	// Replacement must inherit the longer original ban TTL.
 	if _, err := eng.BanIdentifiers(ctx, opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(first.DeviceID)}, false, false, time.Hour); err != nil {
 		t.Fatal(err)
 	}
@@ -149,14 +149,11 @@ func TestTwinSplitInheritsLongerOriginalBan(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Triggering split again while the shorter ban is active must still inherit the longer ban.
 	now = now.Add(10 * time.Minute)
 	if dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", twin)); err != nil || dec.Allowed || !dec.TwinSplit {
 		t.Fatalf("second split: dec=%+v err=%v", dec, err)
 	}
 
-	// After the replacement's 1h ban expires, the inherited 5h device ban must still hold
-	// even from a different IP address.
 	now = now.Add(time.Hour)
 	req := hardeningRequest("", replacementCookie)
 	req.RemoteAddr = "198.51.100.20:1234"
@@ -164,7 +161,6 @@ func TestTwinSplitInheritsLongerOriginalBan(t *testing.T) {
 		t.Fatalf("replacement after short ban expired: dec=%+v err=%v", dec, err)
 	}
 
-	// Once the original 5h ban expires, the replacement is allowed again.
 	now = now.Add(4 * time.Hour)
 	req = hardeningRequest("", replacementCookie)
 	req.RemoteAddr = "198.51.100.20:1234"
@@ -172,7 +168,7 @@ func TestTwinSplitInheritsLongerOriginalBan(t *testing.T) {
 		t.Fatalf("replacement after longer ban expired: dec=%+v err=%v", dec, err)
 	}
 
-	// A short tenant-scoped ban on the replacement must not skip inheriting a longer site-scoped ban.
+	// Replacement must also inherit a longer site-scoped ban over a shorter tenant-scoped ban.
 	tenantNow := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	tenantEng, err := opentivec.NewEngine(opentivec.Config{
 		Secret:          "hardening-secret",
