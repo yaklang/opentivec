@@ -1182,13 +1182,26 @@ func TestQuota24hPerMemberExpiry(t *testing.T) {
 		Params: params,
 		Targets: []redis.LedgerCommitTarget{{
 			ID:     devCap,
-			Signal: ledger.EvidenceSignal{ShapeKeys: []string{"s1", "s2", "s3"}},
+			Signal: ledger.EvidenceSignal{ShapeKeys: []string{"s1", "s2"}},
 		}},
 	}); err != nil {
 		t.Fatalf("fill q24 capacity: %v", err)
 	}
 
-	mr.FastForward(12 * time.Hour)
+	mr.FastForward(6 * time.Hour)
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:  owner,
+		Now:    base.Add(6 * time.Hour),
+		Params: params,
+		Targets: []redis.LedgerCommitTarget{{
+			ID:     devCap,
+			Signal: ledger.EvidenceSignal{ShapeKeys: []string{"s3"}},
+		}},
+	}); err != nil {
+		t.Fatalf("reach q24 capacity: %v", err)
+	}
+
+	mr.FastForward(6 * time.Hour)
 	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
 		Owner:  owner,
 		Now:    base.Add(12 * time.Hour),
@@ -1200,11 +1213,12 @@ func TestQuota24hPerMemberExpiry(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("write over q24 capacity: %v", err)
 	}
-	if ttl := mr.TTL(s.QuotaKey24h(owner, devCap.Kind, devCap.Digest)); ttl > 12*time.Hour {
-		t.Fatalf("rejected q24 write extended TTL to %v, want <= 12h", ttl)
+	if ttl := mr.TTL(s.QuotaKey24h(owner, devCap.Kind, devCap.Digest)); ttl > 18*time.Hour {
+		t.Fatalf("rejected q24 write extended TTL to %v, want <= 18h", ttl)
 	}
 
-	// After 25h (without relying on Redis key eviction), pruning frees space for a fresh member.
+	// At 25h the set is still alive because of s3; pruning s1 and s2 frees space for a fresh member.
+	mr.FastForward(13 * time.Hour)
 	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
 		Owner:  owner,
 		Now:    base.Add(25 * time.Hour),
@@ -1223,8 +1237,8 @@ func TestQuota24hPerMemberExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalLookupLedgerPipeline cap: %v", err)
 	}
-	if got := capRes.Quotas[devCap.Kind+":"+devCap.Digest].Shapes24h; got != 1 {
-		t.Fatalf("Shapes24h after capacity prune = %d, want 1", got)
+	if got := capRes.Quotas[devCap.Kind+":"+devCap.Digest].Shapes24h; got != 2 {
+		t.Fatalf("Shapes24h after capacity prune = %d, want 2", got)
 	}
 }
 
@@ -2202,5 +2216,213 @@ func TestQuota24hPreservesSetTypeForMixedAndRollback(t *testing.T) {
 	}
 	if mr.Exists(s.ProfileKey(owner, devCleanZ.Kind, devCleanZ.Digest)) {
 		t.Fatal("corrupt q24z on target 2 must abort writes on target 1")
+	}
+}
+
+// quotaFixture drives current instances through the Store and older instances
+// through the raw commands they issue.
+type quotaFixture struct {
+	t      *testing.T
+	s      *redis.Store
+	mr     *miniredis.Miniredis
+	client *goredis.Client
+	start  time.Time
+	now    time.Time
+	host   string
+	tenant string
+	owner  string
+	dev    opentivec.Identifier
+	params ledger.PolicyParams
+}
+
+func newQuotaFixture(t *testing.T, capacity int, opts ...redis.Option) *quotaFixture {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	start := time.Unix(1800000000, 0).UTC()
+	f := &quotaFixture{
+		t: t, mr: mr, client: client, start: start, now: start,
+		s:    redis.New(client, append([]redis.Option{redis.WithPrefix("dd:")}, opts...)...),
+		host: "app.example.com", tenant: "acme",
+		owner:  opentivec.Owner("app.example.com", "acme"),
+		dev:    opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-quota"},
+		params: ledger.DefaultPolicyParams(),
+	}
+	f.params.MaxQuotaMembers = capacity
+	return f
+}
+
+func (f *quotaFixture) at(d time.Duration) {
+	f.t.Helper()
+	next := f.start.Add(d)
+	f.mr.FastForward(next.Sub(f.now))
+	f.now = next
+}
+
+func (f *quotaFixture) q24() string { return f.s.QuotaKey24h(f.owner, f.dev.Kind, f.dev.Digest) }
+func (f *quotaFixture) q10() string { return f.s.QuotaKey10m(f.owner, f.dev.Kind, f.dev.Digest) }
+
+func (f *quotaFixture) oldWrite(member string) {
+	f.t.Helper()
+	ctx := f.t.Context()
+	pipe := f.client.TxPipeline()
+	pipe.SAdd(ctx, f.q24(), member)
+	pipe.Expire(ctx, f.q24(), 24*time.Hour)
+	pipe.HSetNX(ctx, f.q10(), "s|"+member, "1")
+	pipe.Expire(ctx, f.q10(), 10*time.Minute)
+	if _, err := pipe.Exec(ctx); err != nil {
+		f.t.Fatalf("old instance write %s: %v", member, err)
+	}
+}
+
+func (f *quotaFixture) read(s *redis.Store) ledger.QuotaSnapshot {
+	f.t.Helper()
+	res, err := s.EvalLookupLedgerPipeline(f.t.Context(), redis.LedgerPipelineRequest{
+		Host: f.host, Tenant: f.tenant, IDs: []opentivec.Identifier{f.dev},
+		ReadQuotas: true, Params: f.params, Now: f.now,
+	})
+	if err != nil {
+		f.t.Fatalf("read quotas: %v", err)
+	}
+	return res.Quotas[f.dev.Kind+":"+f.dev.Digest]
+}
+
+// write commits member with a CAS on the counts just read.
+func (f *quotaFixture) write(member string) {
+	f.t.Helper()
+	snap := f.read(f.s)
+	res, err := f.s.CommitRiskAndHold(f.t.Context(), redis.LedgerCommitRequest{
+		Owner: f.owner, Now: f.now, Params: f.params,
+		Targets: []redis.LedgerCommitTarget{{
+			ID:                  f.dev,
+			ExpectedQuotaCounts: &redis.ExpectedQuotaCounts{Shapes24h: snap.Shapes24h, Q10Fields: snap.ShapeFields},
+			Signal: ledger.EvidenceSignal{
+				ShapeKeys:          []string{member},
+				ScopedValueDigests: []ledger.ShapeValueDigest{{Shape: "s", Digest: member}},
+			},
+		}},
+	})
+	if err != nil || res.Conflict {
+		f.t.Fatalf("write %s: res=%+v err=%v", member, res, err)
+	}
+}
+
+func (f *quotaFixture) wantShapes(want int) {
+	f.t.Helper()
+	if got := f.read(f.s).Shapes24h; got != want {
+		f.t.Fatalf("Shapes24h at +%v = %d, want %d", f.now.Sub(f.start), got, want)
+	}
+}
+
+func (f *quotaFixture) wantMembers(want ...string) {
+	f.t.Helper()
+	got, err := f.client.SMembers(f.t.Context(), f.q24()).Result()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		f.t.Fatalf("q24 members at +%v = %v, want %v", f.now.Sub(f.start), got, want)
+	}
+}
+
+func TestQuota24hMixedVersionsKeepMemberExpiry(t *testing.T) {
+	t.Run("older write extends the set past an indexed member", func(t *testing.T) {
+		f := newQuotaFixture(t, 2, redis.WithClusterHashTags(true))
+		f.write("a")
+		f.at(12 * time.Hour)
+		f.oldWrite("b")
+		f.at(24*time.Hour - time.Millisecond)
+		f.wantShapes(2)
+		// a expires on time, and stays expired for as long as b keeps the set alive.
+		for _, d := range []time.Duration{24 * time.Hour, 25 * time.Hour, 36*time.Hour - time.Millisecond} {
+			f.at(d)
+			f.wantShapes(1)
+		}
+		f.write("c")
+		f.wantMembers("b", "c")
+		f.at(36 * time.Hour)
+		f.wantShapes(1)
+	})
+	t.Run("older write refreshes an indexed member", func(t *testing.T) {
+		f := newQuotaFixture(t, 2, redis.WithClusterHashTags(true))
+		f.write("a")
+		f.at(12 * time.Hour)
+		f.oldWrite("a")
+		f.at(25 * time.Hour)
+		f.wantShapes(1)
+		f.write("b")
+		f.wantMembers("a", "b")
+		f.at(36 * time.Hour)
+		f.wantShapes(1)
+	})
+	t.Run("older write recreates an expired set", func(t *testing.T) {
+		f := newQuotaFixture(t, 3, redis.WithClusterHashTags(true))
+		f.write("a")
+		f.write("b")
+		f.at(30 * time.Hour)
+		f.wantShapes(0)
+		f.oldWrite("a")
+		f.oldWrite("b")
+		f.wantShapes(2)
+		f.write("c")
+		f.wantMembers("a", "b", "c")
+	})
+	t.Run("single-key reads agree with the script", func(t *testing.T) {
+		f := newQuotaFixture(t, 2)
+		strict := redis.New(f.client, redis.WithPrefix("dd:"), redis.WithStrictClusterSlots(true))
+		check := func(d time.Duration, want int) {
+			t.Helper()
+			f.at(d)
+			f.wantShapes(want)
+			if got := f.read(strict).Shapes24h; got != want {
+				t.Fatalf("single-key Shapes24h at +%v = %d, want %d", d, got, want)
+			}
+		}
+		f.write("a")
+		f.at(12 * time.Hour)
+		f.oldWrite("b")
+		check(12*time.Hour, 2)
+		check(25*time.Hour, 1)
+		check(36*time.Hour, 0)
+		f.oldWrite("a")
+		f.oldWrite("b")
+		check(37*time.Hour, 2)
+	})
+}
+
+func TestLegacyQuotaMigrationKeepsMillisecondExpiry(t *testing.T) {
+	// The outcome must not depend on where in a wall-clock second the write lands.
+	for _, offset := range []time.Duration{0, 300 * time.Millisecond, 999 * time.Millisecond} {
+		t.Run(offset.String(), func(t *testing.T) {
+			f := newQuotaFixture(t, 2, redis.WithClusterHashTags(true))
+			f.at(offset)
+			f.oldWrite("a")
+			f.mr.SetTTL(f.q24(), 400*time.Millisecond)
+			f.mr.SetTTL(f.q10(), 400*time.Millisecond)
+			f.write("b")
+
+			want := func(n int) {
+				t.Helper()
+				snap := f.read(f.s)
+				if snap.Shapes24h != n || len(snap.ScopedValues10m["s"]) != n {
+					t.Fatalf("quotas at +%v = %+v, want %d active in both windows", f.now.Sub(f.start), snap, n)
+				}
+			}
+			f.at(offset + 399*time.Millisecond)
+			want(2)
+			f.at(offset + 400*time.Millisecond)
+			want(1)
+			f.at(offset + 600*time.Millisecond)
+			want(1)
+			f.write("c")
+			want(2)
+			f.wantMembers("b", "c")
+			vals := f.read(f.s).ScopedValues10m["s"]
+			if _, ok := vals["a"]; ok {
+				t.Fatalf("expired q10 member still present: %v", vals)
+			}
+		})
 	}
 }

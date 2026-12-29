@@ -29,6 +29,7 @@ var (
 	isolatedBanScript  = goredis.NewScript(isolatedBanLua)
 )
 
+// quota24hCountLua mirrors countActiveQ24 in ledger_commit.lua.
 const quota24hCountLua = `
 local tSet = redis.call('TYPE', KEYS[1]).ok
 if tSet ~= 'none' and tSet ~= 'set' then
@@ -38,22 +39,23 @@ local tZ = redis.call('TYPE', KEYS[2]).ok
 if tZ ~= 'none' and tZ ~= 'zset' then
   return redis.error_reply('WRONGTYPE Operation against a key holding the wrong kind of value')
 end
-if tSet == 'none' then
+local setPTTL = redis.call('PTTL', KEYS[1])
+if setPTTL == -2 then
   return 0
 end
-if tZ == 'none' then
+local indexPTTL = redis.call('PTTL', KEYS[2])
+if indexPTTL == -2 or (indexPTTL >= 0 and setPTTL >= indexPTTL) then
   return redis.call('SCARD', KEYS[1])
 end
 local cutoff = tonumber(ARGV[1])
-local members = redis.call('SMEMBERS', KEYS[1])
 local count = 0
-for _, m in ipairs(members) do
+for _, m in ipairs(redis.call('SMEMBERS', KEYS[1])) do
   local sc = redis.call('ZSCORE', KEYS[2], m)
   if sc == false or tonumber(sc) > cutoff then
     count = count + 1
   end
 end
-return count
+return math.max(1, count)
 `
 
 const (
@@ -264,7 +266,7 @@ func validateCommitInputs(req LedgerCommitRequest) error {
 
 func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cfg ledger.PolicyParams) ([]string, []any) {
 	keys := make([]string, 0, len(req.PreCheckKeys)+len(req.Targets)*6)
-	args := make([]any, 0, 36+len(req.PreCheckKeys)*3+len(req.Targets)*14)
+	args := make([]any, 0, 37+len(req.PreCheckKeys)*3+len(req.Targets)*14)
 
 	args = append(args, len(req.PreCheckKeys))
 	for _, pc := range req.PreCheckKeys {
@@ -275,6 +277,7 @@ func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cf
 	useHold := boolToInt(req.SiteScope != "")
 	args = append(args,
 		now.Unix(),
+		now.UnixMilli(),
 		useHold,
 		formatExactFloat(cfg.HalfLifeLowRisk.Seconds()),
 		formatExactFloat(cfg.HalfLifeHighRisk.Seconds()),
@@ -758,12 +761,14 @@ type LedgerPipelineResult struct {
 }
 
 type pipelineQuotaCmds struct {
-	q24      *goredis.Cmd
-	q24Set   *goredis.StringSliceCmd
-	q24Index *goredis.ZSliceCmd
-	q10      *goredis.MapStringStringCmd
-	slow24   *goredis.IntCmd
-	slow7d   *goredis.IntCmd
+	q24         *goredis.Cmd
+	q24Set      *goredis.StringSliceCmd
+	q24Index    *goredis.ZSliceCmd
+	q24TTL      *goredis.DurationCmd
+	q24IndexTTL *goredis.DurationCmd
+	q10         *goredis.MapStringStringCmd
+	slow24      *goredis.IntCmd
+	slow7d      *goredis.IntCmd
 }
 
 type ledgerPipelineCmds struct {
@@ -883,8 +888,7 @@ func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner,
 	}
 	if req.ReadQuotas && owner != "" && len(targets) > 0 {
 		nowSec := now.Unix()
-		cutoff24 := nowSec - ledger.CeilSeconds(cfg.ShapeQuota24hTTL)
-		min24 := strconv.FormatInt(cutoff24, 10)
+		min24 := strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.ShapeQuota24hTTL), 10)
 		min7d := strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.SlowLedger7dTTL), 10)
 		c.quotas = make(map[string]pipelineQuotaCmds, len(targets))
 		for _, t := range targets {
@@ -897,10 +901,12 @@ func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner,
 				slow7d: pipe.ZCount(ctx, qsKey, min7d, "+inf"),
 			}
 			if s.checkSingleSlot([]string{q24Key, q24zKey}) == nil {
-				grp.q24 = pipe.Eval(ctx, quota24hCountLua, []string{q24Key, q24zKey}, cutoff24)
+				grp.q24 = pipe.Eval(ctx, quota24hCountLua, []string{q24Key, q24zKey}, quotaCutoffMs(now, cfg.ShapeQuota24hTTL))
 			} else {
 				grp.q24Set = pipe.SMembers(ctx, q24Key)
 				grp.q24Index = pipe.ZRangeWithScores(ctx, q24zKey, 0, -1)
+				grp.q24TTL = pipe.PTTL(ctx, q24Key)
+				grp.q24IndexTTL = pipe.PTTL(ctx, q24zKey)
 			}
 			c.quotas[t.Kind+":"+t.Digest] = grp
 		}
@@ -960,6 +966,8 @@ func hasScoringPipelineErr(c ledgerPipelineCmds) bool {
 		if (grp.q24 != nil && isNonNilErr(grp.q24.Err())) ||
 			(grp.q24Set != nil && isNonNilErr(grp.q24Set.Err())) ||
 			(grp.q24Index != nil && isNonNilErr(grp.q24Index.Err())) ||
+			(grp.q24TTL != nil && isNonNilErr(grp.q24TTL.Err())) ||
+			(grp.q24IndexTTL != nil && isNonNilErr(grp.q24IndexTTL.Err())) ||
 			isNonNilErr(grp.q10.Err()) || isNonNilErr(grp.slow24.Err()) || isNonNilErr(grp.slow7d.Err()) {
 			return true
 		}
@@ -1071,8 +1079,8 @@ func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuo
 	if len(cmds) == 0 {
 		return true
 	}
-	q24Cutoff := now.Unix() - ledger.CeilSeconds(cfg.ShapeQuota24hTTL)
-	q10Cutoff := now.Unix() - ledger.CeilSeconds(cfg.ScopedValueQuota10mTTL)
+	q24Cutoff := quotaCutoffMs(now, cfg.ShapeQuota24hTTL)
+	q10Cutoff := quotaCutoffMs(now, cfg.ScopedValueQuota10mTTL)
 	quotas := make(map[string]ledger.QuotaSnapshot, len(cmds))
 	for k, grp := range cmds {
 		var q24 int
@@ -1083,7 +1091,7 @@ func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuo
 				return false
 			}
 		} else {
-			q24 = countActiveQ24Go(grp.q24Set.Val(), grp.q24Index.Val(), q24Cutoff)
+			q24 = countActiveQ24Go(grp.q24Set.Val(), grp.q24Index.Val(), grp.q24TTL.Val(), grp.q24IndexTTL.Val(), q24Cutoff)
 		}
 		q10Active, ok := filterScopedValues10m(grp.q10.Val(), q10Cutoff)
 		if !ok {
@@ -1108,11 +1116,17 @@ func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuo
 	return true
 }
 
-func countActiveQ24Go(members []string, indexed []goredis.Z, cutoff int64) int {
+// quotaCutoffMs returns the millisecond timestamp at or before which quota members have expired.
+func quotaCutoffMs(now time.Time, window time.Duration) int64 {
+	return now.UnixMilli() - ledger.CeilSeconds(window)*1000
+}
+
+// countActiveQ24Go mirrors countActiveQ24 in ledger_commit.lua for keys in different cluster slots.
+func countActiveQ24Go(members []string, indexed []goredis.Z, setTTL, indexTTL time.Duration, cutoff int64) int {
 	if len(members) == 0 {
 		return 0
 	}
-	if len(indexed) == 0 {
+	if len(indexed) == 0 || (indexTTL >= 0 && setTTL >= indexTTL) {
 		return len(members)
 	}
 	scores := make(map[string]float64, len(indexed))
@@ -1129,7 +1143,7 @@ func countActiveQ24Go(members []string, indexed []goredis.Z, cutoff int64) int {
 			count++
 		}
 	}
-	return count
+	return max(1, count)
 }
 
 func validProbationEntry(raw string) bool {
@@ -1143,7 +1157,7 @@ func validProbationEntry(raw string) bool {
 	return err1 == nil && err2 == nil && err3 == nil && seq >= 0
 }
 
-const maxSafeUnixSec = (1 << 53) - 1
+const maxSafeUnixMs = (1 << 53) - 1
 
 func filterScopedValues10m(raw map[string]string, cutoff int64) (map[string]string, bool) {
 	active := make(map[string]string, len(raw))
@@ -1154,7 +1168,7 @@ func filterScopedValues10m(raw map[string]string, cutoff int64) (map[string]stri
 		}
 		if v != "1" {
 			ts, err := strconv.ParseInt(v, 10, 64)
-			if err != nil || ts <= 0 || ts > maxSafeUnixSec || strconv.FormatInt(ts, 10) != v {
+			if err != nil || ts <= 0 || ts > maxSafeUnixMs || strconv.FormatInt(ts, 10) != v {
 				return nil, false
 			}
 			if ts <= cutoff {
