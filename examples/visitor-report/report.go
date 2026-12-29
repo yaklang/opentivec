@@ -99,6 +99,7 @@ type dimension struct {
 type report struct {
 	Headline   string      `json:"headline"`
 	Conclusion string      `json:"conclusion"`
+	Dossier    []entry     `json:"dossier"`
 	Identity   []block     `json:"identity"`
 	Compared   string      `json:"compared"` // the earlier visit behind feature.Previous
 	Sections   []section   `json:"sections"`
@@ -115,7 +116,8 @@ type match struct {
 	share  float64
 	equal  int
 	common int
-	same   bool
+	same   bool // beyond doubt
+	alike  bool // enough for the same browser
 }
 
 var featureNames = []struct{ code, name string }{
@@ -132,12 +134,14 @@ var entityNames = map[vec.EntityType]string{
 
 var classifier = vec.NewTypeClassifier()
 
-func buildReport(v visit, past []visit) report {
+// buildReport compares v with all visits, which are sorted by time and include v.
+func buildReport(v visit, all []visit) report {
+	past := all[:max(0, slices.IndexFunc(all, func(x visit) bool { return x.id == v.id }))]
 	seen, last := sameDevice(v, past)
 	best := closest(v, past)
 	mismatch := tcpMismatch(v)
 
-	if best != nil && !fingerprint.Same(v.features, best.visit.features) {
+	if best != nil && !best.alike {
 		best = nil // somebody else
 	}
 	compared := last
@@ -155,14 +159,14 @@ func buildReport(v visit, past []visit) report {
 
 	r := report{
 		Headline: headline(v, seen, best),
-		Identity: identityBlocks(v, seen, last, best),
+		Identity: identityBlocks(v),
 		Sections: []section{connectionSection(v, mismatch), browserSection(v), behaviorSection(v), verdictSection(v, prediction)},
 		Features: features(v, compared),
 		Findings: findings(v, mismatch),
 	}
 	if compared != nil && len(compared.features) > 0 {
 		r.Compared = "指纹很像的一位旧访客"
-		if compared.device == v.device {
+		if compared.sameCredential(v) {
 			r.Compared = ago(v.at.Sub(compared.at)) + "，编号 " + short(compared.device)
 		}
 	}
@@ -173,6 +177,7 @@ func buildReport(v visit, past []visit) report {
 	for _, d := range vec.AllDimSpecs() {
 		r.Vector = append(r.Vector, dimension{d.Name, d.Summary, string(d.Interp), vector[d.Index]})
 	}
+	r.Dossier = buildDossier(v, all)
 	r.Conclusion = conclusion(v, prediction, mismatch, seen, best)
 	r.Prompt = prompt(v, r)
 	return r
@@ -180,13 +185,13 @@ func buildReport(v visit, past []visit) report {
 
 func headline(v visit, seen int, best *match) string {
 	switch {
-	case seen > 0 && v.linked:
+	case seen > 0 && len(v.peers) > 0:
 		return fmt.Sprintf("第 %d 次见到你，这台机器好像还有别的编号", seen+1)
 	case seen > 0:
 		return fmt.Sprintf("第 %d 次见到你", seen+1)
 	case best != nil && best.same: // the same browser without its cookies
 		return "编号换了，但好像见过你"
-	case v.linked:
+	case len(v.peers) > 0:
 		return "换了个浏览器？这台机器好像来过"
 	case best != nil:
 		return "你很像一位旧访客"
@@ -284,35 +289,14 @@ func browserSection(v visit) section {
 	)}
 }
 
-func identityBlocks(v visit, seen int, last *visit, best *match) []block {
+func identityBlocks(v visit) []block {
 	source := map[string]string{
 		opentivec.SourceCookie:  "Cookie 还在，直接认出",
 		opentivec.SourceRestore: "Cookie 没了，从浏览器本地副本恢复",
 		opentivec.SourceRecover: "Cookie 和副本都没了，靠指纹恢复",
 		opentivec.SourceFresh:   "没有旧凭据，发了新的",
 	}
-	blocks := []block{{Rows: []row{{Label: "设备编号", Value: cmp.Or(short(v.device), "等待浏览器上报"), Mono: true}}, Note: source[v.source]}}
-	if last != nil {
-		blocks = append(blocks, block{Rows: []row{{Label: "来访记录", Value: fmt.Sprintf("第 %d 次，上一次是 %s", seen+1, ago(v.at.Sub(last.at)))}}})
-	} else {
-		blocks = append(blocks, block{Rows: []row{{Label: "来访记录", Value: "这个编号第 1 次出现"}}})
-	}
-	if best != nil {
-		note := "很像同一台机器，也可能是配置相同的另一台"
-		if best.same {
-			note = "指纹几乎一样：是同一台机器，或者型号和配置都相同的另一台"
-		}
-		blocks = append(blocks, block{Rows: []row{{Label: "换过编号的旧访客", Value: fmt.Sprintf("%d 项可比，%d 项相同，加权相似度 %.0f%%",
-			best.common, best.equal, best.share*100)}}, Note: note})
-	}
-	machine, note := "没有发现别的编号", "只比较 UDP 出口（STUN）相同的访客：换网络，或者 VPN 连 UDP 也接管时，出口变了就认不出"
-	switch {
-	case v.linked:
-		machine, note = "可能还用别的编号来过：另一个浏览器，或者清过 Cookie", "UDP 出口、系统平台、时区和屏幕都和另一个编号一致；同一网络里配置相同的两台机器也会这样"
-	case len(v.stun) == 0:
-		machine, note = "没法判断", "浏览器没有给出 UDP 出口（STUN）：可能禁用了 WebRTC，或者走代理时不用 UDP。这样换了浏览器就认不出"
-	}
-	return append(blocks, block{Rows: []row{{Label: "同一台机器", Value: machine}}, Note: note})
+	return []block{{Rows: []row{{Label: "设备编号", Value: cmp.Or(short(v.device), "等待浏览器上报"), Mono: true}}, Note: source[v.source]}}
 }
 
 func behaviorSection(v visit) section {
@@ -421,7 +405,7 @@ func conclusion(v visit, p vec.Prediction, mismatch bool, seen int, best *match)
 	default:
 		b.WriteString("这个浏览器看起来是第一次来。")
 	}
-	if v.linked {
+	if len(v.peers) > 0 {
 		b.WriteString("这台机器可能还用别的浏览器来过，或者清过 Cookie。")
 	}
 	fmt.Fprintf(&b, "综合来看，最像%s（%.0f%%）", entityNames[p.Label], p.Confidence*100)
@@ -453,6 +437,10 @@ func prompt(v visit, r report) string {
 			}
 		}
 	}
+	b.WriteString("\n## 档案\n")
+	for _, e := range r.Dossier {
+		line("["+e.Level+"] "+e.Title, e.Text)
+	}
 	b.WriteString("\n## 规则发现\n")
 	for _, f := range r.Findings {
 		line("["+f.Level+"] "+f.Title, strings.TrimSpace(f.Code+" "+f.Detail))
@@ -461,12 +449,18 @@ func prompt(v visit, r report) string {
 	return b.String()
 }
 
-// sameDevice counts the earlier visits with v's device identity and returns the latest.
+// sameCredential reports whether both visits are certainly the same browser. The device identity
+// is not enough, because it may have been recovered by a fingerprint that others have too.
+func (v visit) sameCredential(other visit) bool {
+	return v.credential != "" && v.credential == other.credential
+}
+
+// sameDevice counts the earlier visits with v's credential and returns the latest.
 func sameDevice(v visit, past []visit) (int, *visit) {
 	count := 0
 	var last *visit
 	for i := range past {
-		if v.device != "" && past[i].device == v.device {
+		if v.sameCredential(past[i]) && past[i].uri == "" {
 			count++
 			last = &past[i]
 		}
@@ -477,14 +471,14 @@ func sameDevice(v visit, past []visit) (int, *visit) {
 func closest(v visit, past []visit) *match {
 	var best *match
 	for _, p := range slices.Backward(past) {
-		if len(v.features) == 0 || len(p.features) == 0 || p.device == v.device {
+		if len(v.features) == 0 || len(p.features) == 0 || p.sameCredential(v) {
 			continue
 		}
 		share, _, common := fingerprint.Similarity(v.features, p.features)
 		if best != nil && share <= best.share {
 			continue
 		}
-		best = &match{visit: p, share: share, common: common, same: fingerprint.SameBeyondDoubt(v.features, p.features)}
+		best = &match{visit: p, share: share, common: common, same: fingerprint.SameBeyondDoubt(v.features, p.features), alike: fingerprint.Same(v.features, p.features)}
 		for code, digest := range v.features {
 			if p.features[code] == digest {
 				best.equal++
@@ -511,7 +505,7 @@ func features(v visit, compared *visit) []feature {
 		if compared.features[f.code] == digest {
 			out[i].State = "same"
 		}
-		if out[i].Previous.Hidden = compared.device != v.device; !out[i].Previous.Hidden {
+		if out[i].Previous.Hidden = !compared.sameCredential(v); !out[i].Previous.Hidden {
 			out[i].Previous.Value, out[i].Previous.Digest = compared.values[f.code], compared.features[f.code]
 		}
 	}

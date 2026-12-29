@@ -43,10 +43,10 @@ func TestReportMatchesEarlierVisits(t *testing.T) {
 		return f
 	}
 	now := time.Now()
-	v := visit{at: now, device: "new", features: all("aaaaaaaaaaaaaaaa"), values: map[string]string{"hc": "8"}}
-	const row = "换过编号的旧访客"
+	v := visit{id: "v", at: now, device: "new", credential: "new", features: all("aaaaaaaaaaaaaaaa"), values: map[string]string{"hc": "8"}}
+	const row = "指纹很像的旧访客"
 
-	r := buildReport(v, []visit{{at: now.Add(-7 * time.Minute), device: "old-device", features: all("aaaaaaaaaaaaaaaa"), ip: "203.0.113.9", values: map[string]string{"tz": "Asia/Secret"}}})
+	r := buildReport(v, append([]visit{{at: now.Add(-7 * time.Minute), device: "old-device", credential: "old", features: all("aaaaaaaaaaaaaaaa"), ip: "203.0.113.9", values: map[string]string{"tz": "Asia/Secret"}}}, v))
 	// It may be somebody else's machine of the same kind. A matching digest may also be a guess.
 	if out, _ := json.Marshal(r); regexp.MustCompile("Secret|old-dev|7 分钟|203.0.113.9").Match(out) {
 		t.Errorf("the report on one visitor shows another: %s", out)
@@ -54,17 +54,17 @@ func TestReportMatchesEarlierVisits(t *testing.T) {
 	if !strings.Contains(r.Prompt, row) || r.Features[0].State != "same" {
 		t.Error("missed the same machine under another identity")
 	}
-	r = buildReport(v, []visit{{at: now, device: "old", features: all("bbbbbbbbbbbbbbbb")}})
+	r = buildReport(v, append([]visit{{at: now, device: "old", credential: "old", features: all("bbbbbbbbbbbbbbbb")}}, v))
 	if strings.Contains(r.Prompt, row) || r.Features[0].State != "" {
 		t.Error("compared the visit with an unrelated machine")
 	}
-	r = buildReport(v, []visit{{at: now, device: "new", features: all("bbbbbbbbbbbbbbbb"), values: map[string]string{"hc": "4"}}})
+	r = buildReport(v, append([]visit{{at: now, device: "new", credential: "new", features: all("bbbbbbbbbbbbbbbb"), values: map[string]string{"hc": "4"}}}, v))
 	if f := r.Features[4]; f.Code != "hc" || f.Value != "8" || f.Previous.Value != "4" || f.State != "changed" {
 		t.Errorf("changed feature = %+v", f)
 	}
 	similar := all("aaaaaaaaaaaaaaaa")
 	similar["tz"] = "bbbbbbbbbbbbbbbb"
-	r = buildReport(v, []visit{{at: now, device: "old", features: similar, values: map[string]string{"tz": "Asia/Secret"}}})
+	r = buildReport(v, append([]visit{{at: now, device: "old", credential: "old", features: similar, values: map[string]string{"tz": "Asia/Secret"}}}, v))
 	i := slices.IndexFunc(r.Features, func(f feature) bool { return f.Code == "tz" })
 	if f := r.Features[i]; f.State != "changed" || !f.Previous.Hidden || f.Previous.Value != "" || f.Previous.Digest != "" {
 		t.Errorf("another visitor's feature = %+v", f)
@@ -88,29 +88,85 @@ func TestVoiceCount(t *testing.T) {
 	}
 }
 
+func dossierText(v visit, all ...visit) string {
+	var b strings.Builder
+	for _, e := range buildDossier(v, append(all, v)) {
+		b.WriteString(e.Level + " " + e.Title + " " + e.Text + "\n")
+	}
+	return b.String()
+}
+
 func TestReportOnLinkedBrowser(t *testing.T) {
-	v := visit{device: "new", linked: true}
-	if r := buildReport(v, nil); !strings.Contains(r.Headline, "换了个浏览器") || !strings.Contains(r.Prompt, "同一台机器") || !strings.Contains(r.Conclusion, "别的浏览器") {
+	old := visit{id: "o", device: "old", credential: "old", ip: "203.0.113.9", stun: []string{"203.0.113.9"}}
+	v := visit{id: "v", device: "new", credential: "new", peers: []string{"old"}, stun: []string{"203.0.113.9"}}
+	if r := buildReport(v, []visit{old, v}); !strings.Contains(r.Headline, "换了个浏览器") || !strings.Contains(r.Prompt, "[可能] 同一台机器") || !strings.Contains(r.Conclusion, "别的浏览器") {
 		t.Errorf("headline %q, conclusion %q", r.Headline, r.Conclusion)
 	}
-	if r := buildReport(v, []visit{{device: "new"}}); !strings.Contains(r.Headline, "第 2 次") || !strings.Contains(r.Headline, "别的编号") || !strings.Contains(r.Conclusion, "别的浏览器") {
+	// The earlier visit learns it too.
+	if got := dossierText(old, v); !strings.Contains(got, "可能 同一台机器") {
+		t.Error(got)
+	}
+	before := visit{id: "b", device: "new", credential: "new"}
+	if r := buildReport(v, []visit{old, before, v}); !strings.Contains(r.Headline, "第 2 次") || !strings.Contains(r.Headline, "别的编号") || !strings.Contains(r.Conclusion, "别的浏览器") {
 		t.Errorf("returning visitor: headline %q, conclusion %q", r.Headline, r.Conclusion)
 	}
 	same := fingerprint.Features{}
 	for _, name := range featureNames {
 		same[name.code] = "aaaaaaaaaaaaaaaa"
 	}
-	cleared := visit{device: "new", linked: true, features: same}
-	if r := buildReport(cleared, []visit{{device: "old", features: same}}); strings.Contains(r.Headline, "浏览器") {
+	cleared, first := v, old
+	cleared.features, first.features = same, same
+	if r := buildReport(cleared, []visit{first, cleared}); strings.Contains(r.Headline, "浏览器") {
 		t.Errorf("same browser without its cookies: headline %q", r.Headline)
 	}
-	v.linked = false
-	if r := buildReport(v, nil); strings.Contains(r.Headline+r.Conclusion, "别的") || !strings.Contains(r.Prompt, "同一台机器: 没法判断") {
-		t.Errorf("no STUN address: headline %q, conclusion %q", r.Headline, r.Conclusion)
+	v.peers = nil
+	if got := dossierText(v, old); !strings.Contains(got, "没有发现别的来访") || strings.Contains(got, "可能 ") {
+		t.Error(got)
 	}
-	v.stun = []string{"203.0.113.9"}
-	if r := buildReport(v, nil); !strings.Contains(r.Prompt, "同一台机器: 没有发现") {
-		t.Error("the report does not say that there is no match")
+	v.stun = nil
+	if got := dossierText(v, old); !strings.Contains(got, "没有给出 UDP 出口") {
+		t.Error(got)
+	}
+}
+
+// After a recovery by fingerprint, a stranger can have the device identity of the linked machine.
+func TestMachineIsLinkedByItsExit(t *testing.T) {
+	a := visit{id: "a", device: "d1", credential: "a", stun: []string{"2001:db8::1"}}
+	stranger := visit{id: "c", device: "d1", credential: "c", stun: []string{"203.0.113.99"}}
+	b := visit{id: "b", device: "d2", credential: "b", peers: []string{"d1"}, stun: []string{"2001:db8::2"}}
+	if got := dossierText(a, stranger, b); !strings.Contains(got, "同一台机器上的") {
+		t.Errorf("missed the machine: %s", got)
+	}
+	if got := dossierText(stranger, a, b); strings.Contains(got, "同一台机器上的") {
+		t.Errorf("linked a stranger: %s", got)
+	}
+}
+
+func TestDossierAgreesWithTheHeadline(t *testing.T) {
+	page := visit{id: "1", credential: "c", marker: "M", device: "d"}
+	carry := visit{id: "2", credential: "c", uri: "/with/M"}
+	v := visit{id: "3", credential: "c", device: "d"}
+	if r := buildReport(v, []visit{page, carry, v}); !strings.Contains(r.Headline, "第 2 次") || !strings.Contains(r.Dossier[0].Title, "第 2 次") {
+		t.Errorf("%q and %q", r.Headline, r.Dossier[0].Title)
+	}
+	f := fingerprint.Features{}
+	for _, name := range featureNames {
+		f[name.code] = "aaaaaaaaaaaaaaaa"
+	}
+	first, later := visit{id: "f", credential: "f", features: f}, visit{id: "l", credential: "l", features: f}
+	if r := buildReport(first, []visit{first, later}); strings.Contains(r.Prompt, "旧访客") {
+		t.Error("a later visitor is called an earlier one")
+	}
+}
+
+func TestRecoveredIdentityIsNotCertain(t *testing.T) {
+	now := time.Now()
+	old := visit{id: "o", at: now.Add(-7 * time.Minute), device: "d", credential: "old", values: map[string]string{"tz": "Asia/Secret"}, features: fingerprint.Features{"tz": "a"}}
+	v := visit{id: "v", at: now, device: "d", credential: "recovered", features: fingerprint.Features{"tz": "a"}}
+	r := buildReport(v, []visit{old, v})
+	out, _ := json.Marshal(r)
+	if !strings.Contains(r.Prompt, "[确定] 这个浏览器第 1 次来") || !strings.Contains(r.Prompt, "[可能] 丢过凭据的这个浏览器") || regexp.MustCompile("Secret|7 分钟").Match(out) {
+		t.Errorf("%s", r.Prompt)
 	}
 }
 

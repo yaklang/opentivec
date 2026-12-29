@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const { visit, direct } = document.currentScript.dataset;
+  const { visit, direct, marker, curl } = document.currentScript.dataset;
   const RECORD_SECONDS = 10;
   const $ = (id) => document.getElementById(id);
   const attempt = async (fn, fallback) => {
@@ -284,6 +284,36 @@
         : [el("p", "", "没有。浏览器、协议和网络的说法一致。")]));
   }
 
+  function renderDossier(entries) {
+    const command = `${curl} ${location.origin}/with/${marker}`;
+    const copy = el("button", "", "复制命令");
+    copy.type = "button";
+    copy.onclick = async () => {
+      const copied = await navigator.clipboard.writeText(command).then(() => true, () => false);
+      copy.textContent = copied ? "已复制" : "浏览器不允许复制";
+    };
+    return el("section", "dossier",
+      el("h2", "", "你的档案"),
+      ...entries.map((e) => el("div", "row", el("div", LEVELS[e.level] || "", e.level), el("div", "", el("b", "", e.title + (e.at ? `，${new Date(e.at).toLocaleTimeString()}` : "")), el("div", "soft", e.text)))),
+      el("h3", "", "换台机器试试"),
+      el("p", "soft", "这条命令带着只发给你的标记。在任何一台机器上运行，换 IP、不用浏览器也行，几秒后上面会多出那次访问。"),
+      el("p", "command", el("code", "mono", command), copy));
+  }
+
+  const LEVELS = { 确定: "sure", 可能: "maybe" };
+  const drawDossier = (entries) => draw(0, entries, () => renderDossier(entries));
+
+  // Visits that come after this one can belong to it as well.
+  async function watchDossier() {
+    for (let i = 0; i < 200; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      if (document.hidden) continue;
+      const answer = await attempt(() => fetch(`/dossier/${visit}`));
+      if (answer?.status === 404) return;
+      if (answer?.ok) drawDossier(await answer.json());
+    }
+  }
+
   const drawn = [];
   let prompt = "";
 
@@ -301,8 +331,9 @@
     $("headline").textContent = report.headline;
     $("conclusion").textContent = report.conclusion;
     $("identity").replaceChildren(...report.identity.map(renderBlock));
-    draw(0, report.findings, () => renderFindings(report.findings));
-    draw(1, report.features, () => {
+    drawDossier(report.dossier);
+    draw(1, report.findings, () => renderFindings(report.findings));
+    draw(2, report.features, () => {
       renderPrint(report);
       return renderFeatures(report.features);
     });
@@ -312,7 +343,7 @@
     };
     report.sections.forEach((s, i) => {
       const inputs = [s, i === 2 && stopped, i === 3 && [report.scores, report.vector]];
-      draw(i + 2, inputs, () => el("section", "", el("h2", "", s.title), ...s.blocks.map(renderBlock), ...(extras[i]?.() || [])));
+      draw(i + 3, inputs, () => el("section", "", el("h2", "", s.title), ...s.blocks.map(renderBlock), ...(extras[i]?.() || [])));
     });
     prompt = report.prompt;
   }
@@ -346,6 +377,7 @@
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
     status("记录完毕", true);
+    await watchDossier();
   }
 
   $("copy").onclick = async (e) => {

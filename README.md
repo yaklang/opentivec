@@ -307,6 +307,18 @@ go run ./cmd/otv-link --log requests.jsonl --format jsonl --markers m.json # lin
 
 Every result states its reasons, and for rare values how many sources have them. There are no probabilities, because no labelled data exists to calibrate them. Neither result means "one person": a crew, or a class with the same script, looks alike. Do not ban or merge identities on it. Rarity needs logs with at least 200 sources, and paths and payloads of public tools should be listed with `--public`. Values that look like passwords or tokens are left out where they can be recognised, but reports quote the logs, so protect them like the logs.
 
+## Visitor Dossier (`dossier`)
+
+`dossier.Open` arranges what is known about one visitor on one page: the visits that are certainly theirs, the visitors who may be related, and the reason for each relation. It is plain data in and out and does not need the engine.
+
+| Level | Meaning |
+| --- | --- |
+| Certain (`Dossier.Visits`) | The same signed credential. An identity recovered by its fingerprint does not count. |
+| `possible` | Evidence that points at this visitor, such as `Engine.LinkMachine`, a recovered identity, or a marker brought back (`dossier.Ties` converts the results of `link`). |
+| `common` | Something shared that others can share as well. |
+
+Only direct relations are listed. If A may be B and B may be C, that says nothing about A and C, and identities are never merged. `examples/visitor-report` shows a dossier, including a `curl` command that links another machine to the page.
+
 ## Testing
 
 ```bash
