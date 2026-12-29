@@ -124,6 +124,90 @@ func TestTwinCredentialFollowsReplacementBan(t *testing.T) {
 	}
 }
 
+func TestTwinSplitInheritsLongerOriginalBan(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	eng := newHardeningEngine(t, memory.New(), &now, nil)
+	_, twin, originalID := twinCredentials(t, eng, &now)
+	ctx := context.Background()
+
+	firstRec := httptest.NewRecorder()
+	first, err := eng.Evaluate(firstRec, hardeningRequest("", twin))
+	if err != nil || !first.Allowed || !first.TwinSplit {
+		t.Fatalf("first split: dec=%+v err=%v", first, err)
+	}
+	replacementCookie := deviceCookie(firstRec)
+	if replacementCookie == nil {
+		t.Fatal("expected replacement cookie after twin split")
+	}
+
+	// Give the replacement a shorter ban, then give the original a longer ban.
+	if _, err := eng.BanIdentifiers(ctx, opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(first.DeviceID)}, false, false, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.BanIdentifiers(ctx, opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(originalID)}, false, false, 5*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	// Triggering split again while the shorter ban is active must still inherit the longer ban.
+	now = now.Add(10 * time.Minute)
+	if dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", twin)); err != nil || dec.Allowed || !dec.TwinSplit {
+		t.Fatalf("second split: dec=%+v err=%v", dec, err)
+	}
+
+	// After the replacement's 1h ban expires, the inherited 5h device ban must still hold
+	// even from a different IP address.
+	now = now.Add(time.Hour)
+	req := hardeningRequest("", replacementCookie)
+	req.RemoteAddr = "198.51.100.20:1234"
+	if dec, err := eng.Evaluate(httptest.NewRecorder(), req); err != nil || dec.Allowed {
+		t.Fatalf("replacement after short ban expired: dec=%+v err=%v", dec, err)
+	}
+
+	// Once the original 5h ban expires, the replacement is allowed again.
+	now = now.Add(4 * time.Hour)
+	req = hardeningRequest("", replacementCookie)
+	req.RemoteAddr = "198.51.100.20:1234"
+	if dec, err := eng.Evaluate(httptest.NewRecorder(), req); err != nil || !dec.Allowed {
+		t.Fatalf("replacement after longer ban expired: dec=%+v err=%v", dec, err)
+	}
+
+	// A short tenant-scoped ban on the replacement must not skip inheriting a longer site-scoped ban.
+	tenantNow := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	tenantEng, err := opentivec.NewEngine(opentivec.Config{
+		Secret:          "hardening-secret",
+		Store:           memory.New(),
+		SubjectResolver: func(r *http.Request) string { return r.Header.Get("X-Verified-User") },
+		TenantResolver:  func(r *http.Request) string { return "acme" },
+		Now:             func() time.Time { return tenantNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tenantTwin, tenantOrigID := twinCredentials(t, tenantEng, &tenantNow)
+	tRec := httptest.NewRecorder()
+	tFirst, err := tenantEng.Evaluate(tRec, hardeningRequest("", tenantTwin))
+	if err != nil || !tFirst.TwinSplit {
+		t.Fatalf("tenant first split: dec=%+v err=%v", tFirst, err)
+	}
+	tReplCookie := deviceCookie(tRec)
+	if _, err := tenantEng.BanIdentifiers(ctx, opentivec.Ban{Host: hardeningHost, Tenant: "acme", TenantScope: true}, []opentivec.Identifier{deviceRef(tFirst.DeviceID)}, false, false, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tenantEng.BanIdentifiers(ctx, opentivec.Ban{Host: hardeningHost, Tenant: "acme"}, []opentivec.Identifier{deviceRef(tenantOrigID)}, false, false, 5*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	tenantNow = tenantNow.Add(10 * time.Minute)
+	if dec, err := tenantEng.Evaluate(httptest.NewRecorder(), hardeningRequest("", tenantTwin)); err != nil || dec.Allowed || !dec.TwinSplit {
+		t.Fatalf("tenant second split: dec=%+v err=%v", dec, err)
+	}
+	tenantNow = tenantNow.Add(time.Hour)
+	tReq := hardeningRequest("", tReplCookie)
+	tReq.RemoteAddr = "198.51.100.20:1234"
+	if dec, err := tenantEng.Evaluate(httptest.NewRecorder(), tReq); err != nil || dec.Allowed {
+		t.Fatalf("tenant replacement after short tenant ban expired: dec=%+v err=%v", dec, err)
+	}
+}
+
 // twinCheckStore fails CheckTwin while failing is set.
 type twinCheckStore struct {
 	opentivec.Store

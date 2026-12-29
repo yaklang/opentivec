@@ -1333,12 +1333,7 @@ func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldClaims Dev
 	nextID := e.twinDeviceID(oldClaims)
 	from := e.deviceIdentifier(oldClaims.DeviceID)
 	to := e.deviceIdentifier(nextID)
-	// InheritBan would displace a ban the replacement already has.
-	hits, _, err := e.store.LookupBans(ctx, r.Host, e.tenant(r), []Identifier{to}, now)
-	if err == nil && len(hits) == 0 {
-		err = e.store.InheritBan(ctx, r.Host, e.tenant(r), from, to, now)
-	}
-	if err != nil {
+	if err := e.store.InheritBan(ctx, r.Host, e.tenant(r), from, to, now); err != nil {
 		// An unbanned replacement would let a banned twin escape; keep the old credential.
 		return "", DeviceTokenClaims{}
 	}
