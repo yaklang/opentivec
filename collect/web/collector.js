@@ -808,7 +808,7 @@
 
       try {
         for (const address of await webrtcAddresses()) {
-          await post({ type: "webrtc", data: { address } });
+          await post({ type: "webrtc", data: features ? { address, f: features } : { address } });
         }
       } catch (_) {}
 

@@ -204,6 +204,20 @@ otv.STUNServer = "example.com:3478"
 
 The engine compares networks (/24 for IPv4, /48 for IPv6), and only global unicast addresses of the same IP version that are not private, carrier-grade NAT or in `Config.SharedCIDRs`. Behind a reverse proxy or CDN, set `Config.ClientIPResolver`, or its own address is compared and visitors seem to use a proxy. Set `STUNServer` before `Mount`. Split-tunnel VPNs and carriers with several egress networks cause a mismatch too, so this signal does not veto trust. The address comes from the browser, which can send any value: treat it as a hint and never ban the `webrtc_ip` in the signal detail, or a visitor can get someone else banned. It reveals the visitor's address behind such a proxy to you; check your privacy obligations before enabling it.
 
+The same STUN server helps to notice a visitor who switches browsers. Each browser gets its own device identity, because two browser engines on one computer share few fingerprint features. `Engine.LinkMachine` looks for another identity that reported the same STUN address (/64 for IPv6) within seven days, with the same platform, time zone, screen size, available screen area, pixel ratio and touch points. Zooming a page or moving the window to another monitor changes some of these and hides the match. Both have to report `sr` (`navigator.vendor` and `productSub`), and if it is equal, the usual fingerprint comparison has to match too, or two people with the same browser would be joined. This also works when only one of the browsers uses a web proxy. The handler calls it for every STUN report when the Store implements `MachineStore`, as `store/memory` and `store/redis` do, and passes a match to `SignalHandler` as `possible_same_machine` with the other identity in `Detail["device_id"]`:
+
+```go
+SignalHandler: func(ctx context.Context, r *http.Request, s opentivec.Signal) {
+	if s.Name == opentivec.SignalPossibleSameMachine {
+		log.Printf("%s and %s may be one machine", s.DeviceID, s.Detail["device_id"])
+		return // not an anomaly
+	}
+	// ...
+}
+```
+
+It never merges identities, spreads bans, changes trust or risk, or appears in `Decision.Signals`. Two equal computers behind one router look the same, and a visitor can forge both address and features. Do not ban on it, and do not show visitors the result unless you check that your STUN server really saw their address: others could use it to find out who visited. Shared, private, busy and carrier-grade NAT addresses are skipped, and so are addresses with 64 or more identities. An account that signs in from both browsers is the reliable link.
+
 `ListenPacket("udp", ":3478")` listens on every interface, and `ServeSTUN` answers anyone. Like every UDP service it can be made to answer a forged sender, but it sends one packet of at most 44 bytes per request of at least 20, so it hardly amplifies. Rate-limit the port in your firewall if that matters to you.
 
 To register custom browser probes before loading `/otv/collector.js`, assign sync or async functions to `window.__otv_probes` (each return value is SHA-256 hashed to 8 hex chars and isolated in `try/catch`):

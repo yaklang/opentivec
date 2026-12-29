@@ -176,6 +176,9 @@ func TestParseWebRTCReport(t *testing.T) {
 	if rep, code, err := parse("::ffff:198.51.100.7"); err != nil || code != http.StatusNoContent || rep.Type != ReportTypeWebRTC || rep.Address != "198.51.100.7" {
 		t.Fatalf("rep=%+v code=%d err=%v", rep, code, err)
 	}
+	if rep, _, err := parse(`198.51.100.7","f":"sc:0a1b2c3d,zz:0a1b2c3d`); err != nil || len(rep.Features) != 1 || rep.Features["sc"] == "" {
+		t.Fatalf("features: rep=%+v err=%v", rep, err)
+	}
 	for _, address := range []string{"", "abc.local", "fe80::1%eth0", "198.51.100.7:80"} {
 		if _, code, err := parse(address); err == nil || code != http.StatusBadRequest {
 			t.Errorf("%q: code=%d err=%v", address, code, err)

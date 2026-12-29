@@ -15,10 +15,29 @@ The `collect` package SHALL provide pure functions to extract normalized server-
 - **WHEN** `ParseReport` processes a valid JSON `finger` or `abnormal` report using a `fingerprint.Profile` and scope string
 - **THEN** it returns structured scoped `Features` with `RestoreToken` or a validated signal name and detail map without accessing storage
 
-#### Scenario: WebRTC report carries only an address
+#### Scenario: WebRTC report carries an address and features
 
 - **WHEN** `ParseReport` processes a JSON `webrtc` report
-- **THEN** it returns the normalized IP address, or HTTP 400 when the value is not a plain IP address, and leaves the comparison with the client IP to `Engine.ReportWebRTCAddress`
+- **THEN** it returns the normalized IP address and the scoped `Features`, if any, or HTTP 400 when the address is not a plain IP address, and leaves the comparisons to `Engine.ReportWebRTCAddress` and `Engine.LinkMachine`
+
+### Requirement: Different browsers on one machine are linked by a hint only
+
+`Engine.LinkMachine` SHALL return another device identity, and send `possible_same_machine` to `SignalHandler`, when that identity reported the same STUN address (/64 for IPv6) within seven days and `fingerprint.SameMachine` accepts both. `SameMachine` requires equal `pf`, `tz`, `sc`, `sa`, `pr` and `tp`, a readable `sr` on both sides, and a matching fingerprint when `sr` is equal. The comparison uses what each identity last reported from that address. `LinkMachine` MUST NOT merge identities, spread bans, or change stored fingerprints, churn, recovery, trust, risk or `Decision.Signals`. Shared, private, busy and carrier-grade NAT addresses MUST be skipped.
+
+#### Scenario: Second browser behind another web exit
+
+- **WHEN** Chrome and Safari on one laptop report the same STUN address, platform, time zone, screen, pixel ratio and touch points
+- **THEN** the later one is linked to the earlier identity and keeps its own
+
+#### Scenario: Same browser on two machines
+
+- **WHEN** both identities name the same browser vendor and their fingerprints do not match
+- **THEN** there is no link
+
+#### Scenario: Several machines fit
+
+- **WHEN** the identities that fit the visitor cannot all be one machine, or 64 or more identities used the address
+- **THEN** there is no link
 
 ### Requirement: Features that many genuine browsers lack do not count against a visitor
 

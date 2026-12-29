@@ -69,6 +69,7 @@ const (
 var (
 	_ opentivec.Store                 = (*Store)(nil)
 	_ opentivec.DeviceRiskStore       = (*Store)(nil)
+	_ opentivec.MachineStore          = (*Store)(nil)
 	_ opentivec.IdentityBaselineStore = (*Store)(nil)
 )
 
@@ -2089,6 +2090,72 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 		}
 	}
 	return match, nil
+}
+
+// recordMachineScript keeps a hash of device ID -> "milliseconds|features as JSON" and returns the
+// entries it keeps. One script does it all, or concurrent calls would drop each other's entries.
+var recordMachineScript = goredis.NewScript(`
+local id, now, features, retention, max = ARGV[1], tonumber(ARGV[2]), ARGV[3], tonumber(ARGV[4]), tonumber(ARGV[5])
+local function seen_at(value) return tonumber(string.match(value, '^(%d+)|') or 0) end
+local current = redis.call('HGET', KEYS[1], id)
+if current and seen_at(current) > now then return {} end
+redis.call('HSET', KEYS[1], id, ARGV[2] .. '|' .. features)
+redis.call('PEXPIRE', KEYS[1], retention)
+local all, live = redis.call('HGETALL', KEYS[1]), {}
+for i = 1, #all, 2 do
+  local at = seen_at(all[i + 1])
+  if now - at >= retention then
+    redis.call('HDEL', KEYS[1], all[i])
+  else
+    live[#live + 1] = {id = all[i], at = at, value = all[i + 1]}
+  end
+end
+table.sort(live, function(a, b)
+  if a.at ~= b.at then return a.at > b.at end
+  return a.id < b.id
+end)
+local out = {}
+for i, entry in ipairs(live) do
+  if i > max then
+    redis.call('HDEL', KEYS[1], entry.id)
+  else
+    out[#out + 1] = entry.id
+    out[#out + 1] = entry.value
+  end
+end
+return out
+`)
+
+// RecordMachine implements opentivec.MachineStore.
+func (s *Store) RecordMachine(ctx context.Context, owner, network string, m opentivec.MachineSighting) ([]opentivec.MachineSighting, error) {
+	if s.client == nil {
+		return nil, opentivec.ErrStoreUnavailable
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	features, err := json.Marshal(m.Features)
+	if err != nil {
+		return nil, err
+	}
+	kept, err := recordMachineScript.Run(ctx, s.client, []string{s.prefix + "machine:" + s.tag(owner+":"+network)},
+		m.DeviceID, m.SeenAt.UnixMilli(), features, opentivec.MachineRetention.Milliseconds(), opentivec.MaxMachineSightings).StringSlice()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]opentivec.MachineSighting, 0, len(kept)/2)
+	for pair := range slices.Chunk(kept, 2) {
+		at, raw, _ := strings.Cut(pair[1], "|")
+		ms, err := strconv.ParseInt(at, 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		sighting := opentivec.MachineSighting{DeviceID: pair[0], SeenAt: time.UnixMilli(ms)}
+		if err := json.Unmarshal([]byte(raw), &sighting.Features); err != nil {
+			return nil, err
+		}
+		out = append(out, sighting)
+	}
+	return out, nil
 }
 
 // Each device has a bounded hash of token -> sequence|issued|expires|conflict.

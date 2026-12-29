@@ -138,7 +138,14 @@ func ParseReport(
 		if err != nil || addr.Zone() != "" {
 			return Report{}, http.StatusBadRequest, errors.New("collect: invalid WebRTC address")
 		}
-		return Report{Type: ReportTypeWebRTC, Address: addr.Unmap().String()}, http.StatusNoContent, nil
+		if profile == nil {
+			profile = fingerprint.DefaultBrowserProfile()
+		}
+		return Report{
+			Type:     ReportTypeWebRTC,
+			Address:  addr.Unmap().String(),
+			Features: profile.Parse(payload.Data["f"], scope),
+		}, http.StatusNoContent, nil
 
 	default:
 		return Report{}, http.StatusBadRequest, errors.New("collect: unknown report type")

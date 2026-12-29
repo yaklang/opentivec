@@ -100,6 +100,33 @@ type ProbationFingerprintStore interface {
 	) (churn int, probation bool, err error)
 }
 
+const (
+	// MachineRetention is how long a MachineStore remembers a sighting.
+	MachineRetention = 7 * 24 * time.Hour
+	// MaxMachineSightings is how many sightings a MachineStore keeps per network.
+	MaxMachineSightings = 64
+)
+
+// MachineSighting is what one device identity last reported from a network.
+type MachineSighting struct {
+	DeviceID string
+	Features fingerprint.Features
+	SeenAt   time.Time // in milliseconds
+}
+
+// MachineStore is an optional extension implemented by Stores that remember which device identities
+// shared a network. Engine.LinkMachine needs it. Sightings are apart from the fingerprints of
+// StoreFingerprint, so they never affect churn, recovery or risk.
+type MachineStore interface {
+	// RecordMachine saves s as the sighting of its device on network, in place of an earlier one. It
+	// returns the sightings it keeps there, including s, in any order and without those older than
+	// MachineRetention at s.SeenAt.
+	// Beyond MaxMachineSightings the oldest are dropped, so that many mean that some may be missing.
+	// If the device has a later sighting there, RecordMachine changes nothing and returns none.
+	// Concurrent calls must not drop each other's sightings.
+	RecordMachine(ctx context.Context, owner, network string, s MachineSighting) ([]MachineSighting, error)
+}
+
 // DeviceRisk is the recent risk state a Store remembers for one credential instance.
 type DeviceRisk struct {
 	Signals  []string // browser signals the credential reported within the last 24 hours, sorted

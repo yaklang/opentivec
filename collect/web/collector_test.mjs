@@ -1210,6 +1210,8 @@ test("collector.js reports the STUN address only when a STUN server is configure
   assert.equal(servers.length, 0);
 
   const configured = await runCollector(source.replace("__OTV_STUN_SERVER__", "example.com:3478"), { globals });
-  assert.deepEqual(webrtc(configured), [{ address: "198.51.100.7" }]);
+  const { f } = configured.posts.find((p) => p.body.type === "finger").body.data;
+  assert.ok(f);
+  assert.deepEqual(webrtc(configured), [{ address: "198.51.100.7", f }]);
   assert.deepEqual(servers, ["stun:example.com:3478"]);
 });
