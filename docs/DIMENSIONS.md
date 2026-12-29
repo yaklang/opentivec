@@ -124,7 +124,7 @@
 | Index | Name | Interp | Description |
 | --- | --- | --- | --- |
 | `64` | `has_browser_ctx` | `whitebox` | 1 if browser fingerprint or locale/timezone context is present |
-| `65` | `fp_coverage_ratio` | `whitebox` | Fraction of the 24 default browser fingerprint features present |
+| `65` | `fp_coverage_ratio` | `whitebox` | Fraction of the 24 non-optional browser fingerprint features present |
 | `66` | `fp_stable_coverage` | `whitebox` | Fraction of the 9 weight-3 hardware/system features present |
 | `67` | `fp_missing_graphics` | `whitebox` | Fraction of graphics features (gl, gp, gx, cv) missing when browser context exists |
 | `68` | `fp_missing_audio` | `whitebox` | 1 if audio feature (au) is missing when browser context exists |
@@ -145,7 +145,7 @@
 | Index | Name | Interp | Description |
 | --- | --- | --- | --- |
 | `80` | `antifp_canvas_noise` | `whitebox` | 1 if canvas randomization/noise injection was detected |
-| `81` | `antifp_env_mismatch` | `whitebox` | 1 if JS runtime environment properties contradict each other |
+| `81` | `antifp_env_mismatch` | `whitebox` | 1 if JS runtime environment properties or the JS engine contradict the User-Agent |
 | `82` | `antifp_worker_mismatch` | `whitebox` | 1 if Web Worker properties contradict the main window |
 | `83` | `antifp_proto_tamper` | `whitebox` | 1 if native browser API prototypes appear tampered or proxied |
 | `84` | `antifp_fingerprint_churn` | `whitebox` | Normalized fingerprint churn intensity from signal or churn count |

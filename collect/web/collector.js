@@ -41,6 +41,14 @@
       PLACEHOLDER !== "__OTV_" + "REPORT_ENDPOINT__"
         ? PLACEHOLDER
         : scriptEndpoint || "/otv/report";
+    const STUN_PLACEHOLDER = "__OTV_STUN_SERVER__";
+    const stunServer =
+      STUN_PLACEHOLDER !== "__OTV_" + "STUN_SERVER__"
+        ? STUN_PLACEHOLDER
+        : (document.currentScript &&
+            document.currentScript.dataset &&
+            document.currentScript.dataset.stun) ||
+          "";
 
     const encoder = new TextEncoder();
 
@@ -150,11 +158,68 @@
       };
     }
 
-    // 24 per-feature digests (8 hex chars each) matching fingerprint.Weights:
+    // Starting the GPU for this can take seconds, so a page sends what an earlier page cached and
+    // refreshWebGPU asks at most once a week, after the page's reports.
+    const WEBGPU_KEY = "_otv_g";
+    const WEBGPU_MAX_AGE = 7 * 24 * 3600 * 1000;
+
+    function cachedWebGPU() {
+      try {
+        const [at, value] = JSON.parse(localStorage.getItem(WEBGPU_KEY));
+        return { value: String(value), fresh: Math.abs(Date.now() - at) < WEBGPU_MAX_AGE };
+      } catch (_) {
+        return { value: "", fresh: false };
+      }
+    }
+
+    async function refreshWebGPU() {
+      const old = cachedWebGPU();
+      if (old.fresh || !navigator.gpu) return;
+      // Keeps other pages from asking too. Expires after a minute in case this page closes first.
+      const retryAt = Date.now() - WEBGPU_MAX_AGE + 60000;
+      const claim = JSON.stringify([retryAt, old.value, Math.random()]);
+      localStorage.setItem(WEBGPU_KEY, claim);
+      const value = await webgpuAdapter();
+      // A page that took over, or a server that disabled local copies, has changed the entry since.
+      if (localStorage.getItem(WEBGPU_KEY) === claim) {
+        localStorage.setItem(WEBGPU_KEY, JSON.stringify([Date.now(), value]));
+      }
+    }
+
+    async function webgpuAdapter() {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (!adapter) return "";
+      const info = adapter.info || {};
+      const limits = adapter.limits || {};
+      return [
+        info.vendor,
+        info.architecture,
+        limits.maxTextureDimension2D,
+        limits.maxBufferSize,
+        limits.maxStorageBufferBindingSize,
+        limits.maxComputeWorkgroupStorageSize,
+      ].join("|");
+    }
+
+    // The major version only, so that monthly system updates keep the digest.
+    async function systemVersion() {
+      const data = navigator.userAgentData;
+      if (!data || !data.getHighEntropyValues) return "";
+      const v = await settle(
+        data.getHighEntropyValues(["platformVersion", "architecture", "bitness", "model"])
+      );
+      if (!v) return "";
+      const major = String(v.platformVersion || "").split(".")[0];
+      // Browsers with an overridden User-Agent return the platform alone.
+      if (!major && !v.architecture && !v.model) return "";
+      return [v.platform, major, v.architecture, v.bitness, v.model].join("|");
+    }
+
+    // 26 per-feature digests (8 hex chars each) matching fingerprint.Weights:
     //   weight 3: gl, gp, gx, ft, hc, dm, pf, mp, mc
-    //   weight 2: cv, au, tz, to, it, vo, sr
+    //   weight 2: cv, au, tz, to, it, vo, sr, wg, sv
     //   weight 1: sc, sa, cd, pr, tp, pt, lg, sq
-    async function featureDigests(canvas, audio, details) {
+    async function featureDigests(canvas, audio, details, system) {
       details = details || {};
 
       const probes = {
@@ -206,6 +271,8 @@
                 .join(",")
             : "",
         sr: () => `${navigator.vendor}|${navigator.productSub}`,
+        wg: () => cachedWebGPU().value,
+        sv: () => system,
         sc: () => `${screen.width}x${screen.height}`,
         sa: () => `${screen.availWidth}x${screen.availHeight}`,
         cd: () => screen.colorDepth,
@@ -367,6 +434,162 @@
       });
     }
 
+    // Compares the JavaScript engine with the browser that the User-Agent claims. Returns the
+    // contradiction, or null when there is none or the engine cannot be told for sure.
+    function engineMismatch() {
+      const ua = navigator.userAgent || "";
+      const chromium = (/(?:Chrome|Chromium)\/(\d+)/.exec(ua) || [])[1];
+      const firefox = (/ Firefox\/(\d+)/.exec(ua) || [])[1];
+      const safari = /Macintosh|iPhone|iPad/.test(ua) && /Version\/[\d.]+.* Safari\//.test(ua);
+      if (/Edge\/|Trident\//.test(ua) || !(chromium || firefox || safari)) return null;
+
+      // Only V8 prints native functions on one line and starts stack frames with "at".
+      const oneLine = !Function.prototype.toString.call(Math.max).includes("\n");
+      const stack = String(new Error("x").stack || "");
+      const atFrames = /\n\s+at /.test(stack);
+      if (oneLine !== atFrames) return null; // the page may have changed the stack format
+      const claim = chromium ? "chromium" : firefox ? "firefox" : "safari";
+      if (oneLine !== Boolean(chromium)) return { claim, engine: oneLine ? "v8" : "other" };
+
+      // Language features cannot be switched off, so a release that shipped one always has it.
+      // Pages may replace whole built-ins, as zone.js does with Promise, and those prove nothing.
+      const isNative = (fn) => Function.prototype.toString.call(fn).includes("[native code]");
+      const shipped = [
+        ["Array.prototype.toSorted", Array, () => Array.prototype.toSorted, 110, 115],
+        ["Object.groupBy", Object, () => Object.groupBy, 117, 119],
+        ["Set.prototype.union", Set, () => Set.prototype.union, 122, 127],
+        ["RegExp.escape", RegExp, () => RegExp.escape, 136, 134],
+      ];
+      for (const [name, owner, read, inChromium, inFirefox] of shipped) {
+        const since = chromium ? inChromium : firefox ? inFirefox : Infinity;
+        if (Number(chromium || firefox) >= since && isNative(owner) && typeof read() !== "function") {
+          return { claim: `${claim} ${chromium || firefox}`, missing: name };
+        }
+      }
+      return null;
+    }
+
+    // Watches for pointer and key input that hands do not produce, and calls report once with counts.
+    // Positions and keys stay in this function. Touch input and events made by scripts are ignored.
+    function watchInput(report) {
+      const WINDOW = 13;
+      const LIMIT_MS = 10000; // evidence further apart than this does not add up
+      let points = []; // the latest mouse positions and their times
+      let uniform = 0; // stretches of straight movement in equal steps
+      let moves = 0; // since the last click
+      let click = null;
+      let jumps = 0; // clicks in a row at a new place without moving there
+      let instant = 0; // key presses in a row that lasted at most 2 ms
+      let lastAt = 0; // time of the latest evidence
+      let reported = false;
+      const down = new Map();
+
+      const evidence = (e) => {
+        if (e.timeStamp - lastAt > LIMIT_MS) jumps = uniform = instant = 0;
+        lastAt = e.timeStamp;
+      };
+
+      const check = () => {
+        if (reported) return;
+        // Barcode scanners type instantly too, so keys only add to other evidence.
+        if (jumps >= 3 || uniform >= 2 || (instant >= 8 && jumps + uniform >= 2)) {
+          reported = true;
+          report({
+            clicks_without_movement: String(jumps),
+            uniform_movements: String(uniform),
+            instant_keys: String(instant),
+          });
+        }
+      };
+
+      const isUniform = () => {
+        const steps = WINDOW - 1;
+        const [x, y, startedAt] = points[0];
+        if (points[steps][2] - startedAt > LIMIT_MS) return false;
+        const dx = (points[steps][0] - x) / steps;
+        const dy = (points[steps][1] - y) / steps;
+        // Keyboard-driven pointers move uniformly along the axes and diagonals.
+        const slant = Math.min(Math.abs(dx), Math.abs(dy), Math.abs(Math.abs(dx) - Math.abs(dy)));
+        return (
+          Math.hypot(dx, dy) >= 8 &&
+          slant >= 1 &&
+          points.every(([px, py], i) => Math.abs(px - x - dx * i) <= 1 && Math.abs(py - y - dy * i) <= 1)
+        );
+      };
+
+      const watch = (type, fn) =>
+        listen(window, type, (e) => !reported && e.isTrusted && fn(e), { passive: true, capture: true });
+
+      watch("pointermove", (e) => {
+        if (e.pointerType !== "mouse") return;
+        const last = points[points.length - 1];
+        // Browsers repeat the position after layout changes.
+        if (last && last[0] === e.clientX && last[1] === e.clientY) return;
+        moves++;
+        points.push([e.clientX, e.clientY, e.timeStamp]);
+        if (points.length > WINDOW) points.shift();
+        if (points.length === WINDOW && isUniform()) {
+          evidence(e);
+          uniform++;
+          points = [];
+          check();
+        }
+      });
+      watch("pointerdown", (e) => {
+        if (e.pointerType !== "mouse") return;
+        if (moves <= 1 && click && Math.hypot(e.clientX - click[0], e.clientY - click[1]) > 30) {
+          evidence(e);
+          jumps++;
+        } else {
+          jumps = 0;
+        }
+        click = [e.clientX, e.clientY];
+        moves = 0;
+        check();
+      });
+      watch("keydown", (e) => {
+        if (!e.repeat && !e.isComposing && e.code && e.key && e.key.length === 1) down.set(e.code, e.timeStamp);
+      });
+      watch("keyup", (e) => {
+        if (!down.has(e.code)) return;
+        const held = e.timeStamp - down.get(e.code);
+        down.delete(e.code);
+        // Exactly 0 comes from a coarse clock.
+        if (held > 0 && held <= 2) {
+          evidence(e);
+          instant++;
+        } else {
+          instant = 0;
+        }
+        check();
+      });
+    }
+
+    // Asks the STUN server for the public addresses of this browser's UDP traffic.
+    async function webrtcAddresses() {
+      if (!stunServer || typeof RTCPeerConnection !== "function") return [];
+      const found = new Set();
+      const peer = new RTCPeerConnection({ iceServers: [{ urls: `stun:${stunServer}` }] });
+      try {
+        peer.createDataChannel("");
+        await settle(
+          new Promise((resolve, reject) => {
+            peer.onicecandidate = guard(({ candidate }) => {
+              if (!candidate) resolve();
+              else if (candidate.type === "srflx" && candidate.address) found.add(candidate.address);
+            });
+            peer
+              .createOffer()
+              .then((offer) => peer.setLocalDescription(offer))
+              .catch(reject);
+          })
+        );
+      } finally {
+        peer.close();
+      }
+      return [...found];
+    }
+
     // Anti-fingerprint anomaly signals (advisory only):
     //   canvas_noise: two identical canvas draws produce different digests
     //   env_mismatch: User-Agent contradicts navigator.platform or touch capability
@@ -375,6 +598,8 @@
     //   webdriver: navigator.webdriver is explicitly true
     //   chrome_inconsistent: desktop Chrome UA without window.chrome
     //   gpu_os_mismatch: WebGL renderer contradicts OS claimed by UA/platform
+    //   engine_mismatch: the JavaScript engine is not the browser or version that the UA claims
+    // watchInput reports robotic_input. The server derives webrtc_mismatch from webrtcAddresses.
     async function antiFingerprintSignals(renderer) {
       const signals = [];
       const workerPromise = workerMismatch().catch(() => false);
@@ -418,6 +643,10 @@
             signals.push("gpu_os_mismatch");
           }
         }
+      } catch (_) {}
+      try {
+        const contradiction = engineMismatch();
+        if (contradiction) signals.push({ action: "engine_mismatch", ...contradiction });
       } catch (_) {}
       try {
         if (await workerPromise) signals.push("worker_mismatch");
@@ -534,11 +763,15 @@
       }
     }
 
+    let ready;
+    const credential = new Promise((resolve) => (ready = resolve));
+
     async function collect() {
-      const [canvas, audio, restore] = await Promise.all([
+      const [canvas, audio, restore, system] = await Promise.all([
         canvasFingerprint().catch(() => ""),
         audioFingerprint().catch(() => ""),
         readCopy().catch(() => ""),
+        systemVersion().catch(() => ""),
       ]);
 
       let details = {};
@@ -548,7 +781,7 @@
 
       let features = "";
       try {
-        features = await featureDigests(canvas, audio, details);
+        features = await featureDigests(canvas, audio, details, system);
       } catch (_) {}
 
       const data = {};
@@ -556,10 +789,26 @@
       if (restore) data.restore = restore;
 
       const answer = await post({ type: "finger", data });
+      let mayStore = false; // the server allows data in this browser's storage
       try {
         const body = answer && answer.ok ? await answer.json() : null;
         if (body && typeof body.d === "string") {
+          mayStore = body.d !== "";
+          if (!mayStore) {
+            try {
+              localStorage.removeItem(WEBGPU_KEY);
+            } catch (_) {}
+          }
           await writeCopy(body.d);
+        }
+      } catch (_) {}
+
+      // From here on the browser has a device credential that signals can be tied to.
+      ready();
+
+      try {
+        for (const address of await webrtcAddresses()) {
+          await post({ type: "webrtc", data: { address } });
         }
       } catch (_) {}
 
@@ -567,14 +816,24 @@
       try {
         signals = await antiFingerprintSignals(details.renderer);
       } catch (_) {}
-      for (const action of signals) {
-        await post({ type: "abnormal", data: { action } });
+      for (const signal of signals) {
+        const data = typeof signal === "string" ? { action: signal } : signal;
+        await post({ type: "abnormal", data });
       }
+
+      try {
+        if (mayStore) await refreshWebGPU();
+      } catch (_) {}
     }
 
     const run = () => {
       collect().catch(() => {});
     };
+
+    watchInput(async (counts) => {
+      await credential;
+      await post({ type: "abnormal", data: { action: "robotic_input", ...counts } });
+    });
 
     if (document.readyState === "loading") {
       listen(document, "DOMContentLoaded", run, { once: true });

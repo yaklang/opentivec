@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>OpenTIVec 访客识别</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<!-- app.js goes first: it notes what collector.js hashes. -->
+<script src="/app.js" data-visit="{{visit}}" defer></script>
+<script src="/collector.js" data-endpoint="/collect/{{visit}}" data-stun="{{host}}" defer></script>
+</head>
+<body>
+<div class="page">
+  <aside>
+    <div id="print"></div>
+    <p id="ridge" class="soft">每一圈是一项特征，断口由它的摘要决定</p>
+    <div id="previous" hidden></div>
+    <div id="identity"></div>
+    <p class="actions">
+      <button type="button" id="forget">清掉 Cookie 和本地副本再来一次</button>
+      <button type="button" id="copy">复制给 AI 分析</button>
+    </p>
+  </aside>
+  <main>
+    <header>
+      <h1 id="headline">正在认你</h1>
+      <p id="conclusion"></p>
+      <p id="recording" class="soft" role="status"><span id="recording-text">正在读取浏览器</span> <button type="button" id="stop">停止记录</button></p>
+    </header>
+    <noscript><p>这一页需要 JavaScript 才能显示报告。</p></noscript>
+    <div id="report"></div>
+    <footer class="soft">原始值只为显示给你看，存在这个演示程序的内存里，退出就没了。识别只用摘要。没有请求任何第三方服务。停止记录只停操作统计，采集脚本仍会留意机器操作。</footer>
+  </main>
+</div>
+</body>
+</html>

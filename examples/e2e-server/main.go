@@ -14,6 +14,7 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/collect"
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/infer"
 	"github.com/yaklang/opentivec/middleware"
@@ -159,6 +160,12 @@ func main() {
 	}
 
 	otv := middleware.New(engine)
+	if pc, err := net.ListenPacket("udp", addr); err != nil {
+		log.Printf("STUN disabled: %v", err)
+	} else {
+		go func() { log.Printf("STUN stopped: %v", collect.ServeSTUN(pc)) }()
+		otv.STUNServer = addr
+	}
 
 	protected := http.NewServeMux()
 	otv.Mount(protected)

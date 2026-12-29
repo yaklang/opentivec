@@ -6,16 +6,19 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/yaklang/opentivec/fingerprint"
 )
 
 const (
-	// ReportTypeFinger identifies a browser 24-feature fingerprint and token-restore report.
+	// ReportTypeFinger identifies a browser fingerprint and token-restore report.
 	ReportTypeFinger = "finger"
 	// ReportTypeAbnormal identifies a client-side anti-fingerprint anomaly signal report.
 	ReportTypeAbnormal = "abnormal"
+	// ReportTypeWebRTC identifies the public address that a STUN server saw for the browser.
+	ReportTypeWebRTC = "webrtc"
 	// MaxReportBytes is the maximum allowed JSON request body size for browser reports.
 	MaxReportBytes = 16 << 10
 )
@@ -29,6 +32,8 @@ var DefaultAllowedSignals = map[string]bool{
 	"webdriver":           true,
 	"chrome_inconsistent": true,
 	"gpu_os_mismatch":     true,
+	"engine_mismatch":     true,
+	"robotic_input":       true,
 }
 
 // Report represents a validated browser collector report payload.
@@ -39,6 +44,7 @@ type Report struct {
 	RestoreToken string               `json:"restore_token,omitempty"`
 	Action       string               `json:"action,omitempty"`
 	Detail       map[string]string    `json:"detail,omitempty"`
+	Address      string               `json:"address,omitempty"`
 }
 
 type wireReportPayload struct {
@@ -126,6 +132,13 @@ func ParseReport(
 			Action: action,
 			Detail: detail,
 		}, http.StatusNoContent, nil
+
+	case ReportTypeWebRTC:
+		addr, err := netip.ParseAddr(payload.Data["address"])
+		if err != nil || addr.Zone() != "" {
+			return Report{}, http.StatusBadRequest, errors.New("collect: invalid WebRTC address")
+		}
+		return Report{Type: ReportTypeWebRTC, Address: addr.Unmap().String()}, http.StatusNoContent, nil
 
 	default:
 		return Report{}, http.StatusBadRequest, errors.New("collect: unknown report type")

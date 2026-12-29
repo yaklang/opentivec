@@ -165,3 +165,20 @@ func TestParseReportStandalone(t *testing.T) {
 		t.Fatalf("nil body: expected 400 and an error, got %d, err=%v", c, err)
 	}
 }
+
+func TestParseWebRTCReport(t *testing.T) {
+	parse := func(address string) (Report, int, error) {
+		body := strings.NewReader(`{"type":"webrtc","data":{"address":"` + address + `"}}`)
+		r := httptest.NewRequest(http.MethodPost, "https://example.com/otv/report", body)
+		r.Header.Set("Content-Type", "application/json")
+		return ParseReport(r, nil, "s", nil)
+	}
+	if rep, code, err := parse("::ffff:198.51.100.7"); err != nil || code != http.StatusNoContent || rep.Type != ReportTypeWebRTC || rep.Address != "198.51.100.7" {
+		t.Fatalf("rep=%+v code=%d err=%v", rep, code, err)
+	}
+	for _, address := range []string{"", "abc.local", "fe80::1%eth0", "198.51.100.7:80"} {
+		if _, code, err := parse(address); err == nil || code != http.StatusBadRequest {
+			t.Errorf("%q: code=%d err=%v", address, code, err)
+		}
+	}
+}

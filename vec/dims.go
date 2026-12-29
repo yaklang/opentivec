@@ -206,7 +206,7 @@ var allDimSpecs = [Dim128]DimSpec{
 
 	// Tier 2 — Group 2A [64..79]: Browser & identity context (16d whitebox)
 	{Index: 64, Name: "has_browser_ctx", Tier: 2, Group: "2A", Interp: Whitebox, Summary: "1 if browser fingerprint or locale/timezone context is present"},
-	{Index: 65, Name: "fp_coverage_ratio", Tier: 2, Group: "2A", Interp: Whitebox, Summary: "Fraction of the 24 default browser fingerprint features present"},
+	{Index: 65, Name: "fp_coverage_ratio", Tier: 2, Group: "2A", Interp: Whitebox, Summary: "Fraction of the 24 non-optional browser fingerprint features present"},
 	{Index: 66, Name: "fp_stable_coverage", Tier: 2, Group: "2A", Interp: Whitebox, Summary: "Fraction of the 9 weight-3 hardware/system features present"},
 	{Index: 67, Name: "fp_missing_graphics", Tier: 2, Group: "2A", Interp: Whitebox, Summary: "Fraction of graphics features (gl, gp, gx, cv) missing when browser context exists"},
 	{Index: 68, Name: "fp_missing_audio", Tier: 2, Group: "2A", Interp: Whitebox, Summary: "1 if audio feature (au) is missing when browser context exists"},
@@ -224,7 +224,7 @@ var allDimSpecs = [Dim128]DimSpec{
 
 	// Tier 2 — Group 2B [80..95]: Deep Anti-FP & behavior/graph risk primitives (16d whitebox)
 	{Index: 80, Name: "antifp_canvas_noise", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "1 if canvas randomization/noise injection was detected"},
-	{Index: 81, Name: "antifp_env_mismatch", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "1 if JS runtime environment properties contradict each other"},
+	{Index: 81, Name: "antifp_env_mismatch", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "1 if JS runtime environment properties or the JS engine contradict the User-Agent"},
 	{Index: 82, Name: "antifp_worker_mismatch", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "1 if Web Worker properties contradict the main window"},
 	{Index: 83, Name: "antifp_proto_tamper", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "1 if native browser API prototypes appear tampered or proxied"},
 	{Index: 84, Name: "antifp_fingerprint_churn", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "Normalized fingerprint churn intensity from signal or churn count"},

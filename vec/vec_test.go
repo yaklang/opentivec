@@ -2,6 +2,7 @@ package vec
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -458,6 +459,14 @@ func BenchmarkExtract64(b *testing.B) {
 	_ = sink
 }
 
+func TestExtract128FeaturesDoNotAllocate(t *testing.T) {
+	in := Input{Features: makeFullBrowserFeatures()}
+	in.Features["wg"], in.Features["sv"] = "0123456789abcdef", "0123456789abcdef"
+	if n := testing.AllocsPerRun(100, func() { Extract128(in) }); n != 0 {
+		t.Errorf("Extract128 allocates %v times", n)
+	}
+}
+
 func BenchmarkExtract128(b *testing.B) {
 	in := Input{
 		Request:         makeChromeRequest(),
@@ -672,5 +681,40 @@ func TestHeaderOrderObservationKeepsRequestFeatures(t *testing.T) {
 	got := Extract64(Input{Request: r, Observation: collect.ObserveRequest(nil, collect.WithHeaderOrder(order))})
 	if got != want {
 		t.Fatalf("header order in the observation changed request features:\ngot:  %v\nwant: %v", got, want)
+	}
+}
+
+// Saved classifiers depend on the meaning of EVec128 v1, so new features must not shift it.
+func TestOptionalFeaturesKeepVectorLayout(t *testing.T) {
+	full := makeFullBrowserFeatures()
+	without := maps.Clone(full)
+	for code := range fingerprint.Optional {
+		if full[code] == "" {
+			t.Fatalf("test features lack %q", code)
+		}
+		delete(without, code)
+	}
+	a, b := Extract128(Input{Features: full}), Extract128(Input{Features: without})
+	if a != b {
+		t.Error("optional features changed the vector")
+	}
+	if Extract128(Input{Features: fingerprint.Features{"sv": "0123456789abcdef"}}) != Extract128(Input{}) {
+		t.Error("an optional feature alone created a browser context")
+	}
+	in := Input{Signals: []string{"canvas_noise"}}
+	want := Extract128(in)
+	in.Features = fingerprint.Features{"sv": "0123456789abcdef"}
+	if Extract128(in) != want {
+		t.Error("an optional feature changed the vector of a visitor with a signal")
+	}
+	if a[DimFPCoverageRatio] != 1 {
+		t.Errorf("coverage = %v", a[DimFPCoverageRatio])
+	}
+}
+
+func TestEngineAndInputSignals(t *testing.T) {
+	v := Extract128(Input{Signals: []string{"engine_mismatch", "robotic_input"}})
+	if v[DimAntiFPEnvMismatch] != 1 || v[DimAntiFPWebDriver] != 0 {
+		t.Errorf("env_mismatch = %v, webdriver = %v", v[DimAntiFPEnvMismatch], v[DimAntiFPWebDriver])
 	}
 }

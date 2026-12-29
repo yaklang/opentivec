@@ -10,15 +10,20 @@ import (
 	"strings"
 )
 
-// Weights of the default 24 browser features by stability on one machine:
+// Weights of the default 26 browser features by stability on one machine:
 //   - 3: hardware and system (GPU, WebGL params/precision, fonts, CPU, memory, platform, Math, codecs)
-//   - 2: settings or updates (canvas, audio, timezone, timezone offset, Intl, voices, vendor)
+//   - 2: settings or updates (canvas, audio, timezone, timezone offset, Intl, voices, vendor,
+//     WebGPU adapter, system version and device model)
 //   - 1: monitor or window (screen, available area, color depth, pixel ratio, touch, pointer, languages, storage quota)
 var Weights = map[string]int{
 	"gl": 3, "gp": 3, "gx": 3, "ft": 3, "hc": 3, "dm": 3, "pf": 3, "mp": 3, "mc": 3,
-	"cv": 2, "au": 2, "tz": 2, "to": 2, "it": 2, "vo": 2, "sr": 2,
+	"cv": 2, "au": 2, "tz": 2, "to": 2, "it": 2, "vo": 2, "sr": 2, "wg": 2, "sv": 2,
 	"sc": 1, "sa": 1, "cd": 1, "pr": 1, "tp": 1, "pt": 1, "lg": 1, "sq": 1,
 }
+
+// Optional holds the default features that many genuine browsers do not offer. A missing one says
+// nothing about the visitor, so missing-feature rates and EVec128 leave them out.
+var Optional = map[string]bool{"wg": true, "sv": true}
 
 const (
 	// SameThreshold is the weighted share of equal features for "the same machine".
@@ -48,7 +53,7 @@ type Matcher interface {
 }
 
 // Profile defines a configurable feature set, stability weights, and matching thresholds.
-// Use DefaultBrowserProfile() for the built-in 24-feature web profile, or construct a custom
+// Use DefaultBrowserProfile() for the built-in 26-feature web profile, or construct a custom
 // Profile for mobile apps, mini-programs, or TLS/HTTP2 fingerprints.
 type Profile struct {
 	Weights           map[string]int
@@ -61,7 +66,7 @@ type Profile struct {
 	FeatureHexChars   int
 }
 
-// DefaultBrowserProfile returns a copy of the built-in 24-feature browser fingerprint profile.
+// DefaultBrowserProfile returns a copy of the built-in 26-feature browser fingerprint profile.
 func DefaultBrowserProfile() *Profile {
 	return &Profile{
 		Weights:           maps.Clone(Weights),

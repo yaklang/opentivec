@@ -2,17 +2,17 @@
 
 **OpenTIVec** is a Go library and browser SDK for multi-dimensional visitor entity identification, resilient banning, and shared-network protection.
 
-Instead of relying solely on IP addresses (which break under NAT/CGNAT and are trivial to rotate) or fragile browser cookies (which vanish on clear), OpenTIVec binds **verified accounts, signed device tokens, sessions, IPs, and 24-feature weighted browser fingerprints** into a unified entity graph.
+Instead of relying solely on IP addresses (which break under NAT/CGNAT and are trivial to rotate) or fragile browser cookies (which vanish on clear), OpenTIVec binds **verified accounts, signed device tokens, sessions, IPs, and 26-feature weighted browser fingerprints** into a unified entity graph.
 
 ## Key Capabilities
 
 - **Multi-Dimensional Entity Identification**: Tracks visitors across four identifier tiers ordered by strength (`subject` > `device` > `session` > `ip`).
-- **Weighted 24-Feature Fingerprint Tolerance**: Computes per-feature SHA-256 digests (`gl`, `gp`, `gx`, `ft`, `hc`, `dm`, `pf`, `mp`, `mc`, `cv`, `au`, `tz`, `to`, `it`, `vo`, `sr`, `sc`, `sa`, `cd`, `pr`, `tp`, `pt`, `lg`, `sq`) with stability weights (`3` hardware, `2` environment/settings, `1` display/window). A `0.82` similarity threshold tolerates external monitors, DPI scaling, and language changes while distinguishing different hardware.
+- **Weighted 26-Feature Fingerprint Tolerance**: Computes per-feature SHA-256 digests (`gl`, `gp`, `gx`, `ft`, `hc`, `dm`, `pf`, `mp`, `mc`, `cv`, `au`, `tz`, `to`, `it`, `vo`, `sr`, `wg`, `sv`, `sc`, `sa`, `cd`, `pr`, `tp`, `pt`, `lg`, `sq`) with stability weights (`3` hardware, `2` environment/settings, `1` display/window). A `0.82` similarity threshold tolerates external monitors, DPI scaling, and language changes while distinguishing different hardware.
 - **Multi-Storage Device Persistence**: Issues HMAC-SHA256 signed `HttpOnly` device cookies (`otv_device`) backed by `localStorage` (`_otv_k`) and `IndexedDB` (`_otv_s`) copies so cleared cookies are restored seamlessly.
 - **Twin-Device Splitting**: Handles identical OS/VM images on the same network safely. If a twin recovers a banned device's ID and the original browser later reappears with its older token, OpenTIVec splits the twin into a fresh device ID that still inherits the remaining ban TTL—preventing both false merges and replay-based ban evasion.
 - **Busy-Egress & Shared-Network Protection**: Automatically detects shared networks (CGNAT, RFC1918, configured CIDRs, and busy egress IPs hosting multiple established devices). Protects established benign devices behind shared NAT while still constraining new/unverified identities.
 - **Co-Occurrence Ban Spreading**: Links co-occurring identifiers (e.g., device ↔ account, device ↔ non-shared IP) so banning an entity automatically covers its associated identifiers, with automatic half-TTL scaling for IPs paired with stronger identifiers.
-- **Multi-Layer Anti-Fingerprint & Behavioral Risk Signals**: Advisory detection across browser, HTTP, TLS, and timing layers—`canvas_noise`, `env_mismatch`, `worker_mismatch` (Web Worker cross-thread drift), `proto_tamper` (non-native API hooks), `webdriver` (`navigator.webdriver`), `chrome_inconsistent` (desktop Chrome UA without `window.chrome`), `gpu_os_mismatch` (WebGL renderer vs. OS contradiction), `header_mismatch` (UA vs. Client Hints/headers), `tls_mismatch` (UA vs. JA4 TLS fingerprint), `bot_cadence` (fixed-period robotic polling), and 24h `fingerprint_churn`—never auto-banning on its own.
+- **Multi-Layer Anti-Fingerprint & Behavioral Risk Signals**: Advisory detection across browser, HTTP, TLS, and timing layers—`canvas_noise`, `env_mismatch`, `worker_mismatch` (Web Worker cross-thread drift), `proto_tamper` (non-native API hooks), `webdriver` (`navigator.webdriver`), `chrome_inconsistent` (desktop Chrome UA without `window.chrome`), `gpu_os_mismatch` (WebGL renderer vs. OS contradiction), `engine_mismatch` (JavaScript engine or version vs. UA), `robotic_input` (pointer and key input that hands do not produce), `webrtc_mismatch` (web traffic and UDP leave through different networks, opt-in), `header_mismatch` (UA vs. Client Hints/headers), `tls_mismatch` (UA vs. JA4 TLS fingerprint), `bot_cadence` (fixed-period robotic polling), and 24h `fingerprint_churn`—never auto-banning on its own.
 - **Training data** uses scoped fingerprint hashes and digested identifiers. Keep free-form reasons and custom identifiers free of personal data. The operational store separately retains the device IDs needed for recovery.
 
 ## Installation
@@ -115,22 +115,24 @@ The Redis store also shares the client stack baselines behind `identity_drift` u
 | Tier | Kind | Role |
 |---|---|---|
 | 1 | `subject` | Verified account ID (strongest; recovered across networks) |
-| 2 | `device` | HMAC-signed `otv_device` cookie + multi-storage copy + 24-feature fingerprint recovery |
+| 2 | `device` | HMAC-signed `otv_device` cookie + multi-storage copy + 26-feature fingerprint recovery |
 | 3 | `session` | Application or page session identifier |
 | 4 | `ip` | Client IP (omitted on shared networks unless busy-egress or linked; half TTL when paired with stronger IDs) |
 
-### 24-Feature Weighted Fingerprint
+### 26-Feature Weighted Fingerprint
 
 | Weight | Features | Purpose |
 |---|---|---|
 | **3** (Hardware / OS) | `gl`, `gp`, `gx`, `ft`, `hc`, `dm`, `pf`, `mp`, `mc` | GPU vendor/renderer, WebGL params & shader precision, fonts, CPU cores, memory, platform, Math quirks, media codecs |
-| **2** (Settings / Runtime) | `cv`, `au`, `tz`, `to`, `it`, `vo`, `sr` | Canvas, OfflineAudioContext, timezone & DST offsets, Intl formatting, speech voices, vendor/productSub |
+| **2** (Settings / Runtime) | `cv`, `au`, `tz`, `to`, `it`, `vo`, `sr`, `wg`, `sv` | Canvas, OfflineAudioContext, timezone & DST offsets, Intl formatting, speech voices, vendor/productSub, WebGPU adapter, system major version & device model |
 | **1** (Display / Window) | `sc`, `sa`, `cd`, `pr`, `tp`, `pt`, `lg`, `sq` | Screen size, available area, color depth, pixel ratio, touch points, pointer media queries, languages, storage quota |
 
 - **Same-machine match**: weighted similarity `>= 0.82`, at least `3` matching weight-3 features, and at least `10` common features.
+- **Optional features**: many genuine browsers lack `wg` and `sv` (`fingerprint.Optional`), so they do not affect the missing-feature rate, and `EVec128` leaves them out to keep saved classifiers valid. Do not reuse these two codes for custom probes. Starting WebGPU can take seconds, so a page sends the adapter that an earlier page cached in `localStorage` (`_otv_g`). After its reports, a page without a cached answer from the last week asks for a new one. The cache is removed when local copies are disabled.
+- **Upgrading from 24 features**: stored fingerprints stay comparable. An engine that loads a matcher trained on the 24-feature profile through `Config.Matcher` keeps that profile and ignores the new features. A learner checkpoint restores with its own profile unless `BaseProfile` says otherwise. `UpdateMatcher` rejects a matcher whose base profile differs from the engine's, so retrain it or set `Config.FingerprintProfile` to a profile without `wg` and `sv`.
 - **Network recovery scope**: `/24` IPv4 (or `/48` IPv6) fingerprint recovery only serves **banned** devices and requires a unique candidate within the 7-day window.
 - **Host-page isolation**: `collect/web/collector.js` wraps every probe and callback in `try/catch`, never mutates host globals or prototypes, and never inserts visible DOM nodes.
-- **Multi-layer advisory signals**: Combines client-side deep probes (`canvas_noise`, `env_mismatch`, `worker_mismatch`, `proto_tamper`, `webdriver`, `chrome_inconsistent`, `gpu_os_mismatch`) with server-side cross-layer checks (`header_mismatch`, `tls_mismatch`, `bot_cadence`, `fingerprint_churn`). Signals surface on `Decision.Signals` and `SignalHandler` without triggering automatic bans. Client-side probes arrive on their own `/otv/report` request, so the engine remembers them per device credential for 24 hours (with fingerprint churn and the stored fingerprint's missing-feature rate) when the Store implements `DeviceRiskStore`, as `store/memory` and `store/redis` do. Later decisions on that credential carry them into `Decision.Signals` and trust vetoes; `canvas_noise`, `env_mismatch`, `worker_mismatch` and `proto_tamper` also feed risk scoring, while `webdriver`, `chrome_inconsistent` and `gpu_os_mismatch` have no risk dimension.
+- **Multi-layer advisory signals**: Combines client-side deep probes (`canvas_noise`, `env_mismatch`, `worker_mismatch`, `proto_tamper`, `webdriver`, `chrome_inconsistent`, `gpu_os_mismatch`, `engine_mismatch`, `robotic_input`) with server-side cross-layer checks (`header_mismatch`, `tls_mismatch`, `bot_cadence`, `fingerprint_churn`). Signals surface on `Decision.Signals` and `SignalHandler` without triggering automatic bans. Client-side probes arrive on their own `/otv/report` request, so the engine remembers them per device credential for 24 hours (with fingerprint churn and the stored fingerprint's missing-feature rate) when the Store implements `DeviceRiskStore`, as `store/memory` and `store/redis` do. Later decisions on that credential carry them into `Decision.Signals` and trust vetoes; `canvas_noise`, `env_mismatch`, `worker_mismatch` and `proto_tamper` also feed risk scoring, while `webdriver`, `chrome_inconsistent`, `gpu_os_mismatch`, `engine_mismatch`, `robotic_input` and `webrtc_mismatch` have no risk dimension.
 
 ### Credential recovery
 
@@ -180,6 +182,26 @@ engine, _ := opentivec.NewEngine(opentivec.Config{
 })
 ```
 
+### Automated input and proxied visitors
+
+`collector.js` watches mouse and keyboard events for input that hands do not produce: three clicks in a row at new places without moving there, or two stretches of straight movement in equal steps. Keys released within 2 ms add to one click and one stretch or two of either, but prove nothing alone, because barcode scanners type like that. Evidence more than ten seconds apart does not add up. It reports `robotic_input` with these counts at most once per page. Positions and keys never leave the page, and touch input and events created by scripts are ignored. Voice control, remote desktops and other tools that move the pointer for a person can look the same. The signal therefore only withholds trust, it does not change the visitor class, and you should not block on it alone.
+
+`webrtc_mismatch` needs a STUN server, because only UDP traffic shows the address that a web-only proxy hides. Run the built-in one and tell the handler its public address:
+
+```go
+pc, err := net.ListenPacket("udp", ":3478")
+if err != nil {
+	log.Fatal(err)
+}
+go func() { log.Printf("STUN stopped: %v", collect.ServeSTUN(pc)) }()
+
+otv.STUNServer = "example.com:3478"
+```
+
+The engine compares networks (/24 for IPv4, /48 for IPv6), and only global unicast addresses of the same IP version that are not private, carrier-grade NAT or in `Config.SharedCIDRs`. Behind a reverse proxy or CDN, set `Config.ClientIPResolver`, or its own address is compared and visitors seem to use a proxy. Set `STUNServer` before `Mount`. Split-tunnel VPNs and carriers with several egress networks cause a mismatch too, so this signal does not veto trust. The address comes from the browser, which can send any value: treat it as a hint and never ban the `webrtc_ip` in the signal detail, or a visitor can get someone else banned. It reveals the visitor's address behind such a proxy to you; check your privacy obligations before enabling it.
+
+`ListenPacket("udp", ":3478")` listens on every interface, and `ServeSTUN` answers anyone. Like every UDP service it can be made to answer a forged sender, but it sends one packet of at most 44 bytes per request of at least 20, so it hardly amplifies. Rate-limit the port in your firewall if that matters to you.
+
 To register custom browser probes before loading `/otv/collector.js`, assign sync or async functions to `window.__otv_probes` (each return value is SHA-256 hashed to 8 hex chars and isolated in `try/catch`):
 
 ```html
@@ -205,7 +227,7 @@ Built on top of the vector representation, `TypeClassifier` categorizes visitors
 | `headless` | Automated browser runtime (e.g., Playwright/Puppeteer/CDP, `webdriver`, missing browser internals) |
 | `script_client` | Non-browser HTTP client or script (e.g., `curl`, Python/Go HTTP libraries, missing JS telemetry) |
 | `scanner` | Automated vulnerability scanner or aggressive reconnaissance traffic |
-| `anti_detect` | Fingerprint-spoofing or anti-detect browser exhibiting cross-layer contradictions (e.g., `proto_tamper`, `worker_mismatch`, `gpu_os_mismatch`, `canvas_noise`) |
+| `anti_detect` | Fingerprint-spoofing or anti-detect browser exhibiting cross-layer contradictions (e.g., `proto_tamper`, `engine_mismatch`, `worker_mismatch`, `gpu_os_mismatch`, `canvas_noise`) |
 
 ## Collection, Read-Only Inference, Offline Training & Online Continuous Learning
 

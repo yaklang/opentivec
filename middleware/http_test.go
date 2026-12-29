@@ -463,3 +463,36 @@ func TestReportHandlerOmitsTokenWhenNoneIssued(t *testing.T) {
 		t.Errorf("local copies disabled: response = %v, want an empty d", resp)
 	}
 }
+
+func TestSTUNServerAndWebRTCReport(t *testing.T) {
+	var signals []string
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret", Store: &testStore{},
+		ClientIPResolver: func(*http.Request) string { return "203.0.113.10" },
+		SignalHandler:    func(_ context.Context, _ *http.Request, s opentivec.Signal) { signals = append(signals, s.Name) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := func(h *Handler) string {
+		w := httptest.NewRecorder()
+		h.ScriptHandler()(w, httptest.NewRequest(http.MethodGet, DefaultScriptPath, nil))
+		return w.Body.String()
+	}
+	h := New(eng)
+	if strings.Contains(script(h), web.STUNServerPlaceholder) {
+		t.Error("placeholder left in the script")
+	}
+	h.STUNServer = `x";alert(1)//`
+	if strings.Contains(script(h), h.STUNServer) {
+		t.Error("STUNServer is not escaped")
+	}
+
+	r := httptest.NewRequest(http.MethodPost, DefaultReportPath, strings.NewReader(`{"type":"webrtc","data":{"address":"198.51.100.7"}}`))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ReportHandler()(w, r)
+	if w.Code != http.StatusNoContent || len(signals) != 1 || signals[0] != opentivec.SignalWebRTCMismatch {
+		t.Errorf("code %d, signals %v", w.Code, signals)
+	}
+}

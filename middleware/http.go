@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"text/template"
 
 	"github.com/yaklang/opentivec"
 	"github.com/yaklang/opentivec/collect"
@@ -39,6 +40,10 @@ type Handler struct {
 	// interpreted per segment as in http.ServeMux patterns; write a literal % as %25.
 	ScriptPath string
 	ReportPath string
+	// STUNServer is the "host:port" of a STUN server, such as one run by collect.ServeSTUN. When set,
+	// the browser asks it for its public address and a web proxy that leaves out UDP shows up as
+	// webrtc_mismatch. Empty by default: it reveals the visitor's address behind such a proxy to you.
+	STUNServer string
 	OnBlock    func(w http.ResponseWriter, r *http.Request, d opentivec.Decision)
 	// OnError observes errors returned by Engine.Evaluate, such as a store timeout.
 	OnError func(r *http.Request, err error)
@@ -97,6 +102,7 @@ func (h *Handler) Middleware(next http.Handler) http.Handler {
 // ScriptHandler serves the embedded collector.js with the configured ReportPath substituted.
 func (h *Handler) ScriptHandler() http.HandlerFunc {
 	body := bytes.ReplaceAll(collectweb.CollectorJS, []byte(collectweb.ReportEndpointPlaceholder), []byte(muxPattern(h.reportPath())))
+	body = bytes.ReplaceAll(body, []byte(collectweb.STUNServerPlaceholder), []byte(template.JSEscapeString(h.STUNServer)))
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -116,6 +122,7 @@ func (h *Handler) ScriptHandler() http.HandlerFunc {
 //   - type "finger": ensures device identity, records fingerprint features, returns {"d": token},
 //     {"d": ""} when local copies are disabled, or {} when no token was issued
 //   - type "abnormal": validates and dispatches anti-fingerprint signal, returns 204
+//   - type "webrtc": compares the browser's STUN address with its web address, returns 204
 func (h *Handler) ReportHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		rep, status, err := collect.ParseReport(
@@ -154,6 +161,10 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			w.WriteHeader(http.StatusNoContent)
+
+		case collect.ReportTypeWebRTC:
+			h.Engine.ReportWebRTCAddress(r.Context(), r, rep.Address)
 			w.WriteHeader(http.StatusNoContent)
 
 		default:
