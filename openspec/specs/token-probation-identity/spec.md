@@ -29,6 +29,17 @@ The system SHALL encode a unique credential instance identifier (`TokenID`), an 
 
 - **WHEN** a parent domain token whose device has no fingerprint under the site's owner arrives with a fingerprint that recovers a flagged device of that site
 - **THEN** the site issues the recovered identity in a host-only cookie and leaves the parent domain cookie unchanged
+- **AND** the recovered identity takes over active bans of the shared device on that site
+
+#### Scenario: Recovery of a shared device cannot be registered
+
+- **WHEN** the store rejects the recovery credential for a parent domain token that matches a flagged device of the site
+- **THEN** no credential is issued and the shared device takes over the active bans of the flagged device on that site
+
+#### Scenario: Shared device without a fingerprint on the site
+
+- **WHEN** a request carries a parent domain token whose device has no fingerprint under the site's owner
+- **THEN** the decision omits the issuance time and the age of the token earns no trust on that site
 
 ### Requirement: Multi-recovery probation isolates and splits conflicting credential instances
 

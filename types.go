@@ -132,7 +132,7 @@ type Decision struct {
 	ExemptReason  string
 	Hits          []Hit
 	DeviceID      string
-	DeviceIssued  time.Time
+	DeviceIssued  time.Time // zero for a device shared through CookieDomains without a fingerprint on this site
 	Subject       string
 	SessionID     string
 	ClientIP      string

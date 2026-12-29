@@ -432,7 +432,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	tenant := e.tenant(r)
 	subject := e.subject(r)
 	session := e.session(r)
-	_, claims, hasClaims := e.requestDeviceClaims(r, now)
+	token, claims, hasClaims := e.requestDeviceClaims(r, now)
 	deviceID := claims.DeviceID
 	issued := claims.IssuedAt
 
@@ -464,6 +464,10 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	e.evaluateSignals(ctx, r, owner, tenant, deviceID, subject, ip, ids, ja4, h2fp, now, &dec)
 	risk, riskErr := e.deviceRisk(ctx, owner, claims, now)
 	dec.SignalsUnknown = riskErr != nil
+	if len(risk.Features) == 0 && e.isSharedCredential(r, token, now) {
+		// The age was earned on another subdomain, and recovery has not run on this site yet.
+		dec.DeviceIssued = time.Time{}
+	}
 	for _, sig := range e.rememberedSignals(risk) {
 		if !slices.Contains(dec.Signals, sig) {
 			dec.Signals = append(dec.Signals, sig)
@@ -519,7 +523,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 		return dec, nil
 	}
 
-	dec.Trust = e.assessRequestTrust(ctx, r.Host, tenant, subject, deviceID, issued, dec.Signals, dec.SignalsUnknown, now)
+	dec.Trust = e.assessRequestTrust(ctx, r.Host, tenant, subject, deviceID, dec.DeviceIssued, dec.Signals, dec.SignalsUnknown, now)
 	e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, risk, now, &dec)
 
 	if len(ids) > 0 {
@@ -823,23 +827,31 @@ func (e *Engine) issueRecovered(w http.ResponseWriter, r *http.Request, owner st
 	return "", DeviceTokenClaims{}, ""
 }
 
+// isSharedCredential reports whether token is a parent domain credential, which any subdomain can
+// have issued. It is false with a Store that does not implement DeviceRiskStore, because the engine
+// cannot tell there whether the device has a fingerprint on the site.
+func (e *Engine) isSharedCredential(r *http.Request, token string, now time.Time) bool {
+	domain := MatchCookieDomain(r.Host, e.cookieDomains)
+	if domain == "" {
+		return false
+	}
+	if _, ok := e.store.(DeviceRiskStore); !ok {
+		return false
+	}
+	_, shared := OpenDeviceTokenClaims(e.secret, domain, token, e.deviceLifetime, now)
+	return shared
+}
+
 // recoverSharedDevice applies fingerprint recovery to a parent domain credential whose device has no
 // fingerprint under owner yet. Such a device is new to this site even though another subdomain issued
 // it, so a flagged device of this site is recovered as it is for a visitor without a credential.
-// The source is empty when the credential stays in use, as it does with a Store that does not
-// implement DeviceRiskStore.
+// The source is empty when the credential stays in use.
 func (e *Engine) recoverSharedDevice(w http.ResponseWriter, r *http.Request, owner, token string, claims DeviceTokenClaims, features fingerprint.Features, snap *ModelSnapshot, now time.Time) (string, DeviceTokenClaims, string) {
-	domain := MatchCookieDomain(r.Host, e.cookieDomains)
-	if domain == "" || len(features) == 0 {
-		return "", DeviceTokenClaims{}, ""
-	}
-	if _, shared := OpenDeviceTokenClaims(e.secret, domain, token, e.deviceLifetime, now); !shared {
-		return "", DeviceTokenClaims{}, ""
-	}
-	if _, ok := e.store.(DeviceRiskStore); !ok {
+	if len(features) == 0 || !e.isSharedCredential(r, token, now) {
 		return "", DeviceTokenClaims{}, ""
 	}
 	ctx := r.Context()
+	tenant := e.tenant(r)
 	known, err := e.deviceRisk(ctx, owner, claims, now)
 	if err == nil && len(known.Features) > 0 {
 		return "", DeviceTokenClaims{}, ""
@@ -851,23 +863,31 @@ func (e *Engine) recoverSharedDevice(w http.ResponseWriter, r *http.Request, own
 	if err == nil && (len(match.ID) != deviceIDHexLen || match.ID == claims.DeviceID) {
 		return "", DeviceTokenClaims{}, ""
 	}
-	var matchFlagged, currentFlagged bool
+	current, matched := e.deviceIdentifier(claims.DeviceID), Identifier{Kind: KindDevice, Digest: match.Device}
+	var flagged bool
 	if err == nil {
 		// Matches among the account's devices need not be flagged.
-		matchFlagged, err = e.store.Flagged(ctx, r.Host, e.tenant(r), Identifier{Kind: KindDevice, Digest: match.Device}, now)
+		flagged, err = e.store.Flagged(ctx, r.Host, tenant, matched, now)
 	}
-	if err == nil && matchFlagged {
-		currentFlagged, err = e.store.Flagged(ctx, r.Host, e.tenant(r), e.deviceIdentifier(claims.DeviceID), now)
+	if err == nil && !flagged {
+		return "", DeviceTokenClaims{}, ""
+	}
+	if err == nil {
+		// The recovered identity replaces the shared one on this site, so it takes over its bans here.
+		err = e.store.InheritBan(ctx, r.Host, tenant, current, matched, now)
 	}
 	if err != nil {
 		// A failed lookup cannot rule out a flagged device.
 		return "", DeviceTokenClaims{}, SourceRecoverDenied
 	}
-	if !matchFlagged || currentFlagged {
-		return "", DeviceTokenClaims{}, ""
-	}
 	// The parent domain cookie still carries the device's bans on other subdomains.
-	return e.issueRecovered(w, r, owner, match, features, true, now)
+	tok, sealed, source := e.issueRecovered(w, r, owner, match, features, true, now)
+	if source == SourceRecoverDenied {
+		// The browser keeps the shared credential, so the matched device's bans must hold for it here.
+		// If this fails, the next report tries again.
+		_ = e.store.InheritBan(ctx, r.Host, tenant, matched, current, now)
+	}
+	return tok, sealed, source
 }
 
 // RecordFingerprint records an observation for the signed device cookie on r.
