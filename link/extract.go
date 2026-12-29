@@ -3,6 +3,7 @@ package link
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -19,6 +20,7 @@ const (
 const (
 	minMarkerLength  = 16
 	minPayloadLength = 6
+	maxHostLength    = 253
 )
 
 var (
@@ -77,7 +79,7 @@ func (x *extractor) add(s *source, r Request) {
 		_, rest, _ = strings.Cut(rest, "/")
 		path = "/" + rest
 	}
-	s.paths[path] = true
+	s.paths[path] = s.paths[path] || r.Status >= 200 && r.Status < 400
 	missing := r.Blocked || r.Status == 404 || r.Status == 403
 	if missing {
 		x.keep(s, MissingPath, path)
@@ -119,11 +121,13 @@ func (x *extractor) keep(s *source, kind Kind, value string) {
 
 func (x *extractor) parameters(s *source, path string, params []parameter) {
 	var names []string
+	seen := map[string]bool{}
 	for _, p := range params {
 		if p.name == "" {
 			continue
 		}
-		if !slices.Contains(names, p.name) {
+		if !seen[p.name] {
+			seen[p.name] = true
 			names = append(names, p.name)
 		}
 		if lower := strings.ToLower(p.name); !x.public[lower] && !strings.HasPrefix(lower, "utm_") {
@@ -156,7 +160,7 @@ func (x *extractor) callbacks(s *source, text string) {
 			}
 			continue
 		}
-		if x.ownHost(host) {
+		if len(host) > maxHostLength || x.ownHost(host) {
 			continue
 		}
 		labels := strings.Split(host, ".")
@@ -176,11 +180,12 @@ func (x *extractor) ownHost(host string) bool {
 	})
 }
 
-// linkMarkers connects everybody who holds the same marker. It returns the
-// markers that spread to too many sources to tell anything.
-func (x *extractor) linkMarkers(sources map[string]*source, maxSources int, add func(a, b string, e Evidence)) map[string]bool {
-	spread := map[string]bool{}
-	for value, by := range x.replayed {
+// linkMarkers connects everybody who holds the same marker. Only a marker that
+// came back from few sources is strong, and only towards its owner: the others
+// may have found it in the same place.
+func (x *extractor) linkMarkers(sources map[string]*source, maxSources int, add func(a, b string, e Evidence)) {
+	for _, value := range slices.Sorted(maps.Keys(x.replayed)) {
+		by := x.replayed[value]
 		owner := x.issued[value]
 		var others []string
 		for name := range by {
@@ -189,28 +194,25 @@ func (x *extractor) linkMarkers(sources map[string]*source, maxSources int, add 
 			}
 		}
 		slices.Sort(others)
-		if len(others)+1 > maxSources {
-			spread[clip(value)] = true
-			if len(others) > 10*maxSources {
-				continue
-			}
+		if len(others) > 10*maxSources {
+			continue
 		}
 		for i, b := range others {
 			if sources[owner] != nil {
 				add(owner, b, Evidence{
 					Kind: Marker, Count: 1, Examples: []string{clip(value)}, Sources: len(others) + 1,
-					Text: fmt.Sprintf("%s sent a marker this site had issued to %s; %d sources sent it besides the owner", b, owner, len(others)),
+					Text:   fmt.Sprintf("%s sent a marker this site had issued to %s; sources other than the owner that sent it: %d", b, owner, len(others)),
+					strong: len(others)+1 <= maxSources,
 				})
 			}
 			for _, c := range others[i+1:] {
 				add(b, c, Evidence{
 					Kind: Marker, Count: 1, Examples: []string{clip(value)}, Sources: len(others) + 1,
-					Text: fmt.Sprintf("both sent a marker this site had issued to %s; %d sources sent it besides the owner", owner, len(others)),
+					Text: fmt.Sprintf("both sent a marker this site had issued to %s; sources other than the owner that sent it: %d", owner, len(others)),
 				})
 			}
 		}
 	}
-	return spread
 }
 
 // formParameters keeps the order and spelling that url.ParseQuery loses.
@@ -285,7 +287,11 @@ func longestWord(s string) string {
 
 // longestHosts drops a domain when a name below it is shared as well.
 func longestHosts(hosts []string) []string {
-	return slices.DeleteFunc(slices.Clone(hosts), func(h string) bool {
-		return slices.ContainsFunc(hosts, func(o string) bool { return strings.HasSuffix(o, "."+h) })
-	})
+	parents := map[string]bool{}
+	for _, h := range hosts {
+		for _, parent, ok := strings.Cut(h, "."); ok; _, parent, ok = strings.Cut(parent, ".") {
+			parents[parent] = true
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(hosts), func(h string) bool { return parents[h] })
 }

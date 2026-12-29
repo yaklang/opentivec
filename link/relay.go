@@ -2,6 +2,7 @@ package link
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 )
@@ -50,6 +51,19 @@ func (s *source) breakPoint() int {
 	return k
 }
 
+// scanStart returns the index at which the source starts scanning, or -1. Only
+// pages the site served, such as the front page, may come before it.
+func (s *source) scanStart() int {
+	i := 0
+	for i < len(s.steps) && !s.steps[i].missing && !s.steps[i].refused {
+		i++
+	}
+	if len(s.steps)-i < relayRun || !scanning(s.steps[i:i+relayRun]) {
+		return -1
+	}
+	return i
+}
+
 type order struct {
 	owner string
 	at    map[string]int
@@ -61,14 +75,12 @@ type order struct {
 // telling a continuation from an unrelated scan of other paths.
 func linkRelays(sources map[string]*source, opts Options, add func(a, b string, e Evidence)) {
 	var blocked, starts []*source
-	for _, s := range sources {
-		if len(s.steps) < relayRun {
-			continue
-		}
+	for _, name := range slices.Sorted(maps.Keys(sources)) {
+		s := sources[name]
 		if k := s.breakPoint(); k >= relayRun && scanning(s.steps[k-relayRun:k]) {
 			blocked = append(blocked, s)
 		}
-		if scanning(s.steps[:relayRun]) {
+		if s.scanStart() >= 0 {
 			starts = append(starts, s)
 		}
 	}
@@ -76,36 +88,56 @@ func linkRelays(sources map[string]*source, opts Options, add func(a, b string, 
 		return
 	}
 
-	var orders []order
-	for _, paths := range opts.Orders {
-		orders = append(orders, newOrder("", paths))
+	// Orders by the paths a continuation may start with.
+	orders := map[string][]*order{}
+	wanted := map[string]bool{}
+	for _, s := range starts {
+		wanted[s.steps[s.scanStart()].path] = true
 	}
-	for _, s := range sources {
-		if len(s.steps) >= 2*relayRun {
-			paths := make([]string, len(s.steps))
-			for i, st := range s.steps {
-				paths[i] = st.path
+	addOrder := func(owner string, paths []string) {
+		o := newOrder(owner, paths)
+		for path := range o.at {
+			if wanted[path] {
+				orders[path] = append(orders[path], o)
 			}
-			orders = append(orders, newOrder(s.name, paths))
 		}
+	}
+	for _, paths := range opts.Orders {
+		addOrder("", paths)
+	}
+	for _, s := range starts {
+		steps := s.steps[s.scanStart():]
+		if len(steps) < 2*relayRun {
+			continue
+		}
+		paths := make([]string, len(steps))
+		for i, st := range steps {
+			paths[i] = st.path
+		}
+		addOrder(s.name, paths)
 	}
 
 	for _, a := range blocked {
 		k := a.breakPoint()
 		for _, b := range starts {
-			pause := b.first.Sub(a.steps[k].at)
-			if a == b || pause < 0 || pause > opts.RelayWindow || repeats(b, a.steps[:k-relayGap]) {
+			i := b.scanStart()
+			// Measured from the last refusal: a scan that still runs was not continued.
+			pause := b.steps[i].at.Sub(a.last)
+			if a == b || pause < 0 || pause > opts.RelayWindow {
 				continue
 			}
-			for _, o := range orders {
-				if o.owner == a.name || o.owner == b.name || !o.continues(a.steps, k, b.steps[:relayRun]) {
+			for _, o := range orders[b.steps[i].path] {
+				if o.owner == a.name || o.owner == b.name || !o.continues(a.steps, k, b.steps[i:i+relayRun]) {
 					continue
 				}
+				if repeats(b, a.steps[:k-relayGap]) {
+					break
+				}
 				add(a.name, b.name, Evidence{
-					Kind: Relay, Count: relayRun, Sources: 2,
-					Examples: []string{clip(a.steps[k].path), clip(b.steps[0].path)},
-					Text: fmt.Sprintf("%s was blocked at %q; %s later %s went on from %q in the same scan order without repeating the earlier part",
-						a.name, clip(a.steps[k].path), pause.Round(time.Second), b.name, clip(b.steps[0].path)),
+					Kind: Relay, Count: relayRun, Sources: 2, strong: true,
+					Examples: []string{clip(a.steps[k].path), clip(b.steps[i].path)},
+					Text: fmt.Sprintf("%s was blocked from %q on and stopped; %s later %s went on from %q in the same scan order without repeating the earlier part",
+						a.name, clip(a.steps[k].path), pause.Round(time.Second), b.name, clip(b.steps[i].path)),
 				})
 				break
 			}
@@ -125,13 +157,26 @@ func scanning(steps []step) bool {
 	return hits <= 1
 }
 
-// repeats reports whether b also asked for the missing paths in earlier.
+// repeats reports whether b also scanned the earlier part. One path in common
+// may be a coincidence.
 func repeats(b *source, earlier []step) bool {
-	return slices.ContainsFunc(earlier, func(s step) bool { return s.missing && b.paths[s.path] })
+	paths := map[string]bool{}
+	for _, s := range earlier {
+		if s.missing {
+			paths[s.path] = true
+		}
+	}
+	n := 0
+	for _, s := range b.steps {
+		if s.missing && paths[s.path] {
+			n++
+		}
+	}
+	return n > 1
 }
 
-func newOrder(owner string, paths []string) order {
-	o := order{owner: owner, at: make(map[string]int, len(paths)), size: len(paths)}
+func newOrder(owner string, paths []string) *order {
+	o := &order{owner: owner, at: make(map[string]int, len(paths)), size: len(paths)}
 	for i, p := range paths {
 		if _, ok := o.at[p]; !ok {
 			o.at[p] = i
@@ -141,39 +186,44 @@ func newOrder(owner string, paths []string) order {
 }
 
 // continues reports whether a ran up to step k and b went on from there.
-func (o order) continues(a []step, k int, b []step) bool {
-	stop, ok := o.follows(a[k-relayRun : k+1])
-	if !ok {
+func (o *order) continues(a []step, k int, b []step) bool {
+	if !o.follows(a[k-relayRun:k+1]) || !o.follows(b) {
 		return false
 	}
+	stop := o.at[a[k].path]
 	end := stop
-	if last, ok := o.at[a[len(a)-1].path]; ok && last > end {
-		end = last
+	for _, s := range a[k+1:] {
+		at, ok := o.at[s.path]
+		if !ok || at <= end || at > end+1+relayGap {
+			break
+		}
+		end = at
 	}
-	start, known := o.at[b[0].path]
-	if _, ok := o.follows(b); !ok || !known {
-		return false
-	}
+	start := o.at[b[0].path]
 	return start >= stop-relayGap && start <= end+1 && !o.shardBoundary(start)
 }
 
-// follows reports whether steps appear in the order one after another, and the
-// position of the last one.
-func (o order) follows(steps []step) (int, bool) {
-	previous := -1
+// follows reports whether steps appear in the order one after another. Few may
+// be skipped in total: a scan that takes every third path is one of several
+// that share the work.
+func (o *order) follows(steps []step) bool {
+	first, previous := 0, 0
 	for i, s := range steps {
 		at, ok := o.at[s.path]
-		if !ok || i > 0 && (at <= previous || at > previous+1+relayGap) {
-			return 0, false
+		if !ok || i > 0 && at <= previous {
+			return false
+		}
+		if i == 0 {
+			first = at
 		}
 		previous = at
 	}
-	return previous, true
+	return previous-first <= len(steps)-1+relayGap
 }
 
 // shardBoundary reports whether a scan split over several machines would start
 // here anyway, block or no block.
-func (o order) shardBoundary(at int) bool {
+func (o *order) shardBoundary(at int) bool {
 	if at%50 == 0 || at%64 == 0 {
 		return true
 	}

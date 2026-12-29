@@ -65,6 +65,9 @@ type Evidence struct {
 	// Sources is how many sources on this site have the first example.
 	Sources int    `json:"sources"`
 	Text    string `json:"text"`
+
+	// strong evidence makes the relation Likely.
+	strong bool
 }
 
 // Pair is two connected sources and the reasons.
@@ -129,9 +132,11 @@ type trait struct {
 type source struct {
 	name        string
 	first, last time.Time
+	times       []time.Time
 	traits      map[trait]bool
-	paths       map[string]bool
-	steps       []step
+	// paths holds every requested path, and whether the site ever served it.
+	paths map[string]bool
+	steps []step
 }
 
 type pairKey struct{ a, b string }
@@ -155,6 +160,7 @@ func Analyze(requests []Request, opts Options) Report {
 			sources[r.Source] = s
 		}
 		s.last = r.Time
+		s.times = append(s.times, r.Time)
 		x.add(s, r)
 		hasStatus = hasStatus || r.Status != 0 || r.Blocked
 		hasHeader = hasHeader || len(r.Header) > 0
@@ -181,12 +187,12 @@ func Analyze(requests []Request, opts Options) Report {
 		if found[key] == nil {
 			found[key] = map[Kind]Evidence{}
 		}
-		if _, ok := found[key][e.Kind]; !ok {
+		if old, ok := found[key][e.Kind]; !ok || e.strong && !old.strong {
 			found[key][e.Kind] = e
 		}
 	}
 
-	spread := x.linkMarkers(sources, opts.MaxSources, add)
+	x.linkMarkers(sources, opts.MaxSources, add)
 	linkRelays(sources, opts, add)
 	if len(sources) < opts.MinSources {
 		report.Notes = append(report.Notes, fmt.Sprintf(
@@ -198,14 +204,14 @@ func Analyze(requests []Request, opts Options) Report {
 
 	for key, kinds := range found {
 		a, b := sources[key.a], sources[key.b]
-		p := Pair{A: key.a, B: key.b, Relation: Common, Overlap: a.first.Before(b.last) && b.first.Before(a.last)}
+		p := Pair{A: key.a, B: key.b, Relation: Common, Overlap: interleaved(a.times, b.times) || interleaved(b.times, a.times)}
 		for _, kind := range kindOrder {
 			e, ok := kinds[kind]
 			if !ok {
 				continue
 			}
 			p.Evidence = append(p.Evidence, e)
-			if kind == Relay || kind == Marker && !spread[e.Examples[0]] {
+			if e.strong {
 				p.Relation = Likely
 			}
 		}
@@ -231,18 +237,24 @@ func Analyze(requests []Request, opts Options) Report {
 func linkRare(sources map[string]*source, maxSources int, add func(a, b string, e Evidence)) {
 	holders := map[trait][]string{}
 	visitors := map[string]int{}
+	served := map[string]bool{}
 	for name, s := range sources {
 		for t := range s.traits {
 			holders[t] = append(holders[t], name)
 		}
-		for path := range s.paths {
+		for path, ok := range s.paths {
 			visitors[path]++
+			served[path] = served[path] || ok
 		}
 	}
 
 	shared := map[pairKey]map[Kind][]string{}
 	for t, names := range holders {
 		if len(names) < 2 || len(names) > maxSources {
+			continue
+		}
+		// Somebody who is blocked is refused pages that exist.
+		if t.kind == MissingPath && (served[t.value] || visitors[t.value] > maxSources) {
 			continue
 		}
 		if t.kind == Parameter || t.kind == ParameterOrder {
@@ -299,6 +311,21 @@ func linkRare(sources map[string]*source, maxSources int, add func(a, b string, 
 			add(key.a, key.b, e)
 		}
 	}
+}
+
+// interleaved reports whether b was active in the middle of a's activity.
+func interleaved(a, b []time.Time) bool {
+	const pause = 10 * time.Minute
+	i := 0
+	for _, at := range b {
+		for i < len(a) && !a[i].After(at) {
+			i++
+		}
+		if i > 0 && i < len(a) && a[i].Sub(a[i-1]) <= pause {
+			return true
+		}
+	}
+	return false
 }
 
 var phrase = map[Kind]string{

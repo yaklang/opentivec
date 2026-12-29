@@ -151,6 +151,74 @@ func TestMarker(t *testing.T) {
 	}
 }
 
+// A marker that spread must not hide one that did not, whichever comes first.
+func TestSpreadMarkerDoesNotHideAnother(t *testing.T) {
+	const one, two = "AKIAKEI4QZ7PLMN2XW9T", "ZKIAKEI4QZ7PLMN2XW9T"
+	for _, private := range []string{one, two} {
+		logs := []Request{get("a", "/", 200, 0), get("b", "/?x="+one+"&y="+two, 200, 0)}
+		for _, name := range []string{"c", "d", "e"} {
+			other := one
+			if private == one {
+				other = two
+			}
+			logs = append(logs, get(name, "/?y="+other, 200, 0))
+		}
+		r := Analyze(logs, Options{Markers: map[string]string{one: "a", two: "a"}})
+		if p := pair(r, "a", "b"); p == nil || p.Relation != Likely || p.Evidence[0].Examples[0] != private {
+			t.Fatalf("got %+v", p)
+		}
+		if p := pair(r, "c", "d"); p == nil || p.Relation != Common {
+			t.Fatalf("two finders of one marker: got %+v", p)
+		}
+	}
+}
+
+// Blocked visitors are refused pages everybody else can open.
+func TestRefusedPagesAreNotMissing(t *testing.T) {
+	logs := crowd()
+	for i := range 6 {
+		path := fmt.Sprintf("/page-%d", i)
+		logs = append(logs, get("a", path, 403, 0), get("b", path, 403, 0), get("visitor-1", path, 200, 0))
+	}
+	if p := pair(Analyze(logs, Options{}), "a", "b"); p != nil {
+		t.Fatalf("got %+v", p)
+	}
+}
+
+func TestOverlapNeedsActivityAtTheSameTime(t *testing.T) {
+	at := func(hours ...int) (out []time.Time) {
+		for _, h := range hours {
+			out = append(out, start.Add(time.Duration(h)*time.Hour), start.Add(time.Duration(h)*time.Hour+2*time.Minute))
+		}
+		return out
+	}
+	if interleaved(at(0, 24), at(12)) {
+		t.Error("a visit between two visits is not at the same time")
+	}
+	if !interleaved(at(0, 24), []time.Time{start.Add(24*time.Hour + time.Minute)}) {
+		t.Error("missed a visit during another")
+	}
+}
+
+// Hostile input must stay cheap.
+func TestLongInputs(t *testing.T) {
+	var params strings.Builder
+	for i := range 50000 {
+		fmt.Fprintf(&params, "&p%d=http://h%d.x.example.org/", i, i)
+	}
+	began := time.Now()
+	logs := crowd()
+	for _, name := range []string{"a", "b"} {
+		logs = append(logs, get(name, "/?q=http://"+strings.Repeat("a.", 500000)+"org", 200, 0), get(name, "/?"+params.String(), 200, 0))
+	}
+	if p := pair(Analyze(logs, Options{}), "a", "b"); p == nil {
+		t.Fatal("not connected")
+	}
+	if d := time.Since(began); d > 20*time.Second {
+		t.Fatalf("took %v", d)
+	}
+}
+
 func TestRelay(t *testing.T) {
 	var words []string
 	for i := range 230 {
@@ -182,6 +250,13 @@ func TestRelay(t *testing.T) {
 		{"shard of a split scan", append(blockedAt(100), scan("b", 100, 150, 5*time.Minute, 404)...), Options{Orders: [][]string{words}}, false},
 		{"much later", append(blockedAt(stop), scan("b", stop, 120, 5*time.Hour, 404)...), Options{Orders: [][]string{words}}, false},
 		{"before the block", append(blockedAt(stop), scan("b", stop, 120, 0, 404)...), Options{Orders: [][]string{words}}, false},
+		{"opens the front page first", slices.Concat(blockedAt(stop), []Request{get("b", "/", 200, 4*time.Minute)}, scan("b", stop, 120, 5*time.Minute, 404)), Options{Orders: [][]string{words}}, true},
+		{"meets one earlier path a day later", slices.Concat(blockedAt(stop), scan("b", stop, 120, 5*time.Minute, 404), scan("b", 3, 4, 24*time.Hour, 404)), Options{Orders: [][]string{words}}, true},
+		{"blocked again later", slices.Concat(blockedAt(stop), scan("a", stop+3, stop+4, time.Hour, 403), scan("b", stop, 120, time.Hour+time.Minute, 404)), Options{Orders: [][]string{words}}, true},
+		{"the first scan still runs", slices.Concat(blockedAt(stop), scan("a", stop+4, stop+8, 6*time.Minute, 403), scan("b", stop, 120, 5*time.Minute, 404)), Options{Orders: [][]string{words}}, false},
+		{"start near a stray refusal", slices.Concat(blockedAt(stop), scan("a", 145, 146, 4*time.Minute, 403), scan("b", 143, 180, 5*time.Minute, 404)), Options{Orders: [][]string{words}}, false},
+		{"every third path", slices.Concat(blockedAt(stop), scan("b", stop, stop+1, 5*time.Minute, 404), scan("b", stop+3, stop+4, 6*time.Minute, 404), scan("b", stop+6, stop+7, 7*time.Minute, 404), scan("b", stop+9, stop+10, 8*time.Minute, 404), scan("b", stop+12, stop+13, 9*time.Minute, 404)), Options{Orders: [][]string{words}}, false},
+		{"shard known from another source", slices.Concat([]Request{get("c", "/", 200, -49*time.Hour)}, scan("c", 0, 230, -48*time.Hour, 404), blockedAt(100), scan("b", 100, 150, 5*time.Minute, 404)), Options{}, false},
 		{"never blocked", append(scan("a", 0, stop, 0, 404), scan("b", stop, 120, 5*time.Minute, 404)...), Options{Orders: [][]string{words}}, false},
 		{"ordinary pages", slices.Concat(scan("a", 0, stop, 0, 200), scan("a", stop, stop+4, 3*time.Minute, 403), scan("b", stop, 120, 5*time.Minute, 200)), Options{Orders: [][]string{words}}, false},
 	} {
