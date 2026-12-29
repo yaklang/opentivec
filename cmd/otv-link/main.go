@@ -37,7 +37,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 	format := fs.String("format", "combined", "log format: combined (nginx, Apache) or jsonl (one link.Request per line)")
 	markers := fs.String("markers", "", "JSON object mapping each issued marker to the source it was issued to")
 	public := fs.String("public", "", "file with public paths, names, payloads and hosts, one per line; never evidence")
-	order := fs.String("order", "", "complete wordlist in scan order, one path per line; needed to detect relays")
 	hosts := fs.String("site-hosts", "", "comma-separated hosts of this site")
 	maxSources := fs.Int("max-sources", 0, "most sources a rare value may have (default 3)")
 	minSources := fs.Int("min-sources", 0, "sources needed to judge what is rare (default 200)")
@@ -73,18 +72,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 		opts.Public = withoutComments(lines)
 	}
-	if *order != "" {
-		lines, err := readLines(*order)
-		if err != nil {
-			return err
-		}
-		lines = withoutComments(lines)
-		for i, l := range lines {
-			lines[i] = "/" + strings.TrimPrefix(l, "/")
-		}
-		opts.Orders = [][]string{lines}
-	}
-
 	parse := parseCombined
 	switch *format {
 	case "combined":

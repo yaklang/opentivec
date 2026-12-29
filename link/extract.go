@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -100,7 +101,6 @@ func (x *extractor) add(s *source, r Request) {
 	if missing {
 		x.keep(s, MissingPath, path)
 	}
-	s.steps = append(s.steps, step{path, r.Time, r.Status, r.Blocked || r.Status == 429 || r.Status == 503})
 
 	x.parameters(s, path, formParameters(query))
 	x.parameters(s, path, bodyParameters(r.Body))
@@ -254,8 +254,8 @@ func (x *extractor) ownHost(host string) bool {
 // may have found it in the same place.
 func (x *extractor) linkMarkers(sources map[string]*source, maxSources int, add func(a, b string, e Evidence)) {
 	type link struct {
-		a, b   string
-		strong bool
+		a, b, owner string
+		strong      bool
 	}
 	found := map[link][]string{}
 	senders := map[string]int{}
@@ -274,16 +274,27 @@ func (x *extractor) linkMarkers(sources map[string]*source, maxSources int, add 
 		slices.Sort(others)
 		for i, b := range others {
 			if sources[owner] != nil {
-				l := link{owner, b, len(others) < maxSources}
+				l := link{owner, b, owner, len(others) < maxSources}
 				found[l] = append(found[l], value)
 			}
 			for _, c := range others[i+1:] {
-				l := link{b, c, false}
+				l := link{b, c, owner, false}
 				found[l] = append(found[l], value)
 			}
 		}
 	}
-	for l, values := range found {
+	// A pair can share markers of several owners; add keeps the first one.
+	links := slices.SortedFunc(maps.Keys(found), func(a, b link) int {
+		if a.strong != b.strong {
+			if a.strong {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(cmp.Compare(len(found[b]), len(found[a])), cmp.Compare(a.owner, b.owner), cmp.Compare(a.a, b.a), cmp.Compare(a.b, b.b))
+	})
+	for _, l := range links {
+		values := found[l]
 		slices.SortFunc(values, func(a, b string) int {
 			return cmp.Or(cmp.Compare(senders[a], senders[b]), cmp.Compare(a, b))
 		})
@@ -292,11 +303,11 @@ func (x *extractor) linkMarkers(sources map[string]*source, maxSources int, add 
 		for _, v := range values[:min(len(values), maxExamples)] {
 			e.Examples = append(e.Examples, clip(v))
 		}
-		if owner := x.issued[values[0]]; owner == l.a {
+		if l.owner == l.a {
 			e.Sources++
-			e.Text = fmt.Sprintf("%s sent a marker this site had issued to %s; sources other than the owner that sent it: %d", l.b, owner, n)
+			e.Text = fmt.Sprintf("%s sent a marker this site had issued to %s; sources other than the owner that sent it: %d", l.b, l.owner, n)
 		} else {
-			e.Text = fmt.Sprintf("both sent a marker this site had issued to %s; sources other than the owner that sent it: %d", owner, n)
+			e.Text = fmt.Sprintf("both sent a marker this site had issued to %s; sources other than the owner that sent it: %d", l.owner, n)
 		}
 		add(l.a, l.b, e)
 	}

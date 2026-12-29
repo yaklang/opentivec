@@ -4,8 +4,7 @@
 // It works offline on request logs and covers command-line clients as well as
 // browsers, because it looks at what was asked for rather than at the client:
 // odd parameter names and orders, hand-written payloads, callback hosts, private
-// wordlists, unusual headers, markers this site issued, and scans that were
-// blocked and continued from another address.
+// wordlists, unusual headers, and markers this site issued.
 //
 // Results are facts with counts, not probabilities. A Pair never claims that two
 // sources are one person: a crew, a class using one tutorial, or somebody copying

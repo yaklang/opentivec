@@ -32,9 +32,8 @@ const (
 	// Common means the sources share something rare on this site. People who
 	// read the same tutorial or share a tool can do so too.
 	Common Relation = "common"
-	// Likely means one source brought back a marker issued to the other, or
-	// continued its scan from where it was blocked. It speaks for one task or
-	// crew, not for one person.
+	// Likely means one source brought back a marker issued to the other. It
+	// speaks for one task or crew, not for one person.
 	Likely Relation = "likely_linked"
 )
 
@@ -43,7 +42,6 @@ type Kind string
 
 const (
 	Marker         Kind = "marker"
-	Relay          Kind = "relay"
 	Callback       Kind = "callback"
 	Payload        Kind = "payload"
 	Parameter      Kind = "parameter"
@@ -53,7 +51,7 @@ const (
 )
 
 // kindOrder lists kinds from most to least telling; it fixes the output order.
-var kindOrder = []Kind{Marker, Relay, Callback, Payload, Parameter, ParameterOrder, HeaderName, MissingPath}
+var kindOrder = []Kind{Marker, Callback, Payload, Parameter, ParameterOrder, HeaderName, MissingPath}
 
 // Evidence is one kind of thing two sources have in common. However many values
 // match, a kind is reported once: a single script can carry all of them.
@@ -98,7 +96,7 @@ type Options struct {
 	// to count as rare. Default 3.
 	MaxSources int
 	// MinSources is how many sources the logs need before rarity means
-	// anything. Below it only markers and relays are reported. Default 200.
+	// anything. Below it only markers are reported. Default 200.
 	MinSources int
 	// Markers maps an unguessable value this site issued to the source it was
 	// issued to. Use values that visitors have no reason to pass on: not links
@@ -108,14 +106,8 @@ type Options struct {
 	// Public lists paths, parameter names, header names, payloads and hosts from
 	// public tools and wordlists. They are never evidence.
 	Public []string
-	// Orders lists wordlists in scan order, complete and without comments.
-	// Relays are only looked for in these.
-	Orders [][]string
 	// SiteHosts lists this site's own hosts, which are never callbacks.
 	SiteHosts []string
-	// RelayWindow is the longest pause between a blocked scan and its
-	// continuation. Default 30 minutes.
-	RelayWindow time.Duration
 }
 
 const (
@@ -137,7 +129,6 @@ type source struct {
 	traits      map[trait]bool
 	// paths holds every requested path, and whether the site ever served it.
 	paths map[string]bool
-	steps []step
 }
 
 type pairKey struct{ a, b string }
@@ -146,7 +137,6 @@ type pairKey struct{ a, b string }
 func Analyze(requests []Request, opts Options) Report {
 	opts.MaxSources = cmp.Or(opts.MaxSources, 3)
 	opts.MinSources = cmp.Or(opts.MinSources, 200)
-	opts.RelayWindow = cmp.Or(opts.RelayWindow, 30*time.Minute)
 
 	requests = slices.Clone(requests)
 	slices.SortStableFunc(requests, func(a, b Request) int { return a.Time.Compare(b.Time) })
@@ -170,7 +160,7 @@ func Analyze(requests []Request, opts Options) Report {
 
 	report := Report{Requests: len(requests), Sources: len(sources), Pairs: []Pair{}}
 	if !hasStatus {
-		report.Notes = append(report.Notes, "no response status: private wordlists and relays were not checked")
+		report.Notes = append(report.Notes, "no response status: private wordlists were not checked")
 	}
 	if !hasHeader {
 		report.Notes = append(report.Notes, "no request headers: header names, and markers and callbacks in headers, were not checked")
@@ -194,10 +184,9 @@ func Analyze(requests []Request, opts Options) Report {
 	}
 
 	x.linkMarkers(sources, opts.MaxSources, add)
-	linkRelays(sources, opts, add)
 	if len(sources) < opts.MinSources {
 		report.Notes = append(report.Notes, fmt.Sprintf(
-			"only %d sources, %d needed: what is rare on this site cannot be judged, so only markers and relays were checked",
+			"only %d sources, %d needed: what is rare on this site cannot be judged, so only markers were checked",
 			len(sources), opts.MinSources))
 	} else {
 		linkRare(sources, opts.MaxSources, add)

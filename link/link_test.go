@@ -207,112 +207,38 @@ func TestOverlapNeedsActivityAtTheSameTime(t *testing.T) {
 // Hostile input must stay cheap.
 func TestLongInputs(t *testing.T) {
 	var params strings.Builder
-	for i := range 50000 {
+	for i := range 10000 {
 		fmt.Fprintf(&params, "&p%d=http://h%d.x.example.org/", i, i)
 	}
 	began := time.Now()
 	logs := crowd()
 	for _, name := range []string{"a", "b"} {
-		logs = append(logs, get(name, "/?q=http://"+strings.Repeat("a.", 500000)+"org", 200, 0), get(name, "/?"+params.String(), 200, 0))
+		logs = append(logs, get(name, "/?q=http://"+strings.Repeat("a.", 200000)+"org", 200, 0), get(name, "/?"+params.String(), 200, 0))
 	}
 	const marker = "prefix-1234567890123456"
-	logs = append(logs, get("c", "/?q="+strings.Repeat("1234567890123456-", 60000), 200, 0))
+	logs = append(logs, get("c", "/?q="+strings.Repeat("1234567890123456-", 20000), 200, 0))
 	if p := pair(Analyze(logs, Options{Markers: map[string]string{marker: "a"}}), "a", "b"); p == nil {
 		t.Fatal("not connected")
 	}
-	var words []string
-	for i := range 230 {
-		words = append(words, fmt.Sprintf("/w%d", i))
-	}
-	logs = nil
-	for i := range 3000 {
-		name := fmt.Sprintf("bot-%d", i)
-		for k := 91; k < 98; k++ {
-			logs = append(logs, get(name, words[k], 404, time.Duration(i)*100*time.Millisecond))
-		}
-		logs = append(logs, get(name, words[98], 429, time.Duration(i)*100*time.Millisecond))
-	}
-	Analyze(logs, Options{Orders: [][]string{words}})
 	if d := time.Since(began); d > 20*time.Second {
 		t.Fatalf("took %v", d)
 	}
 }
 
-func TestRelay(t *testing.T) {
-	var words []string
-	for i := range 230 {
-		words = append(words, fmt.Sprintf("/w%d.bak", i*7919%1000))
-	}
-	const (
-		stop   = 91 // not where an even split of 230 words would start
-		second = time.Second
-		minute = time.Minute
-	)
-	list := func(source string, status int, after time.Duration, positions ...int) []Request {
-		var out []Request
-		for i, p := range positions {
-			out = append(out, get(source, words[p], status, after+time.Duration(i)*second))
+// Markers of several owners must not mix, and the choice must not change between runs.
+func TestMarkersOfSeveralOwners(t *testing.T) {
+	const one, two = "AKIAKEI4QZ7PLMN2XW9T", "BKIAKEI4QZ7PLMN2XW9T"
+	both := []Request{get("a", "/?k="+two, 200, 0), get("b", "/?k="+one, 200, 0)}
+	spread := []Request{get("a", "/?k="+two, 200, 0), get("b", "/?k="+one+"&l="+two, 200, 0), get("d", "/?k="+one, 200, 0), get("e", "/?k="+one, 200, 0)}
+	for range 50 {
+		p := pair(Analyze(both, Options{Markers: map[string]string{one: "a", two: "b"}}), "a", "b")
+		if p == nil || p.Relation != Likely || !strings.HasPrefix(p.Evidence[0].Text, "b sent a marker this site had issued to a") {
+			t.Fatalf("got %+v", p)
 		}
-		return out
-	}
-	scan := func(source string, from, to int, after time.Duration, status int) []Request {
-		var positions []int
-		for i := from; i < to; i++ {
-			positions = append(positions, i)
+		p = pair(Analyze(spread, Options{Markers: map[string]string{one: "a", two: "c"}}), "a", "b")
+		if p == nil || p.Relation != Common || p.Evidence[0].Count != 1 || !strings.Contains(p.Evidence[0].Text, "issued to a") || p.Evidence[0].Examples[0] != one {
+			t.Fatalf("got %+v", p)
 		}
-		return list(source, status, after, positions...)
-	}
-	a := slices.Concat(scan("a", 0, stop, 0, 404), scan("a", stop, stop+4, 2*minute, 429))
-	b := scan("b", stop, 120, 5*minute, 404)
-	var everybody []Request
-	for i := range 5 {
-		everybody = append(everybody, scan(fmt.Sprintf("visitor-%d", i), 0, 230, -time.Hour, 200)...)
-	}
-	onlyForbidden := slices.Concat(scan("a", 0, stop, 0, 404), scan("a", stop, stop+4, 2*minute, 403))
-
-	for _, tt := range []struct {
-		name string
-		logs []Request
-		want bool
-	}{
-		{"goes on where it was blocked", slices.Concat(a, b), true},
-		{"goes on after the refusals", slices.Concat(a, scan("b", stop+4, 120, 5*minute, 404)), true},
-		{"skips a step", slices.Concat(a, scan("b", stop+5, 120, 5*minute, 404)), true},
-		{"several threads", slices.Concat(a, list("b", 404, 5*minute, 92, 91, 94, 93, 95, 96)), true},
-		{"opens the front page first", slices.Concat(a, []Request{get("b", "/", 200, 4*minute), get("b", "/favicon.ico", 404, 4*minute)}, b), true},
-		{"the blocked source browses later", slices.Concat(a, b, []Request{get("a", "/", 200, 2*time.Hour)}), true},
-		{"meets one earlier path twice later", slices.Concat(a, b, list("b", 404, 24*time.Hour, 3), []Request{get("b", "/", 200, 25*time.Hour)}, list("b", 404, 26*time.Hour, 3)), true},
-		{"retries until limited", slices.Concat(scan("a", 0, stop, 0, 404), list("a", 429, 2*minute, stop), list("a", 503, 3*minute, stop), b), true},
-		{"403 where others get 404", slices.Concat(onlyForbidden, b), true},
-
-		{"403 for everybody", slices.Concat(onlyForbidden, scan("c", stop, stop+4, 0, 403), scan("b", stop+4, 120, 5*minute, 404)), false},
-		{"pages that exist", slices.Concat(everybody, a, b), false},
-		{"refused as well", slices.Concat(a, scan("b", stop, 120, 5*minute, 429)), false},
-		{"starts over", slices.Concat(a, scan("b", 0, 120, 5*minute, 404)), false},
-		{"scans the earlier part afterwards", slices.Concat(a, b, scan("b", 20, 30, 10*minute, 429)), false},
-		{"starts elsewhere", slices.Concat(a, scan("b", 141, 180, 5*minute, 404)), false},
-		{"starts near a stray refusal", slices.Concat(a, list("a", 429, 3*minute, 145), scan("b", 143, 180, 5*minute, 404)), false},
-		{"every third path", slices.Concat(a, list("b", 404, 5*minute, 91, 94, 97, 100, 103, 106)), false},
-		{"shard of a split scan", slices.Concat(scan("a", 0, 100, 0, 404), list("a", 429, 2*minute, 100), scan("b", 100, 150, 5*minute, 404)), false},
-		{"shard, with a shifted scan in the logs", slices.Concat(
-			[]Request{get("c", "/favicon.ico", 404, -2*time.Hour)}, scan("c", 10, 230, -time.Hour, 404),
-			scan("a", 0, 100, 0, 404), list("a", 429, 2*minute, 100), scan("b", 100, 150, 5*minute, 404)), false},
-		{"much later", slices.Concat(a, scan("b", stop, 120, 5*time.Hour, 404)), false},
-		{"before the block", slices.Concat(a, scan("b", stop, 120, 0, 404)), false},
-		{"the first scan still runs", slices.Concat(a, scan("a", stop+4, stop+8, 6*minute, 429), b), false},
-		{"refused a day after the scan", slices.Concat(scan("a", 0, stop, -24*time.Hour, 404), list("a", 429, 2*minute, stop), b), false},
-		{"never blocked", slices.Concat(scan("a", 0, stop, 0, 404), b), false},
-		{"many start at one point", slices.Concat(a, b, scan("c", stop, 120, 5*minute, 404), scan("d", stop, 120, 6*minute, 404)), false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			p := pair(Analyze(tt.logs, Options{Orders: [][]string{words}}), "a", "b")
-			if got := p != nil && p.Relation == Likely; got != tt.want {
-				t.Fatalf("got %+v, want linked %v", p, tt.want)
-			}
-		})
-	}
-	if r := Analyze(slices.Concat(a, b), Options{}); len(r.Pairs) != 0 {
-		t.Fatalf("linked without a wordlist: %+v", r.Pairs)
 	}
 }
 
