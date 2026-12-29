@@ -158,3 +158,140 @@ func TestBusyEgressStaysActiveWithShortWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestBusyEgressActivatesAndRenewsUnderExistingIPBan(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	st := memory.New()
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret:              "hardening-secret",
+		Store:               st,
+		BusyEgressThreshold: 2,
+		BusyEgressWindow:    10 * time.Minute,
+		BusyEgressDeviceAge: time.Hour,
+		Now:                 func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d1 := issuedDeviceCookie(t, opentivec.NewDeviceID(), now.Add(-2*time.Hour))
+	d2 := issuedDeviceCookie(t, opentivec.NewDeviceID(), now.Add(-2*time.Hour))
+
+	if _, err := st.PutBan(t.Context(), opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{busyEgressIPRef()}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Activate busy egress while the IP ban is already in effect.
+	now = now.Add(time.Minute)
+	dec1, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", d1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec1.Allowed || dec1.BusyEgress || len(dec1.Hits) != 1 {
+		t.Fatalf("first established device before threshold: %+v", dec1)
+	}
+	dec2, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", d2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dec2.Allowed || !dec2.BusyEgress || !dec2.SharedNetwork || dec2.SharedReason != opentivec.SharedReasonBusyEgress || len(dec2.Hits) != 0 {
+		t.Fatalf("second established device should activate busy egress and be spared: %+v", dec2)
+	}
+	dec1Retry, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", d1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dec1Retry.Allowed || !dec1Retry.BusyEgress || len(dec1Retry.Hits) != 0 {
+		t.Fatalf("first established device should be spared once busy egress is active: %+v", dec1Retry)
+	}
+
+	// After the busy-egress window lapses during the same IP ban, established devices re-activate it.
+	now = now.Add(15 * time.Minute)
+	dec1After, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", d1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec1After.Allowed || dec1After.BusyEgress || len(dec1After.Hits) != 1 {
+		t.Fatalf("first device after busy window expiry: %+v", dec1After)
+	}
+	dec2After, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", d2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dec2After.Allowed || !dec2After.BusyEgress || len(dec2After.Hits) != 0 {
+		t.Fatalf("second device should re-activate busy egress after expiry: %+v", dec2After)
+	}
+	dec1AfterRetry, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", d1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dec1AfterRetry.Allowed || !dec1AfterRetry.BusyEgress || len(dec1AfterRetry.Hits) != 0 {
+		t.Fatalf("first device should be spared after busy egress re-activates: %+v", dec1AfterRetry)
+	}
+}
+
+func TestBusyEgressIgnoresIneligibleBlockedDevices(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	st := memory.New()
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret:              "hardening-secret",
+		Store:               st,
+		BusyEgressThreshold: 2,
+		BusyEgressWindow:    time.Hour,
+		BusyEgressDeviceAge: time.Hour,
+		Now:                 func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bannedID := opentivec.NewDeviceID()
+	bannedPre := issuedDeviceCookie(t, bannedID, now.Add(-2*time.Hour))
+	youngPre1 := issuedDeviceCookie(t, opentivec.NewDeviceID(), now.Add(-10*time.Minute))
+	youngPre2 := issuedDeviceCookie(t, opentivec.NewDeviceID(), now.Add(-10*time.Minute))
+	okPre := issuedDeviceCookie(t, opentivec.NewDeviceID(), now.Add(-2*time.Hour))
+
+	if _, err := st.PutBan(t.Context(), opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{busyEgressIPRef()}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.BanIdentifiers(t.Context(), opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(bannedID)}, false, false, 6*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	// Young pre-ban devices must not count.
+	now = now.Add(time.Minute)
+	for _, c := range []*http.Cookie{youngPre1, youngPre2} {
+		dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", c))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec.Allowed || dec.BusyEgress {
+			t.Fatalf("young device should not activate busy egress: %+v", dec)
+		}
+	}
+
+	// Devices issued after the IP ban must not count even after aging past BusyEgressDeviceAge.
+	postBan1 := issuedDeviceCookie(t, opentivec.NewDeviceID(), now)
+	postBan2 := issuedDeviceCookie(t, opentivec.NewDeviceID(), now)
+	now = now.Add(2 * time.Hour)
+	for _, c := range []*http.Cookie{postBan1, postBan2} {
+		dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", c))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec.Allowed || dec.BusyEgress {
+			t.Fatalf("post-ban device should not activate busy egress: %+v", dec)
+		}
+	}
+
+	// A directly banned device must not combine with one clean established device to activate busy egress.
+	for _, c := range []*http.Cookie{bannedPre, okPre} {
+		dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", c))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec.Allowed || dec.BusyEgress {
+			t.Fatalf("directly banned device should not count toward busy egress: %+v", dec)
+		}
+	}
+}

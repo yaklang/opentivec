@@ -498,6 +498,20 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	}
 	dec.ReleasedMs = releasedMs
 
+	// Established pre-ban devices hitting only an IP ban still contribute to busy-egress
+	// activation and renewal so an existing IP ban cannot prevent sparing them.
+	if !busyEgress && sharedReason == "" && !twin && twinErr == nil && ip != "" &&
+		len(hits) > 0 && len(e.spareEstablishedDevices(true, deviceID, issued, hits, now)) == 0 {
+		ipDigest := IdentityDigest(e.secret, KindIP, ClientNetwork(ip))
+		if e.recordBusyEgress(ctx, owner, e.deviceIdentifier(deviceID).Digest, ipDigest, issued, now) {
+			busyEgress = true
+			sharedReason = SharedReasonBusyEgress
+			dec.SharedNetwork = true
+			dec.SharedReason = SharedReasonBusyEgress
+			dec.BusyEgress = true
+		}
+	}
+
 	hits = e.spareEstablishedDevices(busyEgress, deviceID, issued, hits, now)
 	if len(hits) > 0 {
 		dec.Allowed = false
@@ -1836,18 +1850,21 @@ func cloneSpreadPolicy(p SpreadPolicy) SpreadPolicy {
 	}
 }
 
-func (e *Engine) recordBusyEgress(ctx context.Context, owner, deviceDigest, ipDigest string, issued, now time.Time) {
+func (e *Engine) recordBusyEgress(ctx context.Context, owner, deviceDigest, ipDigest string, issued, now time.Time) bool {
 	if issued.IsZero() || now.Sub(issued) < e.busyEgressDeviceAge {
-		return
+		return false
 	}
 	key := owner + "|" + deviceDigest + "|" + ipDigest
 	if e.egressCache.has(key, now) {
-		return
+		return false
 	}
-	if _, err := e.store.RecordEgressDevice(ctx, owner, ipDigest, deviceDigest, e.busyEgressWindow, e.busyEgressThreshold, now); err == nil {
-		// Renewing halfway through the window keeps the egress busy while its devices stay active.
-		e.egressCache.set(key, now, min(egressDedupWindow, e.busyEgressWindow/2))
+	busy, err := e.store.RecordEgressDevice(ctx, owner, ipDigest, deviceDigest, e.busyEgressWindow, e.busyEgressThreshold, now)
+	if err != nil {
+		return false
 	}
+	// Renewing halfway through the window keeps the egress busy while its devices stay active.
+	e.egressCache.set(key, now, min(egressDedupWindow, e.busyEgressWindow/2))
+	return busy
 }
 
 func dedupIdentifiers(primary, linked []Identifier) []Identifier {
