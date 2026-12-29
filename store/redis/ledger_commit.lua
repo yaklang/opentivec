@@ -169,31 +169,29 @@ local function matchActiveQ10(info, pairsList)
   return true
 end
 
--- The index is kept one window longer than the set. A set that outlives it was
--- last written by an older instance after every indexed timestamp had expired,
--- so the index no longer describes the set.
-local function q24IndexUsable(setPTTL, indexPTTL)
-  return indexPTTL ~= -2 and not (indexPTTL >= 0 and setPTTL >= indexPTTL)
-end
-
--- Keep in sync with quota24hCountLua and countActiveQ24Go.
-local function countActiveQ24(q24, q24z, cutoff)
-  local setPTTL = redis.call('PTTL', q24)
-  if setPTTL == -2 then
-    return 0
-  end
-  if not q24IndexUsable(setPTTL, redis.call('PTTL', q24z)) then
-    return redis.call('SCARD', q24)
-  end
-  local count = 0
-  for _, m in ipairs(redis.call('SMEMBERS', q24)) do
-    local sc = redis.call('ZSCORE', q24z, m)
-    if sc == false or tonumber(sc) > cutoff then
-      count = count + 1
+-- Members are stored as "<ms>,<name>". Names never contain a comma, so a member
+-- without one was written by an older instance since the last write here, and is
+-- active for as long as the set lives. Keep in sync with countActiveQ24 in Go.
+local function inspectQ24(q24, cutoff)
+  local info = { members = redis.call('SMEMBERS', q24), active = {}, legacy = {}, count = 0 }
+  local seen = {}
+  for _, m in ipairs(info.members) do
+    local ts, name = string.match(m, '^(%d+),(.*)$')
+    ts = tonumber(ts)
+    if ts == nil then
+      name = m
+      table.insert(info.legacy, m)
+    elseif ts > cutoff then
+      info.active[name] = math.max(ts, info.active[name] or 0)
+    else
+      name = nil
+    end
+    if name ~= nil and not seen[name] then
+      seen[name] = true
+      info.count = info.count + 1
     end
   end
-  -- A live set was written within the window, so at least one member is active.
-  return math.max(1, count)
+  return info
 end
 
 local function fmtMs(ms)
@@ -218,78 +216,7 @@ local function quotaPTTL(newest, prevNewest, pttl, nowMs, ttlMs)
   return math.max(1, ttl)
 end
 
--- Brings the index in line with the set, including writes made by older
--- instances that only know the set, then drops expired members from both.
-local function syncQ24(q24, q24z, pttl, nowMs, ttlMs)
-  if not q24IndexUsable(pttl, redis.call('PTTL', q24z)) then
-    redis.call('DEL', q24z)
-  end
-  local lastWrite = lastWriteMs(pttl, nowMs, ttlMs)
-  local untracked = {}
-  for _, m in ipairs(redis.call('SMEMBERS', q24)) do
-    untracked[m] = true
-  end
-  local newest, newestScore = nil, nil
-  local indexed = redis.call('ZRANGE', q24z, 0, -1, 'WITHSCORES')
-  for j = 1, #indexed, 2 do
-    if untracked[indexed[j]] then
-      untracked[indexed[j]] = nil
-      newest, newestScore = indexed[j], tonumber(indexed[j + 1])
-    else
-      redis.call('ZREM', q24z, indexed[j])
-    end
-  end
-  if next(untracked) ~= nil then
-    for m in pairs(untracked) do
-      redis.call('ZADD', q24z, fmtMs(lastWrite), m)
-    end
-  elseif newest and lastWrite > newestScore then
-    -- An older instance refreshed an indexed member without saying which one.
-    redis.call('ZADD', q24z, fmtMs(lastWrite), newest)
-  end
-  local cutoff = fmtMs(nowMs - ttlMs)
-  for _, m in ipairs(redis.call('ZRANGEBYSCORE', q24z, '-inf', cutoff)) do
-    redis.call('SREM', q24, m)
-  end
-  redis.call('ZREMRANGEBYSCORE', q24z, '-inf', cutoff)
-end
-
-local function newestQ24(q24z)
-  return tonumber(redis.call('ZREVRANGE', q24z, 0, 0, 'WITHSCORES')[2])
-end
-
-local function chargeQ24(q24, q24z, csv, nowMs, ttlMs, maxMembers)
-  local pttl = redis.call('PTTL', q24)
-  if pttl == -2 then
-    redis.call('DEL', q24z)
-  else
-    syncQ24(q24, q24z, pttl, nowMs, ttlMs)
-  end
-  local prevNewest = newestQ24(q24z)
-  local card = redis.call('ZCARD', q24z)
-  for item in string.gmatch(csv, '[^,]+') do
-    local score = redis.call('ZSCORE', q24z, item)
-    if score == false then
-      if card < maxMembers then
-        redis.call('ZADD', q24z, fmtMs(nowMs), item)
-        redis.call('SADD', q24, item)
-        card = card + 1
-      end
-    elseif nowMs > tonumber(score) then
-      redis.call('ZADD', q24z, fmtMs(nowMs), item)
-    end
-  end
-  local newest = newestQ24(q24z)
-  if newest == nil then
-    redis.call('DEL', q24, q24z)
-    return
-  end
-  local ttl = quotaPTTL(newest, prevNewest, pttl, nowMs, ttlMs)
-  redis.call('PEXPIRE', q24, fmtMs(ttl))
-  redis.call('PEXPIRE', q24z, fmtMs(ttl + ttlMs))
-end
-
-local function newestQ10(active)
+local function newestMs(active)
   local newest = nil
   for _, v in pairs(active) do
     local ts = tonumber(v)
@@ -298,6 +225,49 @@ local function newestQ10(active)
     end
   end
   return newest
+end
+
+local function chargeQ24(q24, csv, nowMs, ttlMs, maxMembers)
+  local pttl = redis.call('PTTL', q24)
+  local cutoff = nowMs - ttlMs
+  local info = inspectQ24(q24, cutoff)
+  local active = info.active
+  local lastWrite = lastWriteMs(pttl, nowMs, ttlMs)
+  if lastWrite > cutoff then
+    for _, name in ipairs(info.legacy) do
+      active[name] = math.max(lastWrite, active[name] or 0)
+    end
+  end
+  local prevNewest = newestMs(active)
+  local count = 0
+  for _ in pairs(active) do
+    count = count + 1
+  end
+  for name in string.gmatch(csv, '[^,]+') do
+    if active[name] ~= nil then
+      active[name] = math.max(nowMs, active[name])
+    elseif count < maxMembers then
+      active[name] = nowMs
+      count = count + 1
+    end
+  end
+  local newest = newestMs(active)
+  if newest == nil then
+    redis.call('DEL', q24)
+    return
+  end
+  local keep = {}
+  for name, ts in pairs(active) do
+    local member = fmtMs(ts) .. ',' .. name
+    keep[member] = true
+    redis.call('SADD', q24, member)
+  end
+  for _, member in ipairs(info.members) do
+    if not keep[member] then
+      redis.call('SREM', q24, member)
+    end
+  end
+  redis.call('PEXPIRE', q24, fmtMs(quotaPTTL(newest, prevNewest, pttl, nowMs, ttlMs)))
 end
 
 local function chargeQ10(q10, csv, info, nowMs, ttlMs, maxMembers)
@@ -320,7 +290,7 @@ local function chargeQ10(q10, csv, info, nowMs, ttlMs, maxMembers)
       end
     end
   end
-  local prevNewest = newestQ10(active)
+  local prevNewest = newestMs(active)
   local ts = math.max(2, nowMs)
   for item in string.gmatch(csv, '[^,]+') do
     local existing = active[item]
@@ -333,7 +303,7 @@ local function chargeQ10(q10, csv, info, nowMs, ttlMs, maxMembers)
       redis.call('HSET', q10, item, active[item])
     end
   end
-  local newest = newestQ10(active)
+  local newest = newestMs(active)
   if newest == nil then
     redis.call('DEL', q10)
     return
@@ -341,9 +311,9 @@ local function chargeQ10(q10, csv, info, nowMs, ttlMs, maxMembers)
   redis.call('PEXPIRE', q10, fmtMs(quotaPTTL(newest, prevNewest, pttl, nowMs, ttlMs)))
 end
 
-local function chargeQuota(q24, q24z, q10, qs, nowSec, nowMs, cfg, q24CSV, q10CSV, recSlow, slowMem, q10Info)
+local function chargeQuota(q24, q10, qs, nowSec, nowMs, cfg, q24CSV, q10CSV, recSlow, slowMem, q10Info)
   if q24CSV ~= '' then
-    chargeQ24(q24, q24z, q24CSV, nowMs, cfg.q24TTL * 1000, cfg.maxQuotaMem)
+    chargeQ24(q24, q24CSV, nowMs, cfg.q24TTL * 1000, cfg.maxQuotaMem)
   end
   if q10CSV ~= '' then
     chargeQ10(q10, q10CSV, q10Info, nowMs, cfg.q10TTL * 1000, cfg.maxQuotaMem)
@@ -356,8 +326,8 @@ local function chargeQuota(q24, q24z, q10, qs, nowSec, nowMs, cfg, q24CSV, q10CS
   end
 end
 
-local function checkQuotaTypes(q24, q24z, q10, qs)
-  return keyTypeOK(q24, 'set') and keyTypeOK(q24z, 'zset') and keyTypeOK(q10, 'hash') and keyTypeOK(qs, 'zset')
+local function checkQuotaTypes(q24, q10, qs)
+  return keyTypeOK(q24, 'set') and keyTypeOK(q10, 'hash') and keyTypeOK(qs, 'zset')
 end
 
 local function advanceHold(holdKey, netHundredths, nowSec, cfg)
@@ -545,13 +515,12 @@ local numTargets = tonumber(nextArg())
 local seenProfiles = {}
 local plan = {}
 for t = 0, numTargets - 1 do
-  local base = numPre + t * 6
+  local base = numPre + t * 5
   local pKey = KEYS[base + 1]
   local q24Key = KEYS[base + 2]
-  local q24zKey = KEYS[base + 3]
-  local q10Key = KEYS[base + 4]
-  local qsKey = KEYS[base + 5]
-  local holdKey = KEYS[base + 6]
+  local q10Key = KEYS[base + 3]
+  local qsKey = KEYS[base + 4]
+  local holdKey = KEYS[base + 5]
   if seenProfiles[pKey] then
     return { 'DUPLICATE_TARGET' }
   end
@@ -597,7 +566,7 @@ for t = 0, numTargets - 1 do
   if useHold == 1 and not keyTypeOK(holdKey, 'hash') then
     return redis.error_reply('WRONGTYPE entity hold ledger')
   end
-  if (inp.hasQuota == 1 or hasExpQuota == 1) and not checkQuotaTypes(q24Key, q24zKey, q10Key, qsKey) then
+  if (inp.hasQuota == 1 or hasExpQuota == 1) and not checkQuotaTypes(q24Key, q10Key, qsKey) then
     return redis.error_reply('WRONGTYPE entity quota ledger')
   end
 
@@ -616,7 +585,7 @@ for t = 0, numTargets - 1 do
     if hasExpQ10 == 1 and not matchActiveQ10(q10Info, expQ10Pairs) then
       return { 'CONFLICT' }
     end
-    local q24Count = countActiveQ24(q24Key, q24zKey, nowMs - cfg.q24TTL * 1000)
+    local q24Count = inspectQ24(q24Key, nowMs - cfg.q24TTL * 1000).count
     if q24Count ~= expQ24 or
        redis.call('ZCOUNT', qsKey, nowSec - cfg.q24TTL, '+inf') ~= expS24 or
        redis.call('ZCOUNT', qsKey, nowSec - cfg.qsTTL, '+inf') ~= expS7d then
@@ -635,7 +604,7 @@ for t = 0, numTargets - 1 do
       return { 'HOLD_INVALID' }
     end
   end
-  table.insert(plan, { pKey = pKey, q24Key = q24Key, q24zKey = q24zKey, q10Key = q10Key, qsKey = qsKey, holdKey = holdKey, inp = inp, rk = rk, hd = hd, q10Info = q10Info })
+  table.insert(plan, { pKey = pKey, q24Key = q24Key, q10Key = q10Key, qsKey = qsKey, holdKey = holdKey, inp = inp, rk = rk, hd = hd, q10Info = q10Info })
 end
 
 local out = { 'OK' }
@@ -658,7 +627,7 @@ for _, item in ipairs(plan) do
     redis.call('EXPIRE', item.pKey, cfg.profileTTL)
   end
   if inp.hasQuota == 1 then
-    chargeQuota(item.q24Key, item.q24zKey, item.q10Key, item.qsKey, nowSec, nowMs, cfg, inp.q24CSV, inp.q10CSV, inp.recSlow, inp.slowMem, item.q10Info)
+    chargeQuota(item.q24Key, item.q10Key, item.qsKey, nowSec, nowMs, cfg, inp.q24CSV, inp.q10CSV, inp.recSlow, inp.slowMem, item.q10Info)
   end
   if useHold == 1 then
     if hd.level > 0 then

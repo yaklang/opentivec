@@ -1729,7 +1729,7 @@ func TestLegacyQuotaReadDuringConcurrentMigration(t *testing.T) {
 		t.Fatalf("Shapes24h after migration = %d, want 2", got)
 	}
 
-	// Concurrent readers racing with a live legacy SET -> ZSET migration must never see ErrScoringRead.
+	// Concurrent readers racing with a live legacy SET migration must never see ErrScoringRead.
 	devConc := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-legacy-conc"}
 	q24Conc := writerStore.QuotaKey24h(owner, devConc.Kind, devConc.Digest)
 	if _, err := mr.SAdd(q24Conc, "legacyA"); err != nil {
@@ -2108,14 +2108,14 @@ func TestQuota24hPreservesSetTypeForMixedAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SMembers q24 at +11h: %v", err)
 	}
-	if slices.Contains(members, "legacyA") {
+	if slices.ContainsFunc(members, func(m string) bool { return strings.HasSuffix(m, "legacyA") }) {
 		t.Fatalf("expired legacyA still in q24 SET after prune: %v", members)
 	}
 	if len(members) != 4 {
 		t.Fatalf("q24 SET members at +11h = %v, want 4", members)
 	}
 
-	// Strict cluster slot mode without hash tags still reads quotas cleanly via single-key commands.
+	// Strict cluster slot mode without hash tags still reads quotas.
 	untaggedStrict := redis.New(client, redis.WithPrefix("dd:"), redis.WithStrictClusterSlots(true))
 	devUntagged := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-untagged-strict"}
 	uQ24 := untaggedStrict.QuotaKey24h(owner, devUntagged.Kind, devUntagged.Digest)
@@ -2190,32 +2190,6 @@ func TestQuota24hPreservesSetTypeForMixedAndRollback(t *testing.T) {
 	close(errCh)
 	for e := range errCh {
 		t.Fatal(e)
-	}
-
-	// Corrupt sidecar q24z key surfaces ErrScoringRead on read and aborts commits atomically.
-	devBadZ := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-bad-q24z"}
-	devCleanZ := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-clean-q24z"}
-	badZKey := strings.Replace(s.QuotaKey24h(owner, devBadZ.Kind, devBadZ.Digest), ":q24:", ":q24z:", 1)
-	mr.Set(badZKey, "corrupt-string")
-	badZRead, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
-		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{devBadZ},
-		ReadQuotas: true, Now: at11h,
-	})
-	if !errors.Is(err, redis.ErrScoringRead) || badZRead.Quotas != nil {
-		t.Fatalf("corrupt q24z read: res=%+v err=%v, want ErrScoringRead", badZRead, err)
-	}
-	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
-		Owner: owner,
-		Now:   at11h,
-		Targets: []redis.LedgerCommitTarget{
-			{ID: devCleanZ, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
-			{ID: devBadZ, Signal: ledger.EvidenceSignal{ShapeKeys: []string{"s1"}}},
-		},
-	}); err == nil {
-		t.Fatal("corrupt q24z commit: expected error, got nil")
-	}
-	if mr.Exists(s.ProfileKey(owner, devCleanZ.Kind, devCleanZ.Digest)) {
-		t.Fatal("corrupt q24z on target 2 must abort writes on target 1")
 	}
 }
 
@@ -2315,11 +2289,17 @@ func (f *quotaFixture) wantShapes(want int) {
 	}
 }
 
+// wantMembers checks the stored shapes, ignoring their timestamps.
 func (f *quotaFixture) wantMembers(want ...string) {
 	f.t.Helper()
 	got, err := f.client.SMembers(f.t.Context(), f.q24()).Result()
 	if err != nil {
 		f.t.Fatal(err)
+	}
+	for i, m := range got {
+		if _, name, ok := strings.Cut(m, ","); ok {
+			got[i] = name
+		}
 	}
 	slices.Sort(got)
 	if !slices.Equal(got, want) {
@@ -2328,7 +2308,7 @@ func (f *quotaFixture) wantMembers(want ...string) {
 }
 
 func TestQuota24hMixedVersionsKeepMemberExpiry(t *testing.T) {
-	t.Run("older write extends the set past an indexed member", func(t *testing.T) {
+	t.Run("older write extends the set past a timestamped member", func(t *testing.T) {
 		f := newQuotaFixture(t, 2, redis.WithClusterHashTags(true))
 		f.write("a")
 		f.at(12 * time.Hour)
@@ -2345,7 +2325,7 @@ func TestQuota24hMixedVersionsKeepMemberExpiry(t *testing.T) {
 		f.at(36 * time.Hour)
 		f.wantShapes(1)
 	})
-	t.Run("older write refreshes an indexed member", func(t *testing.T) {
+	t.Run("older write refreshes the only member", func(t *testing.T) {
 		f := newQuotaFixture(t, 2, redis.WithClusterHashTags(true))
 		f.write("a")
 		f.at(12 * time.Hour)
@@ -2369,27 +2349,60 @@ func TestQuota24hMixedVersionsKeepMemberExpiry(t *testing.T) {
 		f.write("c")
 		f.wantMembers("a", "b", "c")
 	})
-	t.Run("single-key reads agree with the script", func(t *testing.T) {
-		f := newQuotaFixture(t, 2)
-		strict := redis.New(f.client, redis.WithPrefix("dd:"), redis.WithStrictClusterSlots(true))
-		check := func(d time.Duration, want int) {
-			t.Helper()
-			f.at(d)
-			f.wantShapes(want)
-			if got := f.read(strict).Shapes24h; got != want {
-				t.Fatalf("single-key Shapes24h at +%v = %d, want %d", d, got, want)
+	t.Run("older write refreshes one of several members", func(t *testing.T) {
+		for _, refreshed := range []string{"a", "b"} {
+			f := newQuotaFixture(t, 3, redis.WithClusterHashTags(true))
+			f.write("a")
+			f.at(6 * time.Hour)
+			f.write("b")
+			f.at(12 * time.Hour)
+			f.oldWrite(refreshed)
+			f.wantShapes(2)
+			f.at(25 * time.Hour)
+			if refreshed == "b" {
+				f.wantShapes(1)
+				f.write("c")
+				f.wantMembers("b", "c")
+				continue
 			}
+			f.wantShapes(2)
+			f.write("c")
+			f.wantMembers("a", "b", "c")
+			f.at(31 * time.Hour)
+			f.write("a")
+			f.wantMembers("a", "c")
 		}
-		f.write("a")
-		f.at(12 * time.Hour)
-		f.oldWrite("b")
-		check(12*time.Hour, 2)
-		check(25*time.Hour, 1)
-		check(36*time.Hour, 0)
-		f.oldWrite("a")
-		f.oldWrite("b")
-		check(37*time.Hour, 2)
 	})
+	t.Run("older writes add and refresh members", func(t *testing.T) {
+		f := newQuotaFixture(t, 4, redis.WithClusterHashTags(true))
+		f.write("a")
+		f.write("b")
+		f.at(12 * time.Hour)
+		f.oldWrite("c")
+		f.oldWrite("a")
+		f.at(25 * time.Hour)
+		f.wantShapes(2)
+		f.write("d")
+		f.wantMembers("a", "c", "d")
+	})
+}
+
+func TestQuota24hDelayedCommitKeepsRequestTime(t *testing.T) {
+	f := newQuotaFixture(t, 2, redis.WithClusterHashTags(true))
+	f.mr.FastForward(500 * time.Millisecond) // the first commit reaches Redis late
+	requested := f.now
+	f.now = f.now.Add(500 * time.Millisecond)
+	delayed := *f
+	delayed.now = requested
+	delayed.write("a")
+	f.at(12 * time.Hour)
+	f.write("b")
+	f.at(24*time.Hour - time.Millisecond)
+	f.wantShapes(2)
+	f.at(24*time.Hour + 200*time.Millisecond)
+	f.wantShapes(1)
+	f.write("c")
+	f.wantMembers("b", "c")
 }
 
 func TestLegacyQuotaMigrationKeepsMillisecondExpiry(t *testing.T) {
