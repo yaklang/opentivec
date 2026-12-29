@@ -702,9 +702,6 @@ func resolveFeedbackFeatures(
 	if len(fb.Identifiers) == 0 {
 		return telemetry.RiskFeatures{}, nil, "", nil, false, false
 	}
-	if overlapsCandidateLoss(owner, fb.Identifiers, ts.Add(-triggerWin), ts, opts) {
-		return telemetry.RiskFeatures{}, nil, "", nil, false, true
-	}
 	bestIdx := -1
 	for i := range decisions {
 		d := &decisions[i]
@@ -717,6 +714,14 @@ func resolveFeedbackFeatures(
 		if bestIdx < 0 || d.ts.After(decisions[bestIdx].ts) {
 			bestIdx = i
 		}
+	}
+	// A missing decision can only displace the choice if it is at least as recent.
+	start := ts.Add(-triggerWin)
+	if bestIdx >= 0 {
+		start = decisions[bestIdx].ts
+	}
+	if overlapsCandidateLoss(owner, fb.Identifiers, start, ts, opts) {
+		return telemetry.RiskFeatures{}, nil, "", nil, false, true
 	}
 	if bestIdx < 0 {
 		return telemetry.RiskFeatures{}, nil, "", nil, false, false

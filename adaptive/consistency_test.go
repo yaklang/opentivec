@@ -908,9 +908,9 @@ func TestSparseLinkLossesResizeAndBlockedAnchorDemotion(t *testing.T) {
 
 func TestNormalTrafficRotationStillTrainsRisk(t *testing.T) {
 	l := riskLearner(t, adaptive.Config{}, nil)
-	// More than 4096 ring slots + 512 sampled slots + 16384 / 4 identities.
+	// More than 4096 ring slots + 512 sampled slots + 32768 / 4 identities.
 	// Use the same timestamp so a spurious wildcard would cover every pair.
-	for i := range 10000 {
+	for i := range 13000 {
 		id := fmt.Sprint("visitor-", i)
 		d := riskDecision(id, id, "", 0)
 		d.Decision.Identifiers = []telemetry.DigestRef{
@@ -933,6 +933,37 @@ func TestNormalTrafficRotationStillTrainsRisk(t *testing.T) {
 	got := l.Step(now).Risk
 	if got.LossTaintedBans != 0 || got.TrainPositives+got.ValPositives != 64 || !got.Published {
 		t.Fatalf("normal traffic starved risk training: %+v", got)
+	}
+}
+
+func TestSteadyTrafficRotationKeepsUnrelatedPairs(t *testing.T) {
+	l := riskLearner(t, adaptive.Config{}, nil)
+	for i := range 70000 {
+		id := fmt.Sprint("visitor-", i)
+		l.Ingest(riskDecision(id, id, "", time.Duration(i)*24*time.Hour/70000), "")
+	}
+	for i := range 64 {
+		id := fmt.Sprint("bad-", i)
+		at := 22*time.Hour + time.Duration(i)*2*time.Hour/64
+		l.Ingest(riskDecision(id, id, "", at), "")
+		l.Ingest(riskBan("ban-"+id, "device", id, at+time.Second), "")
+	}
+	ds := rollingRiskDataset(l, 25*time.Hour)
+	if ds.LossTaintedBans != 0 || ds.Positives != 64 {
+		t.Fatalf("got %d positives and %d tainted bans, want 64 and 0", ds.Positives, ds.LossTaintedBans)
+	}
+}
+
+func TestNormalRotationDoesNotReportFeedbackLosses(t *testing.T) {
+	l := riskLearner(t, adaptive.Config{}, nil)
+	for i := range 5000 {
+		id := fmt.Sprint("visitor-", i)
+		l.Ingest(riskDecision(id, id, "", time.Duration(i)*time.Millisecond), "")
+	}
+	for _, source := range []*adaptive.Learner{l, riskLearner(t, adaptive.Config{}, l)} {
+		if n := len(source.FeedbackLosses(riskEpoch.Add(time.Minute))); n != 0 {
+			t.Errorf("ordinary rotation reported %d feedback losses", n)
+		}
 	}
 }
 

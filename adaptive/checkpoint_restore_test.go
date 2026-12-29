@@ -91,8 +91,8 @@ func TestRestoreMergesBucketsWithTheSameID(t *testing.T) {
 		t.Errorf("restored %d decisions, want 2", got)
 	}
 	w.compact(at.Add(365 * 24 * time.Hour))
-	if len(w.decisionReservoir.buckets) != 0 || len(w.residentDecCount) != 0 || len(w.residentIDs) != 0 {
-		t.Errorf("references outlived their decisions: buckets=%d decisions=%v ids=%v",
-			len(w.decisionReservoir.buckets), w.residentDecCount, w.residentIDs)
+	if len(w.decisionReservoir.buckets) != 0 || len(w.residentDecCount) != 0 {
+		t.Errorf("references outlived their decisions: buckets=%d decisions=%v",
+			len(w.decisionReservoir.buckets), w.residentDecCount)
 	}
 }

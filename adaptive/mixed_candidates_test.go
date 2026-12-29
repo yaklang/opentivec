@@ -63,3 +63,27 @@ func TestMixedIdentifierCandidateRotation(t *testing.T) {
 		})
 	}
 }
+
+func TestDelayedBanAfterDisjointCandidateRotation(t *testing.T) {
+	cfg := adaptive.Config{}
+	l := riskLearner(t, cfg, nil)
+	l.Ingest(riskDecision("earlier", "", "user", 0), "")
+	later := riskDecision("later", "device", "", time.Second)
+	later.Decision.Allowed = false
+	l.Ingest(later, "")
+	for i := range 4096 {
+		ev := riskDecision(fmt.Sprint("other", i), "other", "", 2*time.Second)
+		ev.Decision.Allowed = false
+		l.Ingest(ev, "")
+	}
+
+	ban := riskBan("ban", "device", "device", 3*time.Second)
+	ban.Ban.Identifiers = append(ban.Ban.Identifiers, telemetry.DigestRef{Kind: "subject", Digest: "user"})
+	for _, source := range []*adaptive.Learner{l, riskLearner(t, cfg, l)} {
+		source.Ingest(ban, "")
+		ds := rollingRiskDataset(source, time.Minute)
+		if ds.Positives != 0 || ds.LossTaintedBans != 1 {
+			t.Errorf("positives = %d, tainted bans = %d, want 0 and 1", ds.Positives, ds.LossTaintedBans)
+		}
+	}
+}

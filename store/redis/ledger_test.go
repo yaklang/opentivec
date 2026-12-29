@@ -1026,6 +1026,40 @@ func TestLiftEntityLiftsListedIsolatedBan(t *testing.T) {
 	}
 }
 
+func TestLiftEntityKeepsOtherTenantIsolatedBan(t *testing.T) {
+	for _, tags := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%v", tags), func(t *testing.T) {
+			s, mr := newTestStore(t, redis.WithClusterHashTags(tags))
+			ctx, now := t.Context(), time.Now()
+			const host = "app.example.com"
+			dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d1"}
+			put := func(tenant string) string {
+				t.Helper()
+				hit, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{
+					Host: host, Tenant: tenant, SiteScope: "site", ID: dev, Revision: "0:0", Now: now,
+				})
+				if err != nil || hit.Entity == "" {
+					t.Fatalf("PutIsolatedBan(%s) = %+v, err=%v", tenant, hit, err)
+				}
+				return hit.Entity
+			}
+			first, second := put("first"), put("second")
+			if err := s.LiftEntity(ctx, host, first, now); err != nil {
+				t.Fatal(err)
+			}
+			hit, err := s.IsIsolatedBanned(ctx, redis.IsolatedBanQuery{
+				Host: host, Tenant: "second", SiteScope: "site", ID: dev, Now: now,
+			})
+			if err != nil || hit.Entity != second {
+				t.Fatalf("remaining ban = %+v, err=%v, want %s", hit, err, second)
+			}
+			if !mr.Exists(s.ReleaseKey(opentivec.Owner(host, "first"), dev)) || mr.Exists(s.ReleaseKey(host, dev)) {
+				t.Fatal("expected a release mark only for the lifted tenant")
+			}
+		})
+	}
+}
+
 func TestIsolatedBanProfileExpires(t *testing.T) {
 	const profileTTL = 5 * time.Minute
 	for _, tc := range []struct {

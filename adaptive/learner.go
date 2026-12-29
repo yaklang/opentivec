@@ -623,7 +623,7 @@ func (l *Learner) riskDatasetOptionsLocked(now time.Time) train.RiskDatasetOptio
 		BanLosses:               l.window.banLosses.export(),
 		LiftLosses:              l.window.liftLosses.export(),
 		ScopedTriggerLosses:     l.window.scopedTriggerLosses.export(),
-		ScopedCandidateLosses:   l.window.appendRotationLosses(l.window.scopedCandidateLosses.export()),
+		ScopedCandidateLosses:   l.window.candidateLosses(),
 		MaxEntityCleanWeight:    l.cfg.MaxEntityCleanWeight,
 	}
 }

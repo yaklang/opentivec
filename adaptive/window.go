@@ -40,6 +40,17 @@ type RiskFeedbackEntry struct {
 	worstIdx   int
 	Event      telemetry.Event   `json:"event"`
 	Candidates []telemetry.Event `json:"candidates,omitempty"`
+
+	// Latest possible trigger that rotated out before this event arrived,
+	// and the identifier key it matched.
+	MissingKey string    `json:"missing_key,omitempty"`
+	MissingAt  time.Time `json:"missing_at,omitzero"`
+}
+
+func (e *RiskFeedbackEntry) recordMissing(key string, at time.Time) {
+	if at.After(e.MissingAt) {
+		e.MissingKey, e.MissingAt = key, at
+	}
 }
 
 func compareCandidateCanonical(evA telemetry.Event, keyA string, evB telemetry.Event, keyB string) int {
@@ -189,15 +200,12 @@ type WindowSnapshot struct {
 	LiftLosses            map[string][]telemetry.TimeRange `json:"lift_losses,omitempty"`
 	ScopedTriggerLosses   map[string][]telemetry.TimeRange `json:"scoped_trigger_losses,omitempty"`
 	ScopedCandidateLosses map[string][]telemetry.TimeRange `json:"scoped_candidate_losses,omitempty"`
-	RotationLosses        map[string][]telemetry.TimeRange `json:"rotation_losses,omitempty"`
+	RotationLosses        map[string][]telemetry.TimeRange `json:"rotation_losses,omitempty"` // Legacy; read only.
+	RotationHistory       *rotationSnapshot                `json:"rotation_history,omitempty"`
 	KnownRecovered        map[string]time.Time             `json:"known_recovered,omitempty"`
 	KnownSplit            map[string]time.Time             `json:"known_split,omitempty"`
 	SeenKeys              []string                         `json:"seen_keys,omitempty"`
 	SeenKeysSaved         bool                             `json:"seen_keys_saved,omitempty"`
-}
-
-type decisionID struct {
-	owner, kind, digest string
 }
 
 type rollingWindow struct {
@@ -223,8 +231,7 @@ type rollingWindow struct {
 	fingerEvents       eventRing
 	decisionReservoir  *decisionReservoir
 	residentDecCount   map[string]int
-	residentIDs        map[decisionID]int
-	rotationLosses     map[string]*lossTracker
+	rotations          rotationHistory
 
 	// Only batch handoff and individual namespace writes need this lock.
 	// The producer never waits for training, window traversal or serialization.
@@ -279,8 +286,6 @@ func newRollingWindow(cfg normalizedConfig) *rollingWindow {
 		fingerEvents:        newEventRing(cfg.MaxFingerEvents),
 		decisionReservoir:   newDecisionReservoir(decisionSpan, cfg.MaxDecisionEvents),
 		residentDecCount:    make(map[string]int),
-		residentIDs:         make(map[decisionID]int),
-		rotationLosses:      make(map[string]*lossTracker),
 		riskNamespaces:      make(map[string]riskNamespace),
 		activeBanIndex:      make(map[string][]*RiskFeedbackEntry),
 		entityLinks:         newIdentityLinkTable(max(256, cfg.MaxDecisionEvents), quarantineRetention),
@@ -403,29 +408,35 @@ func (w *rollingWindow) allOverflowLosses(now time.Time) []telemetry.TimeRange {
 			merged.recordAll(spans)
 		}
 	}
-	for _, tr := range w.rotationLosses {
-		merged.recordAll(tr.spans)
-	}
 	return merged.export()
 }
 
-func (w *rollingWindow) retainDecisionRef(key string, ev telemetry.Event) {
-	if key == "" {
-		return
-	}
-	w.residentDecCount[key]++
-	if w.residentDecCount[key] == 1 {
-		for _, r := range decisionTriggerRefs(ev.Decision) {
-			w.residentIDs[decisionID{ev.Owner, r.Kind, r.Digest}]++
-		}
+func (w *rollingWindow) retainDecisionRef(key string) {
+	if key != "" {
+		w.residentDecCount[key]++
 	}
 }
 
-func (w *rollingWindow) appendRotationLosses(dst map[string][]telTimeRange) map[string][]telTimeRange {
-	if len(w.rotationLosses) > 0 && dst == nil {
-		dst = make(map[string][]telTimeRange, len(w.rotationLosses))
+// candidateLosses combines real drops with the rotated decisions that live
+// bans could have selected.
+func (w *rollingWindow) candidateLosses() map[string][]telTimeRange {
+	missing := make(map[string]*lossTracker)
+	w.forEachRiskEntry(func(e *RiskFeedbackEntry) {
+		if e.MissingAt.IsZero() {
+			return
+		}
+		tr := missing[e.MissingKey]
+		if tr == nil {
+			tr = &lossTracker{limit: maxScopedPerKeySpans}
+			missing[e.MissingKey] = tr
+		}
+		tr.record(telTimeRange{Start: e.MissingAt, End: e.MissingAt})
+	})
+	dst := w.scopedCandidateLosses.export()
+	if len(missing) > 0 && dst == nil {
+		dst = make(map[string][]telTimeRange, len(missing))
 	}
-	for k, tr := range w.rotationLosses {
+	for k, tr := range missing {
 		dst[k] = append(dst[k], tr.spans...)
 	}
 	return dst
@@ -532,14 +543,6 @@ func (w *rollingWindow) releaseDecisionRef(key string, ev telemetry.Event, byOve
 		return false
 	}
 	delete(w.residentDecCount, key)
-	for _, r := range decisionTriggerRefs(ev.Decision) {
-		id := decisionID{ev.Owner, r.Kind, r.Digest}
-		w.residentIDs[id]--
-		if w.residentIDs[id] == 0 {
-			delete(w.residentIDs, id)
-			delete(w.rotationLosses, ev.Owner+"\x00"+r.Kind+"\x00"+r.Digest)
-		}
-	}
 	if byOverflow {
 		w.recordCandidateLoss(ev)
 	}
@@ -549,7 +552,7 @@ func (w *rollingWindow) releaseDecisionRef(key string, ev telemetry.Event, byOve
 func (w *rollingWindow) pushOverflowCandidate(key string, ev telemetry.Event) {
 	inserted, evicted, hasEvicted := w.overflowCandidates.push(key, ev)
 	if inserted {
-		w.retainDecisionRef(key, ev)
+		w.retainDecisionRef(key)
 		if hasEvicted {
 			w.releaseDecisionRef(evicted.key, evicted.ev, true)
 		}
@@ -569,20 +572,10 @@ func (w *rollingWindow) releaseRawDecision(key string, ev telemetry.Event, cutof
 			return true
 		})
 	}
-	if !w.releaseDecisionRef(key, ev, false) || expired || ev.Time.IsZero() {
-		return
-	}
-	// A delayed ban can take another decision with the same identifier.
-	// Track only these conflicts, independently of the real drop budget.
-	for _, r := range decisionTriggerRefs(ev.Decision) {
-		if r.Kind == "" || r.Digest == "" || w.residentIDs[decisionID{ev.Owner, r.Kind, r.Digest}] == 0 {
-			continue
-		}
-		k := ev.Owner + "\x00" + r.Kind + "\x00" + r.Digest
-		if w.rotationLosses[k] == nil {
-			w.rotationLosses[k] = &lossTracker{limit: maxScopedPerKeySpans}
-		}
-		w.rotationLosses[k].record(telTimeRange{Start: ev.Time, End: ev.Time})
+	// Bans that already arrived kept their matches above. Later ones may
+	// match a resident decision through a different identifier.
+	if w.releaseDecisionRef(key, ev, false) && !expired {
+		w.rotations.record(ev)
 	}
 }
 
@@ -595,7 +588,7 @@ func (w *rollingWindow) bindCandidateToEntry(
 ) {
 	inserted, dispKey, dispEv, hasDisp := entry.addCandidate(dKey, dev, candCap)
 	if inserted {
-		w.retainDecisionRef(dKey, dev)
+		w.retainDecisionRef(dKey)
 	}
 	if inserted && hasDisp {
 		// A late decision can displace a candidate after both raw buffers rotated.
@@ -1003,7 +996,7 @@ func (w *rollingWindow) ingest(ev telemetry.Event, key string) {
 	case telemetry.KindDecision:
 		w.entityLinks.observe(ev.Owner, ev.Decision.DeviceDigest, ev.Decision.Identifiers, ev.Time)
 		dropped := w.triggerDecisions.push(key, ev)
-		w.retainDecisionRef(key, ev)
+		w.retainDecisionRef(key)
 		candCap := w.candidateCap()
 		w.visitMatchingBans(ev, func(entry *RiskFeedbackEntry) bool {
 			w.bindCandidateToEntry(entry, key, ev, candCap, true)
@@ -1013,7 +1006,7 @@ func (w *rollingWindow) ingest(ev telemetry.Event, key string) {
 			if w.decisionReservoir.add(ev, key, func(ek string, eev telemetry.Event) {
 				w.releaseRawDecision(ek, eev, time.Time{})
 			}) {
-				w.retainDecisionRef(key, ev)
+				w.retainDecisionRef(key)
 			}
 		}
 		if dropped.key != "" {
@@ -1024,6 +1017,7 @@ func (w *rollingWindow) ingest(ev telemetry.Event, key string) {
 		w.entityLinks.observe(ev.Owner, "", ev.Ban.Identifiers, ev.Time)
 		entry := &RiskFeedbackEntry{Event: ev}
 		w.collectBanTriggerCandidates(entry)
+		w.rotations.annotate(entry, w.triggerWindow)
 		w.pushRiskEntry(entry)
 
 	case telemetry.KindLift:
@@ -1036,6 +1030,7 @@ func (w *rollingWindow) ingest(ev telemetry.Event, key string) {
 		}
 		entry := &RiskFeedbackEntry{Event: ev}
 		w.collectBanTriggerCandidates(entry)
+		w.rotations.annotate(entry, w.triggerWindow)
 		w.pushRiskEntry(entry)
 	}
 }
@@ -1106,6 +1101,10 @@ func (w *rollingWindow) compact(now time.Time) {
 		w.releaseDecisionRef(k, dev, false)
 	})
 	w.fingerEvents.compactBefore(now.Add(-w.trainWindow))
+	// A decision can trigger a ban for TriggerWindow, and that ban yields a
+	// positive for RiskFeedbackWindow. Move the cutoff before the reservoir
+	// releases old decisions.
+	w.rotations.compactBefore(now.Add(-(w.riskFeedbackWindow + w.triggerWindow)))
 	w.decisionReservoir.compactBefore(decCutoff, func(k string, dev telemetry.Event) {
 		w.releaseRawDecision(k, dev, trigCutoff)
 	})
@@ -1114,12 +1113,6 @@ func (w *rollingWindow) compact(now time.Time) {
 	w.liftLosses.compactBefore(lossCutoff)
 	w.scopedTriggerLosses.compactBefore(lossCutoff)
 	w.scopedCandidateLosses.compactBefore(lossCutoff)
-	for k, tr := range w.rotationLosses {
-		tr.compactBefore(lossCutoff)
-		if len(tr.spans) == 0 {
-			delete(w.rotationLosses, k)
-		}
-	}
 	w.entityLinks.compact(now)
 
 	stateHorizon := max(w.feedbackWindow, w.probationTTL)
@@ -1239,6 +1232,8 @@ func (w *rollingWindow) exportRiskEntries() []RiskFeedbackEntry {
 		out = append(out, RiskFeedbackEntry{
 			Event:      cloneEventImmutable(entry.Event),
 			Candidates: entry.sortedCandidatesCloned(),
+			MissingKey: entry.MissingKey,
+			MissingAt:  entry.MissingAt,
 		})
 	})
 	return out
@@ -1260,7 +1255,7 @@ func (w *rollingWindow) snapshot() WindowSnapshot {
 		LiftLosses:            w.liftLosses.export(),
 		ScopedTriggerLosses:   w.scopedTriggerLosses.export(),
 		ScopedCandidateLosses: w.scopedCandidateLosses.export(),
-		RotationLosses:        w.appendRotationLosses(nil),
+		RotationHistory:       w.rotations.snapshot(),
 		KnownRecovered:        maps.Clone(w.knownRecovered),
 		KnownSplit:            maps.Clone(w.knownSplit),
 		SeenKeys:              w.orderedSeenKeys(),
@@ -1279,8 +1274,7 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 	w.fingerEvents = newEventRing(w.maxFingerEvents)
 	w.decisionReservoir = newDecisionReservoir(decisionSpan, w.maxDecisionEvents)
 	w.residentDecCount = make(map[string]int)
-	w.residentIDs = make(map[decisionID]int)
-	w.rotationLosses = make(map[string]*lossTracker)
+	w.rotations.restore(snap.RotationHistory, snap.RotationLosses)
 	w.riskRing = nil
 	w.riskHead = 0
 	w.riskCount = 0
@@ -1310,7 +1304,9 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 	}
 	trimCredentials(w.knownRecovered, w.maxCredentials)
 	trimCredentials(w.knownSplit, w.maxCredentials)
-	rebinned := w.decisionReservoir.restoreBuckets(snap.DecisionBuckets, w.retainDecisionRef)
+	rebinned := w.decisionReservoir.restoreBuckets(snap.DecisionBuckets, func(key string, _ telemetry.Event) {
+		w.retainDecisionRef(key)
+	})
 	if len(snap.DecisionBuckets) > 0 {
 		if seedSeenFromEvents {
 			for _, bs := range snap.DecisionBuckets {
@@ -1328,7 +1324,7 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 			if w.decisionReservoir.add(cloneEventImmutable(ev), k, func(ek string, eev telemetry.Event) {
 				w.releaseDecisionRef(ek, eev, true)
 			}) {
-				w.retainDecisionRef(k, ev)
+				w.retainDecisionRef(k)
 			}
 		}
 	}
@@ -1338,7 +1334,7 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 			w.markSeen(k)
 		}
 		evicted := w.triggerDecisions.push(k, cloneEventImmutable(ev))
-		w.retainDecisionRef(k, ev)
+		w.retainDecisionRef(k)
 		if evicted.key != "" {
 			w.releaseDecisionRef(evicted.key, evicted.ev, true)
 		}
@@ -1371,7 +1367,8 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 			if legacyLinks && clonedEv.Feedback != nil && len(clonedEv.Feedback.Identifiers) > 0 {
 				w.entityLinks.observe(cmp.Or(clonedEv.Owner, clonedEv.Feedback.Scope), "", clonedEv.Feedback.Identifiers, clonedEv.Time)
 			}
-			entry := &RiskFeedbackEntry{Event: clonedEv}
+			entry := &RiskFeedbackEntry{Event: clonedEv, MissingKey: re.MissingKey, MissingAt: re.MissingAt}
+			entry.recordLegacyMissing(snap.RotationLosses, w.triggerWindow)
 			for _, c := range re.Candidates {
 				ck := telemetry.EventKey(c)
 				if seedSeenFromEvents {
@@ -1393,7 +1390,9 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 			if legacyLinks && clonedEv.Feedback != nil && len(clonedEv.Feedback.Identifiers) > 0 {
 				w.entityLinks.observe(cmp.Or(clonedEv.Owner, clonedEv.Feedback.Scope), "", clonedEv.Feedback.Identifiers, clonedEv.Time)
 			}
-			w.pushRiskEntry(&RiskFeedbackEntry{Event: clonedEv})
+			entry := &RiskFeedbackEntry{Event: clonedEv}
+			entry.recordLegacyMissing(snap.RotationLosses, w.triggerWindow)
+			w.pushRiskEntry(entry)
 		}
 	}
 	for _, ev := range snap.FingerEvents {
@@ -1401,11 +1400,6 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 			w.markSeen(telemetry.EventKey(ev))
 		}
 		w.fingerEvents.push(cloneEventImmutable(ev))
-	}
-	for k, spans := range snap.RotationLosses {
-		tr := &lossTracker{limit: maxScopedPerKeySpans}
-		tr.restore(spans)
-		w.rotationLosses[k] = tr
 	}
 	// A bucket eviction is a loss only when no ring or feedback entry
 	// restored another copy of that decision.
