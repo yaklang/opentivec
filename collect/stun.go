@@ -21,7 +21,8 @@ const (
 // and is not a general STUN server: it does not interpret the attributes of a request.
 // Any read error other than closing pc ends it, so log the result.
 func ServeSTUN(pc net.PacketConn) error {
-	buf := make([]byte, 1500)
+	// Windows fails a read when the datagram does not fit, and anyone can send a large one.
+	buf := make([]byte, 1<<16)
 	for {
 		n, from, err := pc.ReadFrom(buf)
 		if errors.Is(err, net.ErrClosed) {

@@ -1,7 +1,6 @@
 package vec
 
 import (
-	"maps"
 	"math"
 	"net/http"
 	"strings"
@@ -138,13 +137,12 @@ func Extract128(in Input) EVec128 {
 	v64 := Extract64(in)
 	out := v64.Upgrade128()
 
-	in.Features = withoutOptional(in.Features)
 	if !hasTier2Context(in) {
 		return out
 	}
 
 	// --- Group 2A [64..79]: Browser & identity context ---
-	hasBrowser := len(in.Features) > 0 || in.BrowserTimezone != "" || in.BrowserLang != ""
+	hasBrowser := hasRequiredFeatures(in.Features) || in.BrowserTimezone != "" || in.BrowserLang != ""
 	if hasBrowser {
 		out[DimHasBrowserCtx] = 1
 		fillBrowserCoverage(&out, in.Features)
@@ -252,18 +250,19 @@ func Extract128(in Input) EVec128 {
 	return out
 }
 
-// withoutOptional leaves out the features whose presence depends on the browser. Saved classifiers
-// were trained on vectors without them.
-func withoutOptional(feats fingerprint.Features) fingerprint.Features {
-	out := maps.Clone(feats)
-	for code := range fingerprint.Optional {
-		delete(out, code)
+// hasRequiredFeatures reports whether feats has more than optional features. Those depend on the
+// browser, and saved classifiers were trained on vectors without them.
+func hasRequiredFeatures(feats fingerprint.Features) bool {
+	for code := range feats {
+		if !fingerprint.Optional[code] {
+			return true
+		}
 	}
-	return out
+	return false
 }
 
 func hasTier2Context(in Input) bool {
-	return len(in.Features) > 0 ||
+	return hasRequiredFeatures(in.Features) ||
 		len(in.Signals) > 0 ||
 		in.ChurnCount > 0 ||
 		in.CadenceCV > 0 ||
@@ -572,7 +571,7 @@ func accumulateHeaderHash(acc *[16]int32, name string) {
 func fillBrowserCoverage(out *EVec128, feats fingerprint.Features) {
 	var present, stablePresent int
 	for code, w := range fingerprint.Weights {
-		if feats[code] != "" {
+		if feats[code] != "" && !fingerprint.Optional[code] {
 			present++
 			if w >= fingerprint.StableWeight {
 				stablePresent++
@@ -619,7 +618,7 @@ func fillFPPatternWH(out *EVec128, feats fingerprint.Features) {
 	// 8 semantic feature buckets covering the 24 default browser features that are not optional.
 	var bins [8]float32
 	for code, val := range feats {
-		if val == "" {
+		if val == "" || fingerprint.Optional[code] {
 			continue
 		}
 		w := float32(fingerprint.Weights[code])
@@ -653,7 +652,7 @@ func fillFPPatternWH(out *EVec128, feats fingerprint.Features) {
 func fillBrowserFPSketch(out *EVec128, feats fingerprint.Features) {
 	dst := out[DimBrowserFPSketch0 : DimBrowserFPSketch23+1]
 	for code, digest := range feats {
-		if digest == "" {
+		if digest == "" || fingerprint.Optional[code] {
 			continue
 		}
 		w := float32(fingerprint.Weights[code])

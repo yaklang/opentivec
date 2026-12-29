@@ -910,8 +910,9 @@ func (e *Engine) ReportSignal(ctx context.Context, r *http.Request, action strin
 
 // ReportWebRTCAddress compares the public address that a STUN server saw for the browser with the
 // address of its HTTP requests, and records webrtc_mismatch when they belong to different networks.
-// It reports whether they do. Only public addresses of the same IP version are compared: private and
-// carrier-grade NAT addresses, and configured shared egress networks, say nothing about a proxy.
+// It reports whether they do. Only global unicast addresses of the same IP version are compared, and
+// no private, carrier-grade NAT or Config.SharedCIDRs addresses, which say nothing about a proxy.
+// The browser supplies address and can send any value, so never ban the webrtc_ip of the signal.
 // Behind a reverse proxy, Config.ClientIPResolver has to return the visitor's address.
 func (e *Engine) ReportWebRTCAddress(ctx context.Context, r *http.Request, address string) bool {
 	if r == nil {
@@ -923,7 +924,10 @@ func (e *Engine) ReportWebRTCAddress(ctx context.Context, r *http.Request, addre
 		return false
 	}
 	stun, web = stun.Unmap(), web.Unmap()
-	if stun.Is4() != web.Is4() || ClassifySharedIP(stun.String(), e.sharedPrefixes, false) != "" || ClassifySharedIP(web.String(), e.sharedPrefixes, false) != "" ||
+	public := func(ip netip.Addr) bool {
+		return ip.IsGlobalUnicast() && ClassifySharedIP(ip.String(), e.sharedPrefixes, false) == ""
+	}
+	if stun.Is4() != web.Is4() || !public(stun) || !public(web) ||
 		RecoveryNetwork(stun.String()) == RecoveryNetwork(web.String()) {
 		return false
 	}

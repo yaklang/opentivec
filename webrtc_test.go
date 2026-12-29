@@ -41,6 +41,8 @@ func TestReportWebRTCAddress(t *testing.T) {
 		{"private next to public", "10.0.0.5", "198.51.100.7", false},
 		{"carrier-grade NAT", "100.64.0.2", "198.51.100.7", false},
 		{"two private networks", "10.0.0.5", "192.168.1.5", false},
+		{"unspecified", "0.0.0.0", "198.51.100.7", false},
+		{"multicast", "224.0.0.1", "198.51.100.7", false},
 		{"shared egress", "192.0.2.10", "198.51.100.7", false},
 		{"not an address", "203.0.113.10", "abc.local", false},
 	} {

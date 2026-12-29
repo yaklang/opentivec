@@ -184,7 +184,7 @@ engine, _ := opentivec.NewEngine(opentivec.Config{
 
 ### Automated input and proxied visitors
 
-`collector.js` watches mouse and keyboard events for input that hands do not produce within a few seconds: three clicks at new places without moving there, or two stretches of straight movement in equal steps. Keys released within 2 ms add to one click and one stretch or two of either, but prove nothing alone, because barcode scanners type like that. It reports `robotic_input` with these counts at most once per page. Positions and keys never leave the page, and touch input and events created by scripts are ignored. Voice control, remote desktops and other tools that move the pointer for a person can look the same. The signal therefore only withholds trust, it does not change the visitor class, and you should not block on it alone.
+`collector.js` watches mouse and keyboard events for input that hands do not produce: three clicks in a row at new places without moving there, or two stretches of straight movement in equal steps. Keys released within 2 ms add to one click and one stretch or two of either, but prove nothing alone, because barcode scanners type like that. Evidence more than ten seconds apart does not add up. It reports `robotic_input` with these counts at most once per page. Positions and keys never leave the page, and touch input and events created by scripts are ignored. Voice control, remote desktops and other tools that move the pointer for a person can look the same. The signal therefore only withholds trust, it does not change the visitor class, and you should not block on it alone.
 
 `webrtc_mismatch` needs a STUN server, because only UDP traffic shows the address that a web-only proxy hides. Run the built-in one and tell the handler its public address:
 
@@ -198,7 +198,9 @@ go func() { log.Printf("STUN stopped: %v", collect.ServeSTUN(pc)) }()
 otv.STUNServer = "example.com:3478"
 ```
 
-The engine compares networks (/24 for IPv4, /48 for IPv6), and only public addresses of the same IP version that are not in `Config.SharedCIDRs`. Behind a reverse proxy or CDN, set `Config.ClientIPResolver`, or every visitor will seem to use a proxy. Set `STUNServer` before `Mount`. Split-tunnel VPNs and carriers with several egress networks cause a mismatch too, so this signal does not veto trust. The address comes from the browser, so treat it as a hint. It reveals the visitor's address behind such a proxy to you; check your privacy obligations before enabling it.
+The engine compares networks (/24 for IPv4, /48 for IPv6), and only global unicast addresses of the same IP version that are not private, carrier-grade NAT or in `Config.SharedCIDRs`. Behind a reverse proxy or CDN, set `Config.ClientIPResolver`, or its own address is compared and visitors seem to use a proxy. Set `STUNServer` before `Mount`. Split-tunnel VPNs and carriers with several egress networks cause a mismatch too, so this signal does not veto trust. The address comes from the browser, which can send any value: treat it as a hint and never ban the `webrtc_ip` in the signal detail, or a visitor can get someone else banned. It reveals the visitor's address behind such a proxy to you; check your privacy obligations before enabling it.
+
+`ListenPacket("udp", ":3478")` listens on every interface, and `ServeSTUN` answers anyone. Like every UDP service it can be made to answer a forged sender, but it sends one packet of at most 44 bytes per request of at least 20, so it hardly amplifies. Rate-limit the port in your firewall if that matters to you.
 
 To register custom browser probes before loading `/otv/collector.js`, assign sync or async functions to `window.__otv_probes` (each return value is SHA-256 hashed to 8 hex chars and isolated in `try/catch`):
 

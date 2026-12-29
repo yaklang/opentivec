@@ -459,6 +459,14 @@ func BenchmarkExtract64(b *testing.B) {
 	_ = sink
 }
 
+func TestExtract128FeaturesDoNotAllocate(t *testing.T) {
+	in := Input{Features: makeFullBrowserFeatures()}
+	in.Features["wg"], in.Features["sv"] = "0123456789abcdef", "0123456789abcdef"
+	if n := testing.AllocsPerRun(100, func() { Extract128(in) }); n != 0 {
+		t.Errorf("Extract128 allocates %v times", n)
+	}
+}
+
 func BenchmarkExtract128(b *testing.B) {
 	in := Input{
 		Request:         makeChromeRequest(),
@@ -692,6 +700,12 @@ func TestOptionalFeaturesKeepVectorLayout(t *testing.T) {
 	}
 	if Extract128(Input{Features: fingerprint.Features{"sv": "0123456789abcdef"}}) != Extract128(Input{}) {
 		t.Error("an optional feature alone created a browser context")
+	}
+	in := Input{Signals: []string{"canvas_noise"}}
+	want := Extract128(in)
+	in.Features = fingerprint.Features{"sv": "0123456789abcdef"}
+	if Extract128(in) != want {
+		t.Error("an optional feature changed the vector of a visitor with a signal")
 	}
 	if a[DimFPCoverageRatio] != 1 {
 		t.Errorf("coverage = %v", a[DimFPCoverageRatio])

@@ -474,7 +474,7 @@
     function watchInput(report) {
       const WINDOW = 13;
       const LIMIT_MS = 10000; // evidence further apart than this does not add up
-      let points = []; // the latest mouse positions
+      let points = []; // the latest mouse positions and their times
       let uniform = 0; // stretches of straight movement in equal steps
       let moves = 0; // since the last click
       let click = null;
@@ -504,7 +504,8 @@
 
       const isUniform = () => {
         const steps = WINDOW - 1;
-        const [x, y] = points[0];
+        const [x, y, startedAt] = points[0];
+        if (points[steps][2] - startedAt > LIMIT_MS) return false;
         const dx = (points[steps][0] - x) / steps;
         const dy = (points[steps][1] - y) / steps;
         // Keyboard-driven pointers move uniformly along the axes and diagonals.
@@ -525,7 +526,7 @@
         // Browsers repeat the position after layout changes.
         if (last && last[0] === e.clientX && last[1] === e.clientY) return;
         moves++;
-        points.push([e.clientX, e.clientY]);
+        points.push([e.clientX, e.clientY, e.timeStamp]);
         if (points.length > WINDOW) points.shift();
         if (points.length === WINDOW && isUniform()) {
           evidence(e);
@@ -536,11 +537,11 @@
       });
       watch("pointerdown", (e) => {
         if (e.pointerType !== "mouse") return;
-        if (moves > 1) {
-          jumps = 0;
-        } else if (click && Math.hypot(e.clientX - click[0], e.clientY - click[1]) > 30) {
+        if (moves <= 1 && click && Math.hypot(e.clientX - click[0], e.clientY - click[1]) > 30) {
           evidence(e);
           jumps++;
+        } else {
+          jumps = 0;
         }
         click = [e.clientX, e.clientY];
         moves = 0;

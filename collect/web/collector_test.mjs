@@ -1125,6 +1125,16 @@ test("collector.js accepts ordinary and assisted input", async () => {
         e.wait(11000);
       }
     },
+    "clicks nearby between jumps": (e) => {
+      for (const x of [0, 100, 105, 200, 205, 300, 305, 400]) e.jump(x, 10);
+    },
+    "a pause within a glide": (e) => {
+      for (let i = 0; i < 26; i++) {
+        if (i === 12) e.wait(60000);
+        e.move(i * 10, i * 5);
+        e.wait(30);
+      }
+    },
     "glides far apart in time": (e) => {
       for (let i = 0; i < 4; i++) {
         e.glide(i * 100);
