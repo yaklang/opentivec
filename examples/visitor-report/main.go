@@ -38,7 +38,13 @@ import (
 //go:embed page
 var page embed.FS
 
-const maxVisits = 500
+// Limits on what a public server keeps in memory.
+const (
+	maxVisits     = 500
+	maxUses       = 20000 // requests per engine
+	maxProbeBytes = 128 << 10
+	maxAddresses  = 8 // STUN addresses per visit
+)
 
 // visit is everything one page load revealed. The server's mutex guards it.
 type visit struct {
@@ -64,13 +70,15 @@ type visit struct {
 }
 
 type server struct {
-	engine *opentivec.Engine
+	secret string
 	direct string // "host:port" that visitors reach without the gateway, or ""
 	geo    func(ip string) string
 	html   string
 
-	mu     sync.Mutex
-	visits []*visit // oldest first
+	mu      sync.Mutex
+	visits  []*visit // oldest first
+	current *opentivec.Engine
+	uses    int // of current
 }
 
 func main() {
@@ -148,8 +156,26 @@ func newServer(secret string, geo func(string) string) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &server{geo: geo, html: string(body)}
-	s.engine, err = opentivec.NewEngine(opentivec.Config{
+	s := &server{secret: secret, geo: geo, html: string(body)}
+	s.current, err = newEngine(secret)
+	return s, err
+}
+
+// engine returns the engine for one request. Its store keeps fingerprints for weeks, so a new engine
+// replaces it after maxUses requests. Cookies stay valid because the secret stays the same.
+func (s *server) engine() *opentivec.Engine {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uses++; s.uses > maxUses {
+		if e, err := newEngine(s.secret); err == nil {
+			s.current, s.uses = e, 1
+		}
+	}
+	return s.current
+}
+
+func newEngine(secret string) (*opentivec.Engine, error) {
+	return opentivec.NewEngine(opentivec.Config{
 		Secret:     secret,
 		Store:      memory.New(),
 		RiskScorer: infer.NewDefaultRiskScorer(),
@@ -166,7 +192,6 @@ func newServer(secret string, geo func(string) string) (*server, error) {
 			return h2
 		},
 	})
-	return s, err
 }
 
 func (s *server) routes() http.Handler {
@@ -235,7 +260,7 @@ func asset(name, contentType string) http.HandlerFunc {
 
 // open starts a visit with what the server alone can see.
 func (s *server) open(w http.ResponseWriter, r *http.Request) {
-	decision, err := s.engine.Evaluate(w, r)
+	decision, err := s.engine().Evaluate(w, r)
 	if err != nil {
 		http.Error(w, "evaluation failed", http.StatusInternalServerError)
 		return
@@ -277,7 +302,8 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	rep, status, err := collect.ParseReport(r, s.engine.FingerprintProfile(), s.engine.FingerprintScope(r), s.engine.AllowedSignals())
+	engine := s.engine()
+	rep, status, err := collect.ParseReport(r, engine.FingerprintProfile(), engine.FingerprintScope(r), engine.AllowedSignals())
 	if err != nil {
 		http.Error(w, err.Error(), status)
 		return
@@ -285,12 +311,12 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 	if rep.Type != collect.ReportTypeFinger {
 		signal := rep.Action
 		if rep.Type == collect.ReportTypeAbnormal {
-			s.engine.ReportSignal(r.Context(), r, rep.Action, rep.Detail)
-		} else if s.engine.ReportWebRTCAddress(r.Context(), r, rep.Address) {
+			engine.ReportSignal(r.Context(), r, rep.Action, rep.Detail)
+		} else if engine.ReportWebRTCAddress(r.Context(), r, rep.Address) {
 			signal = opentivec.SignalWebRTCMismatch
 		}
 		s.mu.Lock()
-		if rep.Address != "" {
+		if rep.Address != "" && len(v.stun) < maxAddresses && !slices.Contains(v.stun, rep.Address) {
 			v.stun = append(v.stun, rep.Address)
 		}
 		if signal != "" && !slices.Contains(v.signals, signal) {
@@ -301,7 +327,7 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	token, claims, source, churn, err := s.engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
+	token, claims, source, churn, err := engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
 	if err != nil {
 		http.Error(w, "fingerprint not stored", http.StatusInternalServerError)
 		return
@@ -338,12 +364,12 @@ func (s *server) report(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var p probe
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&p); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxProbeBytes)).Decode(&p); err != nil {
 		http.Error(w, "invalid report", http.StatusBadRequest)
 		return
 	}
 	// By now the engine knows the signals that the browser reported after the page was opened.
-	decision, err := s.engine.Evaluate(w, r)
+	decision, err := s.engine().Evaluate(w, r)
 	if err != nil {
 		http.Error(w, "evaluation failed", http.StatusInternalServerError)
 		return

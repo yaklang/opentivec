@@ -71,7 +71,7 @@ type feature struct {
 	Previous struct {
 		Value  string `json:"value"`
 		Digest string `json:"digest"`
-		Hidden bool   `json:"hidden"` // it differs and may be somebody else's
+		Hidden bool   `json:"hidden"` // it may be somebody else's
 	} `json:"previous"`
 }
 
@@ -161,7 +161,10 @@ func buildReport(v visit, past []visit) report {
 		Findings: findings(v, mismatch),
 	}
 	if compared != nil && len(compared.features) > 0 {
-		r.Compared = ago(v.at.Sub(compared.at)) + "，编号 " + short(compared.device)
+		r.Compared = "指纹很像的一位旧访客"
+		if compared.device == v.device {
+			r.Compared = ago(v.at.Sub(compared.at)) + "，编号 " + short(compared.device)
+		}
 	}
 	for _, t := range vec.AllEntityTypes() {
 		r.Scores = append(r.Scores, score{entityNames[t], prediction.Scores[t]})
@@ -180,7 +183,7 @@ func headline(seen int, best *match) string {
 	case seen > 0:
 		return fmt.Sprintf("第 %d 次见到你", seen+1)
 	case best != nil && best.same:
-		return "编号换了，还是你"
+		return "编号换了，但好像见过你"
 	case best != nil:
 		return "你很像一位旧访客"
 	}
@@ -293,10 +296,10 @@ func identityBlocks(v visit, seen int, last *visit, best *match) []block {
 	if best != nil {
 		note := "很像同一台机器，也可能是配置相同的另一台"
 		if best.same {
-			note = "指纹几乎一样，基本就是同一台机器"
+			note = "指纹几乎一样：是同一台机器，或者型号和配置都相同的另一台"
 		}
-		blocks = append(blocks, block{Rows: []row{{Label: "换过编号的旧访客", Value: fmt.Sprintf("%s，编号 %s。%d 项可比，%d 项相同，加权相似度 %.0f%%",
-			ago(v.at.Sub(best.visit.at)), short(best.visit.device), best.common, best.equal, best.share*100)}}, Note: note})
+		blocks = append(blocks, block{Rows: []row{{Label: "换过编号的旧访客", Value: fmt.Sprintf("%d 项可比，%d 项相同，加权相似度 %.0f%%",
+			best.common, best.equal, best.share*100)}}, Note: note})
 	}
 	return blocks
 }
@@ -400,7 +403,7 @@ func conclusion(v visit, p vec.Prediction, mismatch bool, seen int, best *match)
 	case seen > 0:
 		fmt.Fprintf(&b, "你之前来过 %d 次。", seen)
 	case best != nil && best.same:
-		b.WriteString("你换了身份，但这台机器之前来过。")
+		b.WriteString("设备编号是新的，但指纹几乎一样的机器之前来过。")
 	case best != nil:
 		b.WriteString("设备编号是新的，但和之前来过的一台机器很像。")
 	default:
@@ -477,7 +480,7 @@ func closest(v visit, past []visit) *match {
 }
 
 // features lists every feature next to the earlier visit in compared. That visit may be somebody
-// else's with the same kind of machine, so what differs is shown for the visitor's own identity only.
+// else's with the same kind of machine, so its values are shown for the visitor's own identity only.
 func features(v visit, compared *visit) []feature {
 	out := make([]feature, len(featureNames))
 	for i, f := range featureNames {
@@ -493,7 +496,7 @@ func features(v visit, compared *visit) []feature {
 		if compared.features[f.code] == digest {
 			out[i].State = "same"
 		}
-		if out[i].Previous.Hidden = out[i].State == "changed" && compared.device != v.device; !out[i].Previous.Hidden {
+		if out[i].Previous.Hidden = compared.device != v.device; !out[i].Previous.Hidden {
 			out[i].Previous.Value, out[i].Previous.Digest = compared.values[f.code], compared.features[f.code]
 		}
 	}

@@ -27,7 +27,8 @@ The drawn fingerprint has one ridge per feature, with gaps set by its digest, so
 
 Visits stay in memory (at most 500) and nothing is sent to third parties. Raw feature values reach this demo server for
 display only; OpenTIVec itself receives and stores digests. Key presses are counted and timed, never identified. A
-visitor who resembles an earlier one learns which features differ, but not their earlier values.
+visitor who resembles an earlier one learns which features match, but nothing else about that visit. The engine starts
+afresh every 20000 requests, which bounds its memory.
 
 ## On a public domain
 
@@ -41,5 +42,5 @@ OTV_SECRET=... visitor-report -domain demo.example.com -certs /var/lib/visitor-r
 
 - `-domain` gets a Let's Encrypt certificate over TLS-ALPN-01, so TCP port 443 of the domain has to lead to `-addr`.
 - `-gateway` is the only address that may connect to `-addr`. It has to send PROXY protocol v1.
-- `-direct` has to be reachable at the same port of the domain without the gateway, over UDP for STUN and over TCP. The
-  page connects to it once, because the gateway hides the visitor's TCP handshake. Without it that part stays empty.
+- `-direct` has to be reachable at the same port of the domain without the gateway, over UDP for STUN and over TCP. Each
+  page sends one request there, because the gateway hides the visitor's TCP handshake. Without it that part stays empty.

@@ -189,8 +189,8 @@
     if (report.compared) {
       const same = report.features.filter((f) => f.state === "same").length;
       $("previous").replaceChildren(
-        drawPrint(report.features.map((f) => ({ ...f, state: "" })), (f) => f.previous.digest, "small"),
-        el("div", "", el("div", "", `上次留下的，${same} 圈相同`), el("div", "soft", report.compared)));
+        drawPrint(report.features.map((f) => ({ ...f, state: "" })), (f) => (!f.previous.hidden ? f.previous.digest : f.state === "same" ? f.digest : ""), "small"),
+        el("div", "", el("div", "", `${report.features.some((f) => f.previous.hidden) ? "旧访客的" : "上次留下的"}，${same} 圈相同`), el("div", "soft", report.compared)));
     }
   }
 

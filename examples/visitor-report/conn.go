@@ -97,6 +97,8 @@ type tracedListener struct {
 // maxConns bounds memory. Connections beyond it are closed, because waiting would block everyone.
 const maxConns = 1000
 
+var idleTimeout = 2 * time.Minute
+
 func (l *tracedListener) Accept() (net.Conn, error) {
 	for {
 		conn, err := l.Listener.Accept()
@@ -151,13 +153,16 @@ func readProxyHeader(conn net.Conn) (net.Addr, error) {
 
 // serve runs handler over TLS on ln and attaches connFacts to every request context.
 func serve(ln *tracedListener, certificate func(*tls.ClientHelloInfo) (*tls.Certificate, error), handler http.Handler) error {
-	h2 := &http2.Server{MaxConcurrentStreams: 20}
+	h2 := &http2.Server{
+		MaxConcurrentStreams: 20, MaxUploadBufferPerConnection: maxProbeBytes, MaxUploadBufferPerStream: maxProbeBytes,
+		IdleTimeout: idleTimeout, WriteByteTimeout: 30 * time.Second, // ServeConn does not take these from srv
+	}
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       2 * time.Minute,
+		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          log.New(io.Discard, "", 0), // it names client addresses
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
@@ -308,7 +313,10 @@ func (p *h2Parser) feed(b []byte) (updated bool) {
 			}
 			updated = true
 		} else if p.fingerprint == "" {
-			p.preamble(kind, flags, stream, body)
+			if p.preamble(kind, flags, stream, body); len(p.settings)+len(p.priorities) > 100 {
+				p.stop() // no browser sends that many
+				break
+			}
 		}
 	}
 	return updated

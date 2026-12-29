@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -43,7 +45,11 @@ func TestReportMatchesEarlierVisits(t *testing.T) {
 	v := visit{at: now, device: "new", features: all("aaaaaaaaaaaaaaaa"), values: map[string]string{"hc": "8"}}
 	const row = "换过编号的旧访客"
 
-	r := buildReport(v, []visit{{at: now, device: "old", features: all("aaaaaaaaaaaaaaaa")}})
+	r := buildReport(v, []visit{{at: now.Add(-7 * time.Minute), device: "old-device", features: all("aaaaaaaaaaaaaaaa"), ip: "203.0.113.9", values: map[string]string{"tz": "Asia/Secret"}}})
+	// It may be somebody else's machine of the same kind. A matching digest may also be a guess.
+	if out, _ := json.Marshal(r); regexp.MustCompile("Secret|old-dev|7 分钟|203.0.113.9").Match(out) {
+		t.Errorf("the report on one visitor shows another: %s", out)
+	}
 	if !strings.Contains(r.Prompt, row) || r.Features[0].State != "same" {
 		t.Error("missed the same machine under another identity")
 	}
@@ -55,7 +61,6 @@ func TestReportMatchesEarlierVisits(t *testing.T) {
 	if f := r.Features[4]; f.Code != "hc" || f.Value != "8" || f.Previous.Value != "4" || f.State != "changed" {
 		t.Errorf("changed feature = %+v", f)
 	}
-	// Somebody else's machine of the same kind: say that a value differs, not what it was.
 	similar := all("aaaaaaaaaaaaaaaa")
 	similar["tz"] = "bbbbbbbbbbbbbbbb"
 	r = buildReport(v, []visit{{at: now, device: "old", features: similar, values: map[string]string{"tz": "Asia/Secret"}}})

@@ -100,6 +100,41 @@ func TestGatewayAndDirectConnection(t *testing.T) {
 	}
 }
 
+func TestIdleConnectionsAreClosed(t *testing.T) {
+	defer func(d time.Duration) { idleTimeout = d }(idleTimeout)
+	idleTimeout = 100 * time.Millisecond
+	client, url := start(t, "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, r.RemoteAddr) }), "")
+	get := func() string {
+		resp, err := client.Get(url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.ProtoMajor != 2 {
+			t.Fatal(resp.Proto)
+		}
+		return string(body)
+	}
+	first := get()
+	time.Sleep(time.Second)
+	if get() == first {
+		t.Error("an idle HTTP/2 connection stayed open")
+	}
+}
+
+func TestEngineIsReplaced(t *testing.T) {
+	s, err := newServer("secret", func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := s.engine()
+	s.uses = maxUses
+	if second := s.engine(); second == first || s.engine() != second {
+		t.Error("the engine must be replaced once after maxUses requests")
+	}
+}
+
 func TestConnectionLimit(t *testing.T) {
 	inner, err := listen("127.0.0.1:0")
 	if err != nil {
