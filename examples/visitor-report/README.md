@@ -28,7 +28,7 @@ The drawn fingerprint has one ridge per feature, with gaps set by its digest, so
 Visits stay in memory (at most 500) and nothing is sent to third parties. Raw feature values reach this demo server for
 display only; OpenTIVec itself receives and stores digests. Key presses are counted and timed, never identified. A
 visitor who resembles an earlier one learns which features match, but nothing else about that visit. The same goes for
-"可能还用另一个浏览器来过" (`Engine.LinkMachine`), which needs an address that the STUN server saw within the last minute. The engine starts
+"同一台机器" (`Engine.LinkMachine`), which needs an address that the STUN server saw within the last minute. The engine starts
 afresh every 20000 requests, which bounds its memory.
 
 ## On a public domain
