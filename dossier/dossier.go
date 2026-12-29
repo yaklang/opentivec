@@ -27,7 +27,7 @@ const (
 
 // Visit is one appearance of a visitor.
 type Visit struct {
-	ID   string
+	ID   string // unique
 	Time time.Time
 	// Credential identifies the signed credential the visitor presented, for
 	// example DeviceTokenClaims.TokenID. Empty means the visit proves nothing.
@@ -37,8 +37,17 @@ type Visit struct {
 	Device string
 }
 
-// Key is what a Tie refers to: the credential, or the visit when it has none.
-func (v Visit) Key() string { return cmp.Or(v.Credential, v.ID) }
+// Key is what a Tie refers to: the credential, or the visit when it has none. It
+// is empty when the visit has neither.
+func (v Visit) Key() string {
+	switch {
+	case v.Credential != "":
+		return "credential:" + v.Credential
+	case v.ID != "":
+		return "visit:" + v.ID
+	}
+	return ""
+}
 
 // Reason is why two visitors are related.
 type Reason struct {
@@ -73,11 +82,14 @@ type Dossier struct {
 }
 
 // Open returns the dossier of the visitor behind key, or an empty one when no
-// visit has that key. Ties to unknown keys are ignored.
+// visit has that key. Ties to unknown keys and visits without a key are ignored.
 func Open(key string, visits []Visit, ties []Tie) Dossier {
 	byKey := map[string][]Visit{}
 	devices := map[string]bool{}
 	for _, v := range visits {
+		if v.Key() == "" {
+			continue
+		}
 		byKey[v.Key()] = append(byKey[v.Key()], v)
 		if v.Key() == key && v.Device != "" {
 			devices[v.Device] = true

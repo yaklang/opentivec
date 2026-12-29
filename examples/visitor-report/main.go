@@ -40,6 +40,7 @@ var page embed.FS
 
 // Limits on what a public server keeps in memory.
 const (
+	maxPerNetwork = 50 // visits, so that one client cannot push out all others
 	maxVisits     = 500
 	maxUses       = 20000 // requests per engine
 	maxProbeBytes = 128 << 10
@@ -48,30 +49,33 @@ const (
 
 // visit is everything one page load revealed. The server's mutex guards it.
 type visit struct {
-	id     string
-	at     time.Time
-	ip     string
-	place  string
-	obs    collect.RequestObservation
-	tls    string
-	rtt    time.Duration // of the TCP connection
-	device string        // current device identity, known before or after the browser's report
-	issued time.Time
+	id      string
+	at      time.Time
+	ip      string
+	network string // see networkOf
+	place   string
+	obs     collect.RequestObservation
+	tls     string
+	rtt     time.Duration // of the TCP connection
+	device  string        // current device identity, known before or after the browser's report
+	issued  time.Time
 	// credential is the ID of the signed credential that proves the identity.
 	credential string
-	marker     string   // only this page knows it
-	uri        string   // of a visit that brought back a marker
-	peers      []string // device identities that may be other browsers on this machine
-	source     string   // how the device identity was obtained, one of opentivec.Source*
-	features   fingerprint.Features
-	sent       map[string]string // feature digests as the browser sent them
-	values     map[string]string // raw feature values, for display only
-	churn      int
-	signals    []string
-	details    []string // what the browser added to each signal
-	stun       []string // public addresses that the STUN server saw
-	decision   opentivec.Decision
-	probe      probe
+	marker     string // only this page knows it
+	uri        string // of a visit that brought back a marker
+	// carriedFrom lists the networks that brought back the marker, up to one more than maxSpread.
+	carriedFrom []string
+	peers       []string // device identities that may be other browsers on this machine
+	source      string   // how the device identity was obtained, one of opentivec.Source*
+	features    fingerprint.Features
+	sent        map[string]string // feature digests as the browser sent them
+	values      map[string]string // raw feature values, for display only
+	churn       int
+	signals     []string
+	details     []string // what the browser added to each signal
+	stun        []string // public addresses that the STUN server saw
+	decision    opentivec.Decision
+	probe       probe
 }
 
 type server struct {
@@ -294,10 +298,28 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 	_, _ = strings.NewReplacer("{{visit}}", v.id, "{{marker}}", v.marker, "{{curl}}", s.curl, "{{direct}}", s.direct, "{{stun}}", html.EscapeString(cmp.Or(s.direct, r.Host))).WriteString(w, s.html)
 }
 
+// keepBelow forgets the oldest visit that matches when there are n already.
+func (s *server) keepBelow(n int, match func(*visit) bool) {
+	oldest, count := -1, 0
+	for i, x := range s.visits {
+		if match(x) {
+			if count++; oldest < 0 {
+				oldest = i
+			}
+		}
+	}
+	if count >= n {
+		s.visits = slices.Delete(s.visits, oldest, oldest+1)
+	}
+}
+
 func newID() string { return rand.Text() }
 
-// remember adds a visit and forgets the oldest ones. The caller holds the mutex.
+// remember adds a visit and forgets the oldest ones, first those from the same network. The caller
+// holds the mutex.
 func (s *server) remember(v *visit) {
+	v.network = networkOf(v.ip)
+	s.keepBelow(maxPerNetwork, func(x *visit) bool { return x.network == v.network })
 	s.visits = append(s.visits, v)
 	if len(s.visits) > maxVisits {
 		s.visits = slices.Delete(s.visits, 0, len(s.visits)-maxVisits)

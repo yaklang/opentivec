@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -25,6 +26,50 @@ func TestCarriedMarkersOfOthersStayPrivate(t *testing.T) {
 		if e.At != 0 {
 			t.Errorf("the carrier sees a time: %+v", e)
 		}
+	}
+}
+
+func TestFloodsDoNotPushOutOthers(t *testing.T) {
+	s := &server{}
+	s.remember(&visit{id: "somebody", ip: "198.51.100.1"})
+	s.remember(&visit{id: "page", ip: "203.0.113.1", marker: "M", credential: "p"})
+	for i := range 2 * maxVisits {
+		if !s.addCarrier(&visit{id: fmt.Sprint("curl", i), ip: "203.0.113.2", uri: "/with/M"}, "M") {
+			t.Fatal("the page is gone")
+		}
+	}
+	if len(s.visits) != 2+maxCarriers {
+		t.Errorf("%d visits", len(s.visits))
+	}
+	if got := buildDossier(*s.find("page"), s.snapshot()); got[1].Level != "可能" || len(got) != 2+maxCarriers {
+		t.Errorf("one machine ran it often: %+v", got)
+	}
+	for i := range 2 * maxVisits {
+		s.remember(&visit{id: fmt.Sprint("open", i), ip: fmt.Sprintf("2001:db8::%x", i)})
+	}
+	if s.find("somebody") == nil || s.find("page") == nil || len(s.visits) != 2+maxCarriers+maxPerNetwork {
+		t.Errorf("%d visits", len(s.visits))
+	}
+	for i := range maxSpread {
+		s.addCarrier(&visit{id: fmt.Sprint("friend", i), ip: fmt.Sprintf("192.0.2.%d", i), uri: "/with/M"}, "M")
+	}
+	if got := buildDossier(*s.find("page"), s.snapshot()); got[1].Level != "有共同点" || !strings.Contains(got[1].Text, "传开") {
+		t.Errorf("a marker that spread: %+v", got)
+	}
+}
+
+func BenchmarkDossier(b *testing.B) {
+	s := &server{}
+	for i := range maxVisits {
+		x := &visit{id: fmt.Sprint("v", i), ip: fmt.Sprintf("192.0.2.%d", i/5), marker: fmt.Sprint("M", i), credential: fmt.Sprint(i)}
+		if i%5 != 0 {
+			x.marker, x.uri, x.credential = "", fmt.Sprint("/with/M", i/5*5), ""
+		}
+		s.remember(x)
+	}
+	all := s.snapshot()
+	for b.Loop() {
+		buildDossier(all[0], all)
 	}
 }
 

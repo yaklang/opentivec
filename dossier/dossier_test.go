@@ -20,15 +20,16 @@ func TestOpen(t *testing.T) {
 		{ID: "curl", Time: at(5)},
 		{ID: "stranger", Time: at(6)},
 	}
+	const mine, browser2, curl = "credential:mine", "credential:browser2", "visit:curl"
 	ties := []Tie{
-		{"browser2", "mine", Reason{Common, "fingerprint", "alike"}},
-		{"mine", "browser2", Reason{Possible, "machine", "same machine"}},
-		{"mine", "browser2", Reason{Possible, "machine", "same machine"}},
-		{"browser2", "curl", Reason{Possible, "marker", "marker"}},
-		{"mine", "gone", Reason{Possible, "marker", "marker"}},
-		{"mine", "mine", Reason{Possible, "marker", "marker"}},
+		{browser2, mine, Reason{Common, "fingerprint", "alike"}},
+		{mine, browser2, Reason{Possible, "machine", "same machine"}},
+		{mine, browser2, Reason{Possible, "machine", "same machine"}},
+		{browser2, curl, Reason{Possible, "marker", "marker"}},
+		{mine, "gone", Reason{Possible, "marker", "marker"}},
+		{mine, mine, Reason{Possible, "marker", "marker"}},
 	}
-	d := Open("mine", visits, ties)
+	d := Open(mine, visits, ties)
 	if len(d.Visits) != 2 || d.Visits[0].ID != "1" || d.Visits[1].ID != "3" {
 		t.Fatalf("visits = %+v", d.Visits)
 	}
@@ -42,7 +43,7 @@ func TestOpen(t *testing.T) {
 	if r := d.Related[1]; r.Visits[0].ID != "2" || r.Level != Possible || r.Reasons[0].Kind != Recovered {
 		t.Errorf("second = %+v", r)
 	}
-	if d := Open("curl", visits, ties); len(d.Visits) != 1 || len(d.Related) != 1 {
+	if d := Open(curl, visits, ties); len(d.Visits) != 1 || len(d.Related) != 1 {
 		t.Errorf("curl = %+v", d)
 	}
 	if d := Open("unknown", visits, ties); d.Visits != nil || d.Related != nil {
@@ -50,12 +51,25 @@ func TestOpen(t *testing.T) {
 	}
 }
 
+func TestUnprovenVisitsStayApart(t *testing.T) {
+	visits := []Visit{{Time: at(1)}, {Time: at(2)}, {ID: "abc", Time: at(3)}, {ID: "x", Time: at(4), Credential: "abc"}}
+	if d := Open("", visits, nil); len(d.Visits) != 0 {
+		t.Errorf("visits without a key: %+v", d)
+	}
+	for _, v := range visits[2:] {
+		if d := Open(v.Key(), visits, nil); len(d.Visits) != 1 || len(d.Related) != 0 {
+			t.Errorf("%s: %+v", v.Key(), d)
+		}
+	}
+}
+
 func TestTies(t *testing.T) {
 	const marker = "AKIAKEI4QZ7PLMN2XW9T"
+	browser, curl := Visit{ID: "browser", Time: at(1)}, Visit{ID: "curl", Time: at(2)}
 	r := link.Analyze([]link.Request{
-		{Time: at(1), Source: "browser", URI: "/"}, {Time: at(2), Source: "curl", URI: "/?k=" + marker},
-	}, link.Options{Markers: map[string]string{marker: "browser"}})
-	d := Open("browser", []Visit{{ID: "browser", Time: at(1)}, {ID: "curl", Time: at(2)}}, Ties(r))
+		{Time: at(1), Source: browser.Key(), URI: "/"}, {Time: at(2), Source: curl.Key(), URI: "/?k=" + marker},
+	}, link.Options{Markers: map[string]string{marker: browser.Key()}})
+	d := Open(browser.Key(), []Visit{browser, curl}, Ties(r))
 	if len(d.Related) != 1 || d.Related[0].Level != Possible || d.Related[0].Reasons[0].Kind != string(link.Marker) {
 		t.Errorf("got %+v", d)
 	}

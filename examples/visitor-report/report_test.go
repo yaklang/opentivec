@@ -97,7 +97,7 @@ func dossierText(v visit, all ...visit) string {
 }
 
 func TestReportOnLinkedBrowser(t *testing.T) {
-	old := visit{id: "o", device: "old", credential: "old", ip: "203.0.113.9"}
+	old := visit{id: "o", device: "old", credential: "old", ip: "203.0.113.9", stun: []string{"203.0.113.9"}}
 	v := visit{id: "v", device: "new", credential: "new", peers: []string{"old"}, stun: []string{"203.0.113.9"}}
 	if r := buildReport(v, []visit{old, v}); !strings.Contains(r.Headline, "换了个浏览器") || !strings.Contains(r.Prompt, "[可能] 同一台机器") || !strings.Contains(r.Conclusion, "别的浏览器") {
 		t.Errorf("headline %q, conclusion %q", r.Headline, r.Conclusion)
@@ -126,6 +126,36 @@ func TestReportOnLinkedBrowser(t *testing.T) {
 	v.stun = nil
 	if got := dossierText(v, old); !strings.Contains(got, "没有给出 UDP 出口") {
 		t.Error(got)
+	}
+}
+
+// After a recovery by fingerprint, a stranger can have the device identity of the linked machine.
+func TestMachineIsLinkedByItsExit(t *testing.T) {
+	a := visit{id: "a", device: "d1", credential: "a", stun: []string{"2001:db8::1"}}
+	stranger := visit{id: "c", device: "d1", credential: "c", stun: []string{"203.0.113.99"}}
+	b := visit{id: "b", device: "d2", credential: "b", peers: []string{"d1"}, stun: []string{"2001:db8::2"}}
+	if got := dossierText(a, stranger, b); !strings.Contains(got, "同一台机器上的") {
+		t.Errorf("missed the machine: %s", got)
+	}
+	if got := dossierText(stranger, a, b); strings.Contains(got, "同一台机器上的") {
+		t.Errorf("linked a stranger: %s", got)
+	}
+}
+
+func TestDossierAgreesWithTheHeadline(t *testing.T) {
+	page := visit{id: "1", credential: "c", marker: "M", device: "d"}
+	carry := visit{id: "2", credential: "c", uri: "/with/M"}
+	v := visit{id: "3", credential: "c", device: "d"}
+	if r := buildReport(v, []visit{page, carry, v}); !strings.Contains(r.Headline, "第 2 次") || !strings.Contains(r.Dossier[0].Title, "第 2 次") {
+		t.Errorf("%q and %q", r.Headline, r.Dossier[0].Title)
+	}
+	f := fingerprint.Features{}
+	for _, name := range featureNames {
+		f[name.code] = "aaaaaaaaaaaaaaaa"
+	}
+	first, later := visit{id: "f", credential: "f", features: f}, visit{id: "l", credential: "l", features: f}
+	if r := buildReport(first, []visit{first, later}); strings.Contains(r.Prompt, "旧访客") {
+		t.Error("a later visitor is called an earlier one")
 	}
 }
 

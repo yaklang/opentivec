@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -13,14 +14,15 @@ import (
 	"github.com/yaklang/opentivec"
 	"github.com/yaklang/opentivec/collect"
 	"github.com/yaklang/opentivec/dossier"
-	"github.com/yaklang/opentivec/link"
 )
 
 const (
 	maxRelated = 8
-	// maxCarriers is how many visits may bring back one marker before it says
-	// little: a visitor may well run the command a few times.
-	maxCarriers = 10
+	// maxCarriers is how many visits with one marker are kept.
+	maxCarriers = 5
+	// maxSpread is how many networks may bring back a marker before it says
+	// little: somebody passed it on.
+	maxSpread = 3
 )
 
 // entry is one line of the dossier. It goes to the visitor, so it must not tell
@@ -35,6 +37,7 @@ type entry struct {
 
 const (
 	kindMachine     = "machine"
+	kindMarker      = "marker"
 	kindFingerprint = "fingerprint"
 )
 
@@ -63,10 +66,7 @@ func (s *server) carry(w http.ResponseWriter, r *http.Request) {
 		obs: collect.ObserveRequest(r, collect.WithJA4(ja4), collect.WithH2(h2), collect.WithTCP(facts.syn), collect.WithHeaderOrder(order)),
 	}
 	s.mu.Lock()
-	known := slices.ContainsFunc(s.visits, func(v *visit) bool { return v.marker != "" && v.marker == marker })
-	if known {
-		s.remember(v)
-	}
+	known := s.addCarrier(v, marker)
 	s.mu.Unlock()
 	if !known {
 		http.Error(w, "没有这个标记，可能已经过期。刷新网页拿一条新的。", http.StatusNotFound)
@@ -89,40 +89,88 @@ func (s *server) showDossier(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, buildDossier(current, all))
 }
 
-func buildDossier(v visit, all []visit) []entry {
-	visits := make([]dossier.Visit, len(all))
-	key := v.entry().Key()
-	// Visits that brought back a marker of this visitor.
-	carriers := map[string]visit{}
-	own := map[string]bool{}
-	for _, x := range all {
-		if x.marker != "" && x.entry().Key() == key {
-			own["/with/"+x.marker] = true
-		}
+// addCarrier remembers v, which brought back marker, and reports whether the marker is known. The
+// caller holds the mutex. The latest visits replace earlier ones with the same marker, so repeating
+// the command does not push out other visitors.
+func (s *server) addCarrier(v *visit, marker string) bool {
+	i := slices.IndexFunc(s.visits, func(x *visit) bool { return x.marker != "" && x.marker == marker })
+	if i < 0 {
+		return false
 	}
-	byDevice := map[string]string{}
+	page := s.visits[i]
+	if network := networkOf(v.ip); len(page.carriedFrom) <= maxSpread && !slices.Contains(page.carriedFrom, network) {
+		page.carriedFrom = append(slices.Clone(page.carriedFrom), network) // copies share the slice
+	}
+	s.keepBelow(maxCarriers, func(x *visit) bool { return x.uri == v.uri })
+	s.remember(v)
+	return true
+}
+
+// networkOf returns the address, or the /64 of an IPv6 address, which one machine changes at will.
+func networkOf(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || addr.Unmap().Is4() {
+		return ip
+	}
+	prefix, _ := addr.Prefix(64)
+	return prefix.String()
+}
+
+func shareExit(a, b visit) bool {
+	return slices.ContainsFunc(a.stun, func(x string) bool {
+		return slices.ContainsFunc(b.stun, func(y string) bool { return networkOf(x) == networkOf(y) })
+	})
+}
+
+// buildDossier compares v with all visits, which are sorted by time and include v.
+func buildDossier(v visit, all []visit) []entry {
+	key := v.entry().Key()
+	visits := make([]dossier.Visit, len(all))
+	var own, others []visit
 	for i, x := range all {
 		visits[i] = x.entry()
-		if own[x.uri] {
-			carriers[x.id] = x
-		}
-		if x.device != "" && x.credential != "" {
-			byDevice[x.device] = x.credential
-		}
-	}
-	ties := markerTies(all)
-	for _, x := range all {
-		for _, peer := range x.peers {
-			ties = append(ties, dossier.Tie{A: x.entry().Key(), B: byDevice[peer], Reason: dossier.Reason{Level: dossier.Possible, Kind: kindMachine}})
+		if visits[i].Key() == key {
+			own = append(own, x)
+		} else {
+			others = append(others, x)
 		}
 	}
-	best := closest(v, all)
+	var ties []dossier.Tie
+	tie := func(other visit, level dossier.Level, kind string) {
+		ties = append(ties, dossier.Tie{A: key, B: other.entry().Key(), Reason: dossier.Reason{Level: level, Kind: kind}})
+	}
+	carriers := map[string]visit{} // visits that brought back a marker of this visitor
+	for _, a := range own {
+		for _, b := range others {
+			// The device identity alone may be shared after a recovery by fingerprint.
+			if (slices.Contains(a.peers, b.device) || slices.Contains(b.peers, a.device)) && shareExit(a, b) {
+				tie(b, dossier.Possible, kindMachine)
+			}
+			page, carrier := a, b
+			if a.uri != "" {
+				page, carrier = b, a
+			}
+			if page.marker == "" || carrier.uri != "/with/"+page.marker {
+				continue
+			}
+			level := dossier.Possible
+			if len(page.carriedFrom) > maxSpread {
+				level = dossier.Common
+			}
+			tie(b, level, kindMarker)
+			if a.uri == "" {
+				carriers[b.id] = b
+			}
+		}
+	}
+	past := all[:max(0, slices.IndexFunc(all, func(x visit) bool { return x.id == v.id }))]
+	best := closest(v, past)
 	if best != nil && best.alike {
-		ties = append(ties, dossier.Tie{A: key, B: best.visit.entry().Key(), Reason: dossier.Reason{Level: dossier.Common, Kind: kindFingerprint}})
+		tie(best.visit, dossier.Common, kindFingerprint)
 	}
 
 	d := dossier.Open(key, visits, ties)
-	out := []entry{certain(v, d.Visits)}
+	out := []entry{certain(v, own)}
 	for _, r := range d.Related[:min(len(d.Related), maxRelated)] {
 		out = append(out, related(v, r, carriers, best))
 	}
@@ -140,19 +188,15 @@ func buildDossier(v visit, all []visit) []entry {
 	return append(out, unknown)
 }
 
-func certain(v visit, own []dossier.Visit) entry {
+func certain(v visit, own []visit) entry {
 	if v.credential == "" {
 		return entry{Level: "确定", Title: "只有这一次", Text: "浏览器还没有凭据，没法和别的来访对上。"}
 	}
-	n := slices.IndexFunc(own, func(x dossier.Visit) bool { return x.ID == v.id })
-	if n <= 0 {
+	seen, last := sameDevice(v, own[:max(0, slices.IndexFunc(own, func(x visit) bool { return x.id == v.id }))])
+	if seen == 0 {
 		return entry{Level: "确定", Title: "这个浏览器第 1 次来", Text: "已经给它发了签名凭据，下次凭这个认。"}
 	}
-	text := "带着同一张签名凭据。上一次是 " + ago(v.at.Sub(own[n-1].Time))
-	if n > 1 {
-		text += "，第一次是 " + ago(v.at.Sub(own[0].Time))
-	}
-	return entry{Level: "确定", Title: fmt.Sprintf("这个浏览器第 %d 次来", n+1), Text: text + "。"}
+	return entry{Level: "确定", Title: fmt.Sprintf("这个浏览器第 %d 次来", seen+1), Text: "带着同一张签名凭据。上一次是 " + ago(v.at.Sub(last.at)) + "。"}
 }
 
 func related(v visit, r dossier.Related, carriers map[string]visit, best *match) entry {
@@ -164,8 +208,11 @@ func related(v visit, r dossier.Related, carriers map[string]visit, best *match)
 	for _, reason := range r.Reasons {
 		title, text := "", ""
 		switch reason.Kind {
-		case string(link.Marker):
+		case kindMarker:
 			title, text, out.At = carried(v, r.Visits, carriers)
+			if reason.Level == dossier.Common {
+				text += "不过它已经从好几个网络带回来过，多半是传开了。"
+			}
 		case kindMachine:
 			title = "同一台机器上的另一个浏览器，或者清过 Cookie 的这一个"
 			text = "UDP 出口、系统平台、时区和屏幕都一致。同一网络里配置相同的两台机器也会这样。"
@@ -203,24 +250,5 @@ func carried(v visit, visits []dossier.Visit, carriers map[string]visit) (title,
 		}
 		return client, "带回了只发给你的标记。" + from + "可能是你，也可能是拿到这条命令的人。", c.at.UnixMilli()
 	}
-	return "和你带来过同一个标记的访客", "标记是发给你或对方的，或者你们都从别处拿到了它。", 0
-}
-
-// markerTies finds who brought back a marker that was issued to somebody else.
-func markerTies(all []visit) []dossier.Tie {
-	var requests []link.Request
-	markers := map[string]string{}
-	carriers := false
-	for _, x := range all {
-		if x.marker != "" {
-			markers[x.marker] = x.entry().Key()
-		}
-		carriers = carriers || x.uri != ""
-		requests = append(requests, link.Request{Time: x.at, Source: x.entry().Key(), URI: cmp.Or(x.uri, "/")})
-	}
-	if !carriers {
-		return nil
-	}
-	// Rare values are left out: they would tell one visitor what another one sent.
-	return dossier.Ties(link.Analyze(requests, link.Options{Markers: markers, MaxSources: maxCarriers, MinSources: len(all) + 1}))
+	return "发出标记的那张网页", "你带来的标记是发给它的。", 0
 }
