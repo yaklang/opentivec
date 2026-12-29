@@ -9,7 +9,7 @@ import (
 
 const (
 	exitTTL  = time.Minute
-	maxExits = 10000
+	maxExits = 10000 // twice
 )
 
 // exits remembers the addresses that sent UDP packets to the STUN server within exitTTL. A visitor
@@ -19,6 +19,7 @@ type exits struct {
 
 	mu   sync.Mutex
 	seen map[netip.Addr]time.Time
+	old  map[netip.Addr]time.Time // the previous seen, so that a full one does not forget everybody
 }
 
 func (e *exits) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -32,8 +33,8 @@ func (e *exits) ReadFrom(p []byte) (int, net.Addr, error) {
 func (e *exits) add(ip netip.Addr, now time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.seen == nil || len(e.seen) >= maxExits {
-		e.seen = map[netip.Addr]time.Time{}
+	if _, ok := e.seen[ip]; e.seen == nil || !ok && len(e.seen) >= maxExits {
+		e.seen, e.old = map[netip.Addr]time.Time{}, e.seen
 	}
 	e.seen[ip] = now
 }
@@ -46,5 +47,8 @@ func (e *exits) has(address string, now time.Time) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	at, ok := e.seen[ip.Unmap()]
+	if !ok {
+		at, ok = e.old[ip.Unmap()]
+	}
 	return ok && now.Sub(at) < exitTTL
 }

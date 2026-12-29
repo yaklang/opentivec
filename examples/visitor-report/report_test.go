@@ -106,4 +106,11 @@ func TestExitsExpire(t *testing.T) {
 	if !e.has("203.0.113.9", now) || e.has("203.0.113.8", now) || e.has("203.0.113.9", now.Add(exitTTL)) || e.has("x", now) {
 		t.Error("wrong addresses accepted")
 	}
+	first := netip.MustParseAddr("198.18.0.0")
+	for i, ip := 0, first; i <= maxExits; i, ip = i+1, ip.Next() {
+		e.add(ip, now)
+	}
+	if !e.has(first.String(), now) || len(e.seen)+len(e.old) > 2*maxExits {
+		t.Error("a full table forgot a recent address or grew too large")
+	}
 }

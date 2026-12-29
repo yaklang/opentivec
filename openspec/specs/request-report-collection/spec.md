@@ -22,7 +22,7 @@ The `collect` package SHALL provide pure functions to extract normalized server-
 
 ### Requirement: Different browsers on one machine are linked by a hint only
 
-`Engine.LinkMachine` SHALL return another device identity, and send `possible_same_machine` to `SignalHandler`, when that identity reported the same STUN address (/64 for IPv6) within seven days and `fingerprint.SameMachine` accepts both. It MUST NOT merge identities, spread bans, change trust or risk, or appear in `Decision.Signals`. Shared, private and carrier-grade NAT addresses MUST be skipped.
+`Engine.LinkMachine` SHALL return another device identity, and send `possible_same_machine` to `SignalHandler`, when that identity reported the same STUN address (/64 for IPv6) within seven days and `fingerprint.SameMachine` accepts both. `SameMachine` requires equal `pf`, `tz`, `sc`, `sa`, `pr` and `tp`, a readable `sr` on both sides, and a matching fingerprint when `sr` is equal. The comparison uses what each identity last reported from that address. `LinkMachine` MUST NOT merge identities, spread bans, or change stored fingerprints, churn, recovery, trust, risk or `Decision.Signals`. Shared, private, busy and carrier-grade NAT addresses MUST be skipped.
 
 #### Scenario: Second browser behind another web exit
 
@@ -36,7 +36,7 @@ The `collect` package SHALL provide pure functions to extract normalized server-
 
 #### Scenario: Several machines fit
 
-- **WHEN** the identities that fit the visitor cannot all be one machine
+- **WHEN** the identities that fit the visitor cannot all be one machine, or 64 or more identities used the address
 - **THEN** there is no link
 
 ### Requirement: Features that many genuine browsers lack do not count against a visitor

@@ -38,6 +38,7 @@ const (
 var (
 	_ opentivec.Store           = (*Store)(nil)
 	_ opentivec.DeviceRiskStore = (*Store)(nil)
+	_ opentivec.MachineStore    = (*Store)(nil)
 )
 
 type pointerEntry struct {
@@ -112,6 +113,7 @@ type Store struct {
 	edges        map[string]*edgeSet
 	fingerprints map[string]fpEntry
 	networks     map[string]*netSet
+	machines     map[string]map[string]opentivec.MachineSighting // by network, then device ID
 	churns       map[string][]time.Time
 	signals      map[string]map[string]time.Time
 	recoveries   map[string]*probationTable
@@ -132,6 +134,7 @@ func New() *Store {
 		edges:        make(map[string]*edgeSet),
 		fingerprints: make(map[string]fpEntry),
 		networks:     make(map[string]*netSet),
+		machines:     make(map[string]map[string]opentivec.MachineSighting),
 		churns:       make(map[string][]time.Time),
 		signals:      make(map[string]map[string]time.Time),
 		recoveries:   make(map[string]*probationTable),
@@ -712,7 +715,34 @@ func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fin
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	candidates := append(slices.Clone(accountDevices), s.recentDevicesLocked(owner, network, now)...)
+	candidates := append([]string(nil), accountDevices...)
+	if network != "" {
+		if ns := s.networks[netKey(owner, network)]; ns != nil && now.Before(ns.expiresAt) {
+			sinceMs := now.Add(-networkTTL).UnixMilli()
+			type scored struct {
+				device string
+				ts     int64
+			}
+			recent := make([]scored, 0, len(ns.devices))
+			for dev, ts := range ns.devices {
+				if ts >= sinceMs {
+					recent = append(recent, scored{device: dev, ts: ts})
+				}
+			}
+			slices.SortFunc(recent, func(a, b scored) int {
+				if c := cmp.Compare(b.ts, a.ts); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.device, b.device)
+			})
+			if len(recent) > maxCandidates {
+				recent = recent[:maxCandidates]
+			}
+			for _, item := range recent {
+				candidates = append(candidates, item.device)
+			}
+		}
+	}
 
 	unique := make([]string, 0, min(len(candidates), maxCandidates))
 	seen := make(map[string]bool, len(candidates))
@@ -746,38 +776,6 @@ func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fin
 	return match, nil
 }
 
-// recentDevicesLocked returns up to maxCandidates devices seen on network, latest first.
-func (s *Store) recentDevicesLocked(owner, network string, now time.Time) []string {
-	ns := s.networks[netKey(owner, network)]
-	if network == "" || ns == nil || !now.Before(ns.expiresAt) {
-		return nil
-	}
-	since := now.Add(-networkTTL).UnixMilli()
-	var recent []string
-	for dev, ts := range ns.devices {
-		if ts >= since {
-			recent = append(recent, dev)
-		}
-	}
-	slices.SortFunc(recent, func(a, b string) int {
-		return cmp.Or(cmp.Compare(ns.devices[b], ns.devices[a]), cmp.Compare(a, b))
-	})
-	return recent[:min(len(recent), maxCandidates)]
-}
-
-// NetworkFingerprints returns the devices recently stored under network, latest first.
-func (s *Store) NetworkFingerprints(_ context.Context, owner, network string, now time.Time) ([]opentivec.DeviceFingerprint, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var out []opentivec.DeviceFingerprint
-	for _, dev := range s.recentDevicesLocked(owner, network, now) {
-		if fp, ok := s.fingerprints[fpKey(owner, dev)]; ok && now.Before(fp.expiresAt) && fp.deviceID != "" {
-			out = append(out, opentivec.DeviceFingerprint{DeviceID: fp.deviceID, Features: maps.Clone(fp.features)})
-		}
-	}
-	return out, nil
-}
-
 // sweepLocked drops all expired state at most once per sweepInterval so visitors that never
 // return do not leak memory.
 func (s *Store) sweepLocked(now time.Time) {
@@ -799,6 +797,10 @@ func (s *Store) sweepLocked(now time.Time) {
 	maps.DeleteFunc(s.edges, func(_ string, es *edgeSet) bool { return !now.Before(es.expiresAt) })
 	maps.DeleteFunc(s.fingerprints, func(_ string, fp fpEntry) bool { return !now.Before(fp.expiresAt) })
 	maps.DeleteFunc(s.networks, func(_ string, ns *netSet) bool { return !now.Before(ns.expiresAt) })
+	maps.DeleteFunc(s.machines, func(_ string, seen map[string]opentivec.MachineSighting) bool {
+		dropOldSightings(seen, now)
+		return len(seen) == 0
+	})
 	maps.DeleteFunc(s.egressDevs, func(_ string, es *egressSet) bool { return !now.Before(es.expiresAt) })
 	maps.DeleteFunc(s.egressBusy, func(_ string, exp time.Time) bool { return !now.Before(exp) })
 	// An expired entity can still be lifted to clear the history it left behind.
@@ -818,6 +820,44 @@ func (s *Store) sweepLocked(now time.Time) {
 		maps.DeleteFunc(tbl.entries, func(_ string, pe *probationEntry) bool { return !pe.active(sec) })
 		return len(tbl.entries) == 0
 	})
+}
+
+func dropOldSightings(seen map[string]opentivec.MachineSighting, now time.Time) {
+	maps.DeleteFunc(seen, func(_ string, m opentivec.MachineSighting) bool {
+		return now.Sub(m.SeenAt) >= opentivec.MachineRetention
+	})
+}
+
+// RecordMachine implements opentivec.MachineStore.
+func (s *Store) RecordMachine(_ context.Context, owner, network string, m opentivec.MachineSighting) ([]opentivec.MachineSighting, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sweepLocked(m.SeenAt)
+
+	k := netKey(owner, network)
+	seen := s.machines[k]
+	if seen == nil {
+		seen = make(map[string]opentivec.MachineSighting)
+		s.machines[k] = seen
+	}
+	dropOldSightings(seen, m.SeenAt)
+	m.Features = maps.Clone(m.Features)
+	m.SeenAt = m.SeenAt.Truncate(time.Millisecond)
+	seen[m.DeviceID] = m
+	if len(seen) > opentivec.MaxMachineSightings {
+		oldest := m
+		for _, other := range seen {
+			if other.SeenAt.Before(oldest.SeenAt) {
+				oldest = other
+			}
+		}
+		delete(seen, oldest.DeviceID)
+	}
+	out := slices.Collect(maps.Values(seen))
+	for i := range out {
+		out[i].Features = maps.Clone(out[i].Features)
+	}
+	return out, nil
 }
 
 // addChurnLocked records a churn at now under key and returns the churns within the last

@@ -5,11 +5,13 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/yaklang/opentivec"
 	"github.com/yaklang/opentivec/fingerprint"
+	"github.com/yaklang/opentivec/infer"
 	"github.com/yaklang/opentivec/store/memory"
 )
 
@@ -102,6 +104,12 @@ func TestLinkMachine(t *testing.T) {
 			if len(signals) != 2 || signals[0].Name != opentivec.SignalPossibleSameMachine || signals[0].DeviceID != self || signals[0].Detail["device_id"] != ids[tt.want] {
 				t.Fatalf("signals %+v", signals)
 			}
+			for range opentivec.MaxMachineSightings - 1 - len(tt.earlier) {
+				link(opentivec.NewDeviceID(), visitor{tt.now.address, fingerprint.Features{"sc": "other"}})
+			}
+			if got := link(self, tt.now); got != "" {
+				t.Errorf("linked %q on a crowded address", got)
+			}
 			now = now.Add(8 * 24 * time.Hour)
 			if got := link(self, tt.now); got != "" {
 				t.Errorf("linked %q after the retention", got)
@@ -118,5 +126,40 @@ func TestLinkMachineNeedsDeviceCookie(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "https://example.com/", nil)
 	if got, err := eng.LinkMachine(t.Context(), r, "203.0.113.10", laptopChrome); got != "" || err != nil {
 		t.Errorf("got %q, %v", got, err)
+	}
+}
+
+// A late report with an old snapshot must not count as a fingerprint change.
+func TestLinkMachineLeavesDecisionsAlone(t *testing.T) {
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret", Store: memory.New(), ChurnLimit: 1, RiskScorer: infer.NewDefaultRiskScorer(),
+		ClientIPResolver: func(*http.Request) string { return "198.51.100.7" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "https://example.com/", nil)
+	id := opentivec.NewDeviceID()
+	r.AddCookie(&http.Cookie{Name: opentivec.DefaultDeviceCookieName, Value: opentivec.SealDeviceToken("secret", "example.com", id, time.Now().Add(opentivec.DefaultDeviceLifetime))})
+	if _, err := eng.RecordFingerprint(t.Context(), r, id, laptopChrome); err != nil {
+		t.Fatal(err)
+	}
+	decide := func() opentivec.Decision {
+		d, err := eng.Evaluate(httptest.NewRecorder(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	before := decide()
+	if _, err := eng.LinkMachine(t.Context(), r, "203.0.113.10", laptopSafari); err != nil {
+		t.Fatal(err)
+	}
+	after := decide()
+	if !slices.Equal(before.Signals, after.Signals) || before.RiskScore != after.RiskScore || before.Trust.VetoReason != after.Trust.VetoReason {
+		t.Errorf("before %+v\nafter %+v", before, after)
+	}
+	if churn, err := eng.RecordFingerprint(t.Context(), r, id, laptopChrome); churn != 0 || err != nil {
+		t.Errorf("churn %d, err %v", churn, err)
 	}
 }

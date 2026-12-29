@@ -1,6 +1,7 @@
 package opentivec
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -951,11 +952,12 @@ func (e *Engine) isIndividualPublic(ip netip.Addr) bool {
 // It is a hint: two equal computers behind one router look the same, and the browser supplies both
 // address and features. It never merges identities and never spreads bans. A match goes to
 // SignalHandler as possible_same_machine with the other identity in Detail["device_id"]. When the
-// candidates cannot all be one machine, there is no match.
+// candidates cannot all be one machine, or MaxMachineSightings identities used the address, there is
+// no match.
 //
-// r needs the visitor's device cookie. The Store has to implement NetworkFingerprintStore.
+// r needs the visitor's device cookie. The Store has to implement MachineStore.
 func (e *Engine) LinkMachine(ctx context.Context, r *http.Request, address string, features fingerprint.Features) (string, error) {
-	store, ok := e.store.(NetworkFingerprintStore)
+	store, ok := e.store.(MachineStore)
 	if !ok || r == nil || len(features) == 0 {
 		return "", nil
 	}
@@ -967,7 +969,7 @@ func (e *Engine) LinkMachine(ctx context.Context, r *http.Request, address strin
 	now := e.now()
 	_, claims, _ := e.requestDeviceClaims(r, now)
 	owner := Owner(r.Host, e.tenant(r))
-	if claims.DeviceID == "" || claims.TokenID == "" || !e.isIndividualPublic(ip) || e.sharedNetworkReason(ctx, r, owner, ip.String(), now) != "" {
+	if claims.DeviceID == "" || !e.isIndividualPublic(ip) || e.sharedNetworkReason(ctx, r, owner, ip.String(), now) != "" {
 		return "", nil
 	}
 	bits := 32
@@ -978,18 +980,17 @@ func (e *Engine) LinkMachine(ctx context.Context, r *http.Request, address strin
 	if err != nil {
 		return "", err
 	}
-	network := IdentityDigest(e.secret, "machine_address", prefix.String())
+	devices, err := store.RecordMachine(ctx, owner, IdentityDigest(e.secret, "machine_address", prefix.String()),
+		MachineSighting{DeviceID: claims.DeviceID, Features: features, SeenAt: now})
+	if err != nil || len(devices) >= MaxMachineSightings {
+		return "", err
+	}
 	matcher := e.fpProfileMatcher(e.loadModels(ctx))
-	if _, err := e.store.StoreFingerprint(ctx, owner, IdentityDigest(e.secret, KindDevice, claims.DeviceID), claims.DeviceID,
-		e.tokenDigest(claims.TokenID), features, network, matcher, now); err != nil {
-		return "", err
-	}
-	devices, err := store.NetworkFingerprints(ctx, owner, network, now)
-	if err != nil {
-		return "", err
-	}
-	devices = slices.DeleteFunc(devices, func(d DeviceFingerprint) bool {
+	devices = slices.DeleteFunc(devices, func(d MachineSighting) bool {
 		return d.DeviceID == claims.DeviceID || !fingerprint.SameMachine(d.Features, features, matcher)
+	})
+	slices.SortFunc(devices, func(a, b MachineSighting) int {
+		return cmp.Or(b.SeenAt.Compare(a.SeenAt), cmp.Compare(a.DeviceID, b.DeviceID))
 	})
 	for i, a := range devices {
 		for _, b := range devices[i+1:] {
