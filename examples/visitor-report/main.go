@@ -48,26 +48,30 @@ const (
 
 // visit is everything one page load revealed. The server's mutex guards it.
 type visit struct {
-	id       string
-	at       time.Time
-	ip       string
-	place    string
-	obs      collect.RequestObservation
-	tls      string
-	rtt      time.Duration // of the TCP connection
-	device   string        // current device identity, known before or after the browser's report
-	issued   time.Time
-	source   string // how the device identity was obtained, one of opentivec.Source*
-	features fingerprint.Features
-	sent     map[string]string // feature digests as the browser sent them
-	values   map[string]string // raw feature values, for display only
-	churn    int
-	signals  []string
-	details  []string // what the browser added to each signal
-	stun     []string // public addresses that the STUN server saw
-	linked   bool     // another device identity may be a different browser on this machine
-	decision opentivec.Decision
-	probe    probe
+	id     string
+	at     time.Time
+	ip     string
+	place  string
+	obs    collect.RequestObservation
+	tls    string
+	rtt    time.Duration // of the TCP connection
+	device string        // current device identity, known before or after the browser's report
+	issued time.Time
+	// credential is the ID of the signed credential that proves the identity.
+	credential string
+	marker     string   // only this page knows it
+	uri        string   // of a visit that brought back a marker
+	peers      []string // device identities that may be other browsers on this machine
+	source     string   // how the device identity was obtained, one of opentivec.Source*
+	features   fingerprint.Features
+	sent       map[string]string // feature digests as the browser sent them
+	values     map[string]string // raw feature values, for display only
+	churn      int
+	signals    []string
+	details    []string // what the browser added to each signal
+	stun       []string // public addresses that the STUN server saw
+	decision   opentivec.Decision
+	probe      probe
 }
 
 type server struct {
@@ -75,6 +79,7 @@ type server struct {
 	direct string // "host:port" that visitors reach without the gateway, or ""
 	geo    func(ip string) string
 	html   string
+	curl   string // the command that accepts this server's certificate
 	exits  exits
 
 	mu      sync.Mutex
@@ -121,6 +126,7 @@ func main() {
 			}
 			return cert, err
 		}
+		s.curl = "curl"
 		log.Printf("open https://%s", *domain)
 	} else {
 		host, _, _ := net.SplitHostPort(*addr)
@@ -159,7 +165,7 @@ func newServer(secret string, geo func(string) string) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &server{secret: secret, geo: geo, html: string(body)}
+	s := &server{secret: secret, geo: geo, html: string(body), curl: "curl -k"}
 	s.current, err = newEngine(secret)
 	return s, err
 }
@@ -209,6 +215,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("POST /collect/{visit}", s.collect)
 	mux.HandleFunc("POST /visit/{visit}", s.report)
+	mux.HandleFunc("GET /dossier/{visit}", s.showDossier)
+	mux.HandleFunc("GET /with/{marker}", s.carry)
 	mux.HandleFunc("POST /forget", func(w http.ResponseWriter, _ *http.Request) {
 		http.SetCookie(w, &http.Cookie{Name: opentivec.DefaultDeviceCookieName, Path: "/", MaxAge: -1, Secure: true, HttpOnly: true})
 		w.WriteHeader(http.StatusNoContent)
@@ -272,7 +280,7 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 	ja4, h2, order := facts.snapshot()
 	v := &visit{
 		rtt: facts.rtt(), // now, because the browser may close this connection before the report
-		id:  rand.Text(), at: time.Now(), ip: decision.ClientIP, place: s.geo(decision.ClientIP),
+		id:  newID(), marker: newID(), credential: s.credentialOf(r), at: time.Now(), ip: decision.ClientIP, place: s.geo(decision.ClientIP),
 		obs:    collect.ObserveRequest(r, collect.WithJA4(ja4), collect.WithH2(h2), collect.WithTCP(facts.syn), collect.WithHeaderOrder(order)),
 		device: decision.DeviceID, issued: decision.DeviceIssued, decision: decision,
 	}
@@ -280,13 +288,29 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 		v.tls = tls.VersionName(r.TLS.Version)
 	}
 	s.mu.Lock()
+	s.remember(v)
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = strings.NewReplacer("{{visit}}", v.id, "{{marker}}", v.marker, "{{curl}}", s.curl, "{{direct}}", s.direct, "{{stun}}", html.EscapeString(cmp.Or(s.direct, r.Host))).WriteString(w, s.html)
+}
+
+func newID() string { return rand.Text() }
+
+// remember adds a visit and forgets the oldest ones. The caller holds the mutex.
+func (s *server) remember(v *visit) {
 	s.visits = append(s.visits, v)
 	if len(s.visits) > maxVisits {
 		s.visits = slices.Delete(s.visits, 0, len(s.visits)-maxVisits)
 	}
-	s.mu.Unlock()
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = strings.NewReplacer("{{visit}}", v.id, "{{direct}}", s.direct, "{{stun}}", html.EscapeString(cmp.Or(s.direct, r.Host))).WriteString(w, s.html)
+}
+
+// snapshot copies all visits, oldest first. The caller holds the mutex.
+func (s *server) snapshot() []visit {
+	out := make([]visit, len(s.visits))
+	for i, v := range s.visits {
+		out[i] = *v
+	}
+	return out
 }
 
 func (s *server) find(id string) *visit {
@@ -325,7 +349,9 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.mu.Lock()
-		v.linked = v.linked || linked != ""
+		if linked != "" && !slices.Contains(v.peers, linked) && len(v.peers) < maxAddresses {
+			v.peers = append(slices.Clone(v.peers), linked) // copies of the visit share the slice
+		}
 		if rep.Address != "" && len(v.stun) < maxAddresses && !slices.Contains(v.stun, rep.Address) {
 			v.stun = append(v.stun, rep.Address)
 		}
@@ -343,6 +369,7 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	v.credential = claims.TokenID
 	v.device, v.issued, v.source, v.churn, v.features, v.sent = claims.DeviceID, claims.IssuedAt, source, churn, rep.Features, sentDigests(rep.RawFeatures)
 	s.mu.Unlock()
 	writeJSON(w, map[string]string{"d": token})
@@ -391,13 +418,9 @@ func (s *server) report(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Hashed = nil
 	v.probe, v.decision = p, decision
-	current, earlier := *v, slices.Clone(s.visits[:max(0, slices.Index(s.visits, v))])
-	past := make([]visit, len(earlier))
-	for i, e := range earlier {
-		past[i] = *e
-	}
+	current, all := *v, s.snapshot()
 	s.mu.Unlock()
-	writeJSON(w, buildReport(current, past))
+	writeJSON(w, buildReport(current, all))
 }
 
 func writeJSON(w http.ResponseWriter, value any) {

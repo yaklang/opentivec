@@ -16,9 +16,12 @@ server answers STUN there (`collect.ServeSTUN`) so that OpenTIVec can compare th
 | TCP handshake and OS guess, round-trip time | the kernel's saved SYN and `TCP_INFO`, Linux only, no root needed |
 | JA4, HTTP/2 fingerprint, header order, JA4H | the TLS and HTTP/2 bytes of the connection |
 | 26 device features; engine, input and automation signals | `collect/web/collector.js`; the page notes the text behind each digest to show raw values |
-| Repeat visits, also after clearing cookies | device identity and `fingerprint.Similarity` |
+| The dossier ("你的档案"): which visits are certainly this browser's, which may belong to it, and why | `dossier`, fed by the signed credential, `Engine.LinkMachine`, `fingerprint.Similarity` and `link` |
 | Visitor class, 128-dimension vector | `vec` |
 | Trust and risk | `Engine.Evaluate` |
+
+The dossier comes with a `curl` command that carries a marker issued to this page only. Run it on any machine, and the
+page shows that visit within seconds as possibly related. Whoever has the command can run it, so it is never shown as certain.
 
 IP locations need a local IP2Location BIN database: `-geo path/to/file.BIN`. Set `OTV_SECRET` to keep device cookies valid
 across restarts.
@@ -28,7 +31,7 @@ The drawn fingerprint has one ridge per feature, with gaps set by its digest, so
 Visits stay in memory (at most 500) and nothing is sent to third parties. Raw feature values reach this demo server for
 display only; OpenTIVec itself receives and stores digests. Key presses are counted and timed, never identified. A
 visitor who resembles an earlier one learns which features match, but nothing else about that visit. The same goes for
-"同一台机器" (`Engine.LinkMachine`), which needs an address that the STUN server saw within the last minute. The engine starts
+the same machine (`Engine.LinkMachine`), which needs an address that the STUN server saw within the last minute. The engine starts
 afresh every 20000 requests, which bounds its memory.
 
 ## On a public domain
