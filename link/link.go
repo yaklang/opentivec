@@ -123,10 +123,9 @@ type trait struct {
 }
 
 type source struct {
-	name        string
-	first, last time.Time
-	times       []time.Time
-	traits      map[trait]bool
+	name   string
+	times  []time.Time
+	traits map[trait]bool
 	// paths holds every requested path, and whether the site ever served it.
 	paths map[string]bool
 }
@@ -147,10 +146,9 @@ func Analyze(requests []Request, opts Options) Report {
 	for _, r := range requests {
 		s := sources[r.Source]
 		if s == nil {
-			s = &source{name: r.Source, first: r.Time, traits: map[trait]bool{}, paths: map[string]bool{}}
+			s = &source{name: r.Source, traits: map[trait]bool{}, paths: map[string]bool{}}
 			sources[r.Source] = s
 		}
-		s.last = r.Time
 		s.times = append(s.times, r.Time)
 		x.add(s, r)
 		hasStatus = hasStatus || r.Status != 0 || r.Blocked
