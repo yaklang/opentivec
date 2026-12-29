@@ -11,12 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yaklang/opentivec/collect"
@@ -58,6 +60,12 @@ type tracedConn struct {
 	net.Conn
 	facts  *connFacts
 	client func() (net.Addr, error) // reads the gateway's PROXY header once; nil for direct connections
+	closed func()
+}
+
+func (c *tracedConn) Close() error {
+	c.closed()
+	return c.Conn.Close()
 }
 
 func (c *tracedConn) Read(p []byte) (int, error) {
@@ -83,24 +91,37 @@ func (c *tracedConn) RemoteAddr() net.Addr {
 type tracedListener struct {
 	net.Listener
 	gateway netip.Addr
+	open    atomic.Int64
 }
 
-func (l tracedListener) Accept() (net.Conn, error) {
+// maxConns bounds memory. Connections beyond it are closed, because waiting would block everyone.
+const maxConns = 1000
+
+func (l *tracedListener) Accept() (net.Conn, error) {
 	for {
 		conn, err := l.Listener.Accept()
 		if err != nil {
 			return nil, err
 		}
+		if l.open.Load() >= maxConns {
+			conn.Close()
+			continue
+		}
 		tcp, _ := conn.(*net.TCPConn)
 		if !l.gateway.IsValid() {
-			return &tracedConn{Conn: conn, facts: &connFacts{tcp: tcp, syn: savedSYN(tcp)}}, nil
+			return &tracedConn{Conn: conn, facts: &connFacts{tcp: tcp, syn: savedSYN(tcp)}, closed: l.track()}, nil
 		}
 		if peer, err := netip.ParseAddrPort(conn.RemoteAddr().String()); err != nil || peer.Addr().Unmap() != l.gateway {
 			conn.Close()
 			continue
 		}
-		return &tracedConn{Conn: conn, facts: &connFacts{}, client: sync.OnceValues(func() (net.Addr, error) { return readProxyHeader(conn) })}, nil
+		return &tracedConn{Conn: conn, facts: &connFacts{}, closed: l.track(), client: sync.OnceValues(func() (net.Addr, error) { return readProxyHeader(conn) })}, nil
 	}
+}
+
+func (l *tracedListener) track() (closed func()) {
+	l.open.Add(1)
+	return sync.OnceFunc(func() { l.open.Add(-1) })
 }
 
 // readProxyHeader reads "PROXY TCP4 client server clientPort serverPort" and nothing after it.
@@ -129,14 +150,16 @@ func readProxyHeader(conn net.Conn) (net.Addr, error) {
 }
 
 // serve runs handler over TLS on ln and attaches connFacts to every request context.
-func serve(ln tracedListener, certificate func(*tls.ClientHelloInfo) (*tls.Certificate, error), handler http.Handler) error {
-	h2 := &http2.Server{}
+func serve(ln *tracedListener, certificate func(*tls.ClientHelloInfo) (*tls.Certificate, error), handler http.Handler) error {
+	h2 := &http2.Server{MaxConcurrentStreams: 20}
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
+		ErrorLog:          log.New(io.Discard, "", 0), // it names client addresses
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			return context.WithValue(ctx, factsKey{}, c.(*tls.Conn).NetConn().(*tracedConn).facts)
 		},

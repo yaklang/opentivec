@@ -31,6 +31,7 @@ import (
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/infer"
 	"github.com/yaklang/opentivec/store/memory"
+	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 )
 
@@ -76,6 +77,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:18443", "HTTPS address; STUN uses the same UDP port unless -direct is set")
 	domain := flag.String("domain", "", "public domain; gets a Let's Encrypt certificate for it, which needs port 443 of the domain to lead to -addr")
 	certs := flag.String("certs", "certs", "directory for the certificates of -domain")
+	acmeURL := flag.String("acme", acme.LetsEncryptURL, "ACME directory; use Let's Encrypt's staging directory while testing")
 	gateway := flag.String("gateway", "", "IP address of a TCP gateway in front of -addr that sends PROXY protocol v1; other clients are refused")
 	direct := flag.String("direct", "", "address that visitors of -domain reach without the gateway, for STUN and TCP handshakes")
 	geoPath := flag.String("geo", "", "optional IP2Location BIN database for IP locations")
@@ -89,7 +91,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ln := tracedListener{}
+	ln := &tracedListener{}
 	if *gateway != "" {
 		if ln.gateway, err = netip.ParseAddr(*gateway); err != nil {
 			log.Fatal(err)
@@ -101,8 +103,14 @@ func main() {
 
 	var certificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	if *domain != "" {
-		m := &autocert.Manager{Prompt: autocert.AcceptTOS, HostPolicy: autocert.HostWhitelist(*domain), Cache: autocert.DirCache(*certs)}
-		certificate = m.GetCertificate
+		m := &autocert.Manager{Prompt: autocert.AcceptTOS, HostPolicy: autocert.HostWhitelist(*domain), Cache: autocert.DirCache(*certs), Client: &acme.Client{DirectoryURL: *acmeURL}}
+		certificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			cert, err := m.GetCertificate(hello)
+			if err != nil && hello.ServerName == *domain {
+				log.Printf("certificate: %v", err)
+			}
+			return cert, err
+		}
 		log.Printf("open https://%s", *domain)
 	} else {
 		host, _, _ := net.SplitHostPort(*addr)
@@ -125,7 +133,7 @@ func main() {
 			log.Fatal(err)
 		}
 		s.direct, stunAddr = net.JoinHostPort(*domain, port), *direct
-		go func() { log.Fatal(serve(tracedListener{Listener: directLn}, certificate, s.directRoutes())) }()
+		go func() { log.Fatal(serve(&tracedListener{Listener: directLn}, certificate, s.directRoutes())) }()
 	}
 	if pc, err := net.ListenPacket("udp", stunAddr); err != nil {
 		log.Printf("STUN disabled: %v", err)

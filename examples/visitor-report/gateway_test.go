@@ -2,10 +2,12 @@ package main
 
 import (
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -24,7 +26,7 @@ func start(t *testing.T, gateway string, handler http.Handler, header string) (*
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { inner.Close() })
-	ln := tracedListener{Listener: inner}
+	ln := &tracedListener{Listener: inner}
 	if gateway != "" {
 		ln.gateway = netip.MustParseAddr(gateway)
 	}
@@ -96,6 +98,48 @@ func TestGatewayAndDirectConnection(t *testing.T) {
 			t.Errorf("%s: got %s", name, resp.Status)
 		}
 	}
+}
+
+func TestConnectionLimit(t *testing.T) {
+	inner, err := listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inner.Close()
+	ln := &tracedListener{Listener: inner}
+	accepted := make(chan net.Conn, 2)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- conn
+		}
+	}()
+	dial := func() net.Conn {
+		conn, err := net.Dial("tcp", inner.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		return conn
+	}
+	ln.open.Store(maxConns - 1)
+	defer dial().Close()
+	last := <-accepted
+	refused := dial()
+	defer refused.Close()
+	if _, err := refused.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("connection beyond the limit: %v", err)
+	}
+	last.Close()
+	last.Close()
+	if n := ln.open.Load(); n != maxConns-1 {
+		t.Errorf("%d open connections after a double close", n)
+	}
+	defer dial().Close()
+	(<-accepted).Close()
 }
 
 // tcpKept reports whether this platform keeps SYN packets.
