@@ -104,45 +104,45 @@ type egressSet struct {
 
 // Store is an in-memory opentivec.Store suitable for single-instance deployments and tests.
 type Store struct {
-	mu           sync.RWMutex
-	pointers     map[string]pointerEntry
-	entities     map[string]*banEntity
-	index        map[string]map[string]struct{}
-	history      map[string]counterEntry
-	releaseMarks map[string]releaseEntry
-	graceKeys    map[string]time.Time
+	mu              sync.RWMutex
+	pointers        map[string]pointerEntry
+	entities        map[string]*banEntity
+	index           map[string]map[string]struct{}
+	history         map[string]counterEntry
+	releaseMarks    map[string]releaseEntry
+	graceKeys       map[string]time.Time
 	edges           map[string]*edgeSet
 	fingerprints    map[string]fpEntry
 	networks        map[string]*netSet
 	flaggedNetworks map[string]*netSet
 	machines        map[string]map[string]opentivec.MachineSighting // by network, then device ID
-	churns       map[string][]time.Time
-	signals      map[string]map[string]time.Time
-	recoveries   map[string]*probationTable
-	egressDevs   map[string]*egressSet
-	egressBusy   map[string]time.Time
-	nextSweep    time.Time
+	churns          map[string][]time.Time
+	signals         map[string]map[string]time.Time
+	recoveries      map[string]*probationTable
+	egressDevs      map[string]*egressSet
+	egressBusy      map[string]time.Time
+	nextSweep       time.Time
 }
 
 // New creates an initialized in-memory Store.
 func New() *Store {
 	return &Store{
-		pointers:     make(map[string]pointerEntry),
-		entities:     make(map[string]*banEntity),
-		index:        make(map[string]map[string]struct{}),
-		history:      make(map[string]counterEntry),
-		releaseMarks: make(map[string]releaseEntry),
-		graceKeys:    make(map[string]time.Time),
+		pointers:        make(map[string]pointerEntry),
+		entities:        make(map[string]*banEntity),
+		index:           make(map[string]map[string]struct{}),
+		history:         make(map[string]counterEntry),
+		releaseMarks:    make(map[string]releaseEntry),
+		graceKeys:       make(map[string]time.Time),
 		edges:           make(map[string]*edgeSet),
 		fingerprints:    make(map[string]fpEntry),
 		networks:        make(map[string]*netSet),
 		flaggedNetworks: make(map[string]*netSet),
 		machines:        make(map[string]map[string]opentivec.MachineSighting),
-		churns:       make(map[string][]time.Time),
-		signals:      make(map[string]map[string]time.Time),
-		recoveries:   make(map[string]*probationTable),
-		egressDevs:   make(map[string]*egressSet),
-		egressBusy:   make(map[string]time.Time),
+		churns:          make(map[string][]time.Time),
+		signals:         make(map[string]map[string]time.Time),
+		recoveries:      make(map[string]*probationTable),
+		egressDevs:      make(map[string]*egressSet),
+		egressBusy:      make(map[string]time.Time),
 	}
 }
 
@@ -495,7 +495,7 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 			delete(s.history, histKey(owner, id))
 			delete(s.edges, edgeKey(owner, id))
 			if id.Kind == opentivec.KindDevice {
-				s.removeFlaggedNetworkLocked(owner, id.Digest)
+				s.removeFlaggedNetworksLocked(owner, ent.Host, id.Digest, now)
 			}
 		}
 		if entScope != "" {
@@ -761,13 +761,18 @@ func (s *Store) recordFlaggedNetworkLocked(owner, deviceDigest string, now time.
 	s.addNetworkDeviceLocked(s.flaggedNetworks, owner, fp.network, deviceDigest, fp.networkAt, now)
 }
 
-func (s *Store) removeFlaggedNetworkLocked(owner, deviceDigest string) {
-	fp, ok := s.fingerprints[fpKey(owner, deviceDigest)]
-	if !ok || fp.network == "" {
+// removeFlaggedNetworksLocked drops the device from every flagged network index of owner,
+// unless a ban in another scope of host still covers it.
+func (s *Store) removeFlaggedNetworksLocked(owner, host, deviceDigest string, now time.Time) {
+	devID := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: deviceDigest}
+	if ent, _ := s.activeBanLocked(opentivec.Owner(host, ""), devID, now); ent != nil || s.deviceFlaggedLocked(owner, deviceDigest, now) {
 		return
 	}
-	nk := netKey(owner, fp.network)
-	if ns := s.flaggedNetworks[nk]; ns != nil {
+	prefix := netKey(owner, "")
+	for nk, ns := range s.flaggedNetworks {
+		if !strings.HasPrefix(nk, prefix) {
+			continue
+		}
 		delete(ns.devices, deviceDigest)
 		if len(ns.devices) == 0 {
 			delete(s.flaggedNetworks, nk)

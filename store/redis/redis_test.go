@@ -4358,3 +4358,73 @@ func TestRecoverFingerprintOutOfOrderNetworkWrites(t *testing.T) {
 		})
 	}
 }
+
+func TestLiftEntityClearsAllFlaggedNetworks(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		const (
+			host     = "example.com"
+			networkA = "192.0.2.0/24"
+			networkB = "198.51.100.0/24"
+		)
+		for _, tc := range []struct {
+			name      string
+			tenant    string
+			networks  []string
+			secondBan bool
+			want      string
+		}{
+			{name: "same_network", networks: []string{networkA}, want: "id-plain"},
+			{name: "moved_network", networks: []string{networkA, networkB}, want: "id-plain"},
+			{name: "moved_network_tenant", tenant: "acme", networks: []string{networkA, networkB}, want: "id-plain"},
+			// The device is still banned, so it stays a candidate and the match stays ambiguous.
+			{name: "other_scope_still_banned", tenant: "acme", networks: []string{networkA, networkB}, secondBan: true},
+		} {
+			t.Run(fmt.Sprintf("%s/cluster_tags=%t", tc.name, tagged), func(t *testing.T) {
+				ctx := context.Background()
+				now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+				s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+				mr.SetTime(now)
+				owner := opentivec.Owner(host, tc.tenant)
+				feats := makeFeatures("shared-device")
+				store := func(digest, id string, f fingerprint.Features, network string) {
+					t.Helper()
+					now = now.Add(time.Second)
+					if _, err := s.StoreFingerprint(ctx, owner, digest, id, "tok", f, network, nil, now); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				store("dig-lifted", "id-lifted", feats, networkA)
+				dev := []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: "dig-lifted", TTLMs: time.Hour.Milliseconds()}}
+				ban := opentivec.Ban{Host: host, Tenant: tc.tenant}
+				entity, err := s.PutBan(ctx, ban, dev, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.secondBan {
+					if _, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tc.tenant, TenantScope: true}, dev, now); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, network := range tc.networks {
+					store("dig-lifted", "id-lifted", feats, network)
+				}
+				if err := s.LiftEntity(ctx, ban.Scope(), entity, now); err != nil {
+					t.Fatal(err)
+				}
+
+				// Newer devices push the lifted one out of the regular index of network A.
+				for i := range 200 {
+					id := fmt.Sprintf("other-%03d", i)
+					store("dig-"+id, id, makeFeatures(id), networkA)
+				}
+				store("dig-plain", "id-plain", feats, networkA)
+
+				match, err := s.RecoverFingerprint(ctx, owner, feats, networkA, nil, nil, now)
+				if err != nil || match.ID != tc.want {
+					t.Fatalf("match=%+v err=%v, want %q", match, err, tc.want)
+				}
+			})
+		}
+	}
+}
