@@ -2,6 +2,7 @@ package collect
 
 import (
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -109,8 +110,11 @@ const (
 	chromiumTLSSince = 93
 	chromiumTLSUntil = 159
 	chromiumCiphers  = "8daaf6152771"
-	chromiumWindow   = "15663105"
+	chromiumWindow   = 15663105
 )
+
+// ja4OverTCP captures the cipher suite hash.
+var ja4OverTCP = regexp.MustCompile(`^t[0-9]{2}[di][0-9]{4}[0-9a-z]{2}_([0-9a-f]{12})_[0-9a-f]{12}$`)
 
 // CheckTLSClient reports whether the TLS client behind ja4 is not the desktop Chrome or Edge that ua
 // names. Usually something between the browser and the server decrypts the connection, such as
@@ -134,25 +138,20 @@ func CheckTLSClient(ua UATraits, ja4, h2 string) (mismatch bool, reason string) 
 	if lu := lowerASCII(buf[:0], ua.Raw); isDualCoreShellUALower(lu) || strings.Contains(lu, "yabrowser") {
 		return false, ""
 	}
-	parts := strings.Split(strings.ToLower(strings.TrimSpace(ja4)), "_")
-	if len(parts) != 3 || len(parts[0]) != 10 || parts[0][0] != 't' ||
-		!isJA4Hash(parts[1]) || !isJA4Hash(parts[2]) || parts[1] == chromiumCiphers {
+	parts := ja4OverTCP.FindStringSubmatch(strings.ToLower(strings.TrimSpace(ja4)))
+	if parts == nil || parts[1] == chromiumCiphers {
 		return false, ""
 	}
 	if ua.BrowserMajor > chromiumTLSUntil {
 		fields := strings.Split(strings.TrimSpace(h2), "|")
-		if len(fields) != 4 || fields[1] == chromiumWindow {
+		if len(fields) != 4 {
 			return false, ""
 		}
-		if _, err := strconv.ParseUint(fields[1], 10, 32); err != nil {
+		if window, err := strconv.ParseUint(fields[1], 10, 31); err != nil || window == chromiumWindow {
 			return false, ""
 		}
 	}
 	return true, "cipher_suites_not_chromium"
-}
-
-func isJA4Hash(s string) bool {
-	return len(s) == 12 && strings.Trim(s, "0123456789abcdef") == ""
 }
 
 func platformContradictsUATraits(platform string, ua UATraits) bool {
