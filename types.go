@@ -31,6 +31,7 @@ const (
 	SignalProtoTamper        = "proto_tamper"
 	SignalHeaderMismatch     = "header_mismatch"
 	SignalTLSMismatch        = "tls_mismatch"
+	SignalTLSClientMismatch  = "tls_client_mismatch"
 	SignalBotCadence         = "bot_cadence"
 	SignalWebDriver          = "webdriver"
 	SignalChromeInconsistent = "chrome_inconsistent"

@@ -34,6 +34,20 @@ The `collect` package SHALL provide pure functions to extract normalized server-
 - **WHEN** a browser reports nothing but `wg` or `sv`
 - **THEN** its missing-feature rate and `EVec128` equal those of a visitor without any features
 
+### Requirement: A TLS client that is not the claimed browser is advisory
+
+The engine SHALL emit `tls_client_mismatch` when the JA4 fingerprint of a connection does not carry the cipher suites of the desktop Chrome or Edge that the User-Agent names. The signal MUST NOT veto trust or change the risk score, because antivirus software, company proxies and browser policies cause it for ordinary visitors. `tls_mismatch` takes precedence. HTTP/3 connections, phones and malformed fingerprints MUST be skipped.
+
+#### Scenario: Decrypted connection
+
+- **WHEN** a desktop Chrome User-Agent of a known release arrives with other cipher suites
+- **THEN** `Decision.Signals` contains `tls_client_mismatch`, and trust and risk equal those of the genuine browser
+
+#### Scenario: Release newer than the known ones
+
+- **WHEN** the User-Agent names a newer release and the HTTP/2 fingerprint is missing, malformed or has Chromium's window
+- **THEN** the engine does not emit `tls_client_mismatch`
+
 ### Requirement: Entity vector extraction operates on pure observation structs without HTTP requests
 
 The `vec` package SHALL extract `EVec64` and `EVec128` vectors from pure-data `collect` observation structs and entity state fields without requiring a `*http.Request` instance, preserving bit-exact Matryoshka prefix identity (`Extract128(in).To64() == Extract64(in)`).

@@ -453,7 +453,14 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 		BusyEgress:    busyEgress,
 	}
 
-	e.evaluateSignals(ctx, r, owner, tenant, deviceID, subject, ip, ids, now, &dec)
+	var ja4, h2fp string
+	if e.ja4Resolver != nil {
+		ja4 = e.ja4Resolver(r)
+	}
+	if e.h2FingerprintResolver != nil {
+		h2fp = e.h2FingerprintResolver(r)
+	}
+	e.evaluateSignals(ctx, r, owner, tenant, deviceID, subject, ip, ids, ja4, h2fp, now, &dec)
 	risk, riskErr := e.deviceRisk(ctx, owner, claims, now)
 	dec.SignalsUnknown = riskErr != nil
 	for _, sig := range e.rememberedSignals(risk) {
@@ -461,7 +468,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 			dec.Signals = append(dec.Signals, sig)
 		}
 	}
-	e.resolveRequestEntity(ctx, r, owner, tenant, deviceID, subject, ip, ids, sharedReason != "", now, &dec)
+	e.resolveRequestEntity(ctx, r, owner, tenant, deviceID, subject, ip, ids, ja4, h2fp, sharedReason != "", now, &dec)
 
 	// An ordinary request can be the only evidence that the original
 	// credential is still in use. Observe it even when no ban matches.
@@ -968,7 +975,7 @@ func (e *Engine) now() time.Time {
 	return e.nowFn()
 }
 
-func (e *Engine) evaluateSignals(ctx context.Context, r *http.Request, owner, tenant, deviceID, subject, ip string, ids []Identifier, now time.Time, dec *Decision) {
+func (e *Engine) evaluateSignals(ctx context.Context, r *http.Request, owner, tenant, deviceID, subject, ip string, ids []Identifier, ja4, h2fp string, now time.Time, dec *Decision) {
 	emit := func(name string, detail map[string]string) {
 		dec.Signals = append(dec.Signals, name)
 		if e.signalHandler != nil {
@@ -992,11 +999,11 @@ func (e *Engine) evaluateSignals(ctx context.Context, r *http.Request, owner, te
 		}
 	}
 
-	if e.ja4Resolver != nil {
-		if ja4 := e.ja4Resolver(r); ja4 != "" {
-			if mismatch, reason := CheckTLSConsistency(r, ja4); mismatch {
-				emit(SignalTLSMismatch, map[string]string{"reason": reason, "ja4": ja4})
-			}
+	if ja4 != "" {
+		if mismatch, reason := CheckTLSConsistency(r, ja4); mismatch {
+			emit(SignalTLSMismatch, map[string]string{"reason": reason, "ja4": ja4})
+		} else if mismatch, reason := CheckTLSClient(r, ja4, h2fp); mismatch {
+			emit(SignalTLSClientMismatch, map[string]string{"reason": reason, "ja4": ja4})
 		}
 	}
 
@@ -1008,16 +1015,9 @@ func (e *Engine) evaluateSignals(ctx context.Context, r *http.Request, owner, te
 	}
 }
 
-func (e *Engine) resolveRequestEntity(ctx context.Context, r *http.Request, owner, tenant, deviceID, subject, ip string, ids []Identifier, sharedIP bool, now time.Time, dec *Decision) {
+func (e *Engine) resolveRequestEntity(ctx context.Context, r *http.Request, owner, tenant, deviceID, subject, ip string, ids []Identifier, ja4, h2fp string, sharedIP bool, now time.Time, dec *Decision) {
 	if e.resolver == nil {
 		return
-	}
-	var ja4, h2fp string
-	if e.ja4Resolver != nil {
-		ja4 = e.ja4Resolver(r)
-	}
-	if e.h2FingerprintResolver != nil {
-		h2fp = e.h2FingerprintResolver(r)
 	}
 	profile := ExtractClientProfile(r, ja4, h2fp)
 
