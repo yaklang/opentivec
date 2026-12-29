@@ -119,7 +119,8 @@ type MachineSighting struct {
 // StoreFingerprint, so they never affect churn, recovery or risk.
 type MachineStore interface {
 	// RecordMachine saves s as the sighting of its device on network, in place of an earlier one. It
-	// returns the sightings there within MachineRetention before s.SeenAt, including s, in any order.
+	// returns the sightings it keeps there, including s, in any order and without those older than
+	// MachineRetention at s.SeenAt.
 	// Beyond MaxMachineSightings the oldest are dropped, so that many mean that some may be missing.
 	// If the device has a later sighting there, RecordMachine changes nothing and returns none.
 	// Concurrent calls must not drop each other's sightings.

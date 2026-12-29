@@ -1700,7 +1700,10 @@ func TestRecordMachine(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = s.RecordMachine(ctx, "a.com", "busy", opentivec.MachineSighting{DeviceID: fmt.Sprint(i), Features: fingerprint.Features{"sc": "1"}, SeenAt: now})
+			_, err := s.RecordMachine(ctx, "a.com", "busy", opentivec.MachineSighting{DeviceID: fmt.Sprint(i), Features: fingerprint.Features{"sc": "1"}, SeenAt: now})
+			if err != nil {
+				t.Error(err)
+			}
 		}()
 	}
 	wg.Wait()
