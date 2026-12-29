@@ -80,12 +80,6 @@ type netSet struct {
 	expiresAt time.Time
 }
 
-// ownedDevice is a device digest as seen by one owner.
-type ownedDevice struct {
-	owner  string
-	digest string
-}
-
 type probationEntry struct {
 	seq        uint64
 	issuedSec  int64
@@ -121,7 +115,8 @@ type Store struct {
 	fingerprints    map[string]fpEntry
 	networks        map[string]*netSet
 	flaggedNetworks map[string]*netSet
-	banScopes       map[ownedDevice]map[string]struct{}             // scopes other than the owner's that may ban the device
+	banSites        map[string]map[string]struct{}                  // sites that may ban the device, by digest
+	deviceOwners    map[string]map[string]struct{}                  // owners with a fingerprint of the device, by digest
 	machines        map[string]map[string]opentivec.MachineSighting // by network, then device ID
 	churns          map[string][]time.Time
 	signals         map[string]map[string]time.Time
@@ -144,7 +139,8 @@ func New() *Store {
 		fingerprints:    make(map[string]fpEntry),
 		networks:        make(map[string]*netSet),
 		flaggedNetworks: make(map[string]*netSet),
-		banScopes:       make(map[ownedDevice]map[string]struct{}),
+		banSites:        make(map[string]map[string]struct{}),
+		deviceOwners:    make(map[string]map[string]struct{}),
 		machines:        make(map[string]map[string]opentivec.MachineSighting),
 		churns:          make(map[string][]time.Time),
 		signals:         make(map[string]map[string]time.Time),
@@ -268,7 +264,7 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 	s.index[scope][entityID] = struct{}{}
 	for _, id := range localIDs {
 		if id.Kind == opentivec.KindDevice {
-			s.recordDeviceBanLocked(scope, id.Digest, owners[idKey(id)], now)
+			s.recordDeviceBanLocked(scope, id.Digest, now)
 		}
 	}
 
@@ -467,7 +463,7 @@ func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to open
 			expiresAt: until,
 		}
 		if to.Kind == opentivec.KindDevice {
-			s.recordDeviceBanLocked(scope, to.Digest, ent.owners[key], now)
+			s.recordDeviceBanLocked(scope, to.Digest, now)
 		}
 	}
 	return nil
@@ -505,8 +501,12 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 		for _, owner := range ent.owners[idKey(id)] {
 			delete(s.history, histKey(owner, id))
 			delete(s.edges, edgeKey(owner, id))
-			if id.Kind == opentivec.KindDevice {
-				s.removeFlaggedNetworksLocked(owner, ent.Host, id.Digest, now)
+		}
+		if id.Kind == opentivec.KindDevice {
+			for owner := range s.deviceOwners[id.Digest] {
+				if banApplies(entScope, owner) {
+					s.removeFlaggedNetworksLocked(owner, ent.Host, id.Digest, now)
+				}
 			}
 		}
 		if entScope != "" {
@@ -723,6 +723,7 @@ func (s *Store) StoreFingerprintWithStatus(_ context.Context, owner, deviceDiges
 		networkAt: lastNetAt,
 		expiresAt: expiresAt,
 	}
+	addToSet(s.deviceOwners, deviceDigest, owner)
 
 	if network != "" {
 		s.addNetworkDeviceLocked(s.networks, owner, network, deviceDigest, now, now)
@@ -763,26 +764,46 @@ func (s *Store) deviceFlaggedLocked(owner, deviceDigest string, now time.Time) b
 	if ent, _ := s.activeBanLocked(owner, devID, now); ent != nil {
 		return true
 	}
-	for scope := range s.banScopes[ownedDevice{owner, deviceDigest}] {
-		if ent, _ := s.activeBanLocked(scope, devID, now); ent != nil {
+	for site := range s.banSites[deviceDigest] {
+		if !banApplies(site, owner) {
+			continue
+		}
+		if ent, _ := s.activeBanLocked(site, devID, now); ent != nil {
 			return true
 		}
 	}
 	return false
 }
 
-// recordDeviceBanLocked makes a ban on the device in scope visible to later reports of owners,
-// which only know their own scope, and indexes the last network each of them observed.
-func (s *Store) recordDeviceBanLocked(scope, deviceDigest string, owners []string, now time.Time) {
-	for _, owner := range owners {
-		if owner != scope {
-			key := ownedDevice{owner, deviceDigest}
-			if s.banScopes[key] == nil {
-				s.banScopes[key] = make(map[string]struct{})
-			}
-			s.banScopes[key][scope] = struct{}{}
+// banApplies reports whether a ban in scope can cover a device reported under owner. A site ban
+// also covers visitors of every tenant, whose reports do not say which site they came from.
+func banApplies(scope, owner string) bool {
+	return scope == owner || (isTenantScope(owner) && !isTenantScope(scope))
+}
+
+func isTenantScope(scope string) bool {
+	return strings.HasPrefix(scope, opentivec.TenantScope(""))
+}
+
+func addToSet(sets map[string]map[string]struct{}, key, member string) {
+	if sets[key] == nil {
+		sets[key] = make(map[string]struct{})
+	}
+	sets[key][member] = struct{}{}
+}
+
+// recordDeviceBanLocked makes a ban on the device in scope visible to later reports of tenants,
+// which do not know the site, and indexes the last network that each owner covered by the ban
+// observed. Those owners can differ from the one that banned the device, since a visitor can
+// report before signing in or under another tenant.
+func (s *Store) recordDeviceBanLocked(scope, deviceDigest string, now time.Time) {
+	if !isTenantScope(scope) {
+		addToSet(s.banSites, deviceDigest, scope)
+	}
+	for owner := range s.deviceOwners[deviceDigest] {
+		if banApplies(scope, owner) {
+			s.recordFlaggedNetworkLocked(owner, deviceDigest, now)
 		}
-		s.recordFlaggedNetworkLocked(owner, deviceDigest, now)
 	}
 }
 
@@ -798,7 +819,12 @@ func (s *Store) recordFlaggedNetworkLocked(owner, deviceDigest string, now time.
 // unless a ban in another scope of host still covers it.
 func (s *Store) removeFlaggedNetworksLocked(owner, host, deviceDigest string, now time.Time) {
 	devID := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: deviceDigest}
-	if ent, _ := s.activeBanLocked(opentivec.Owner(host, ""), devID, now); ent != nil || s.deviceFlaggedLocked(owner, deviceDigest, now) {
+	if site := opentivec.Owner(host, ""); banApplies(site, owner) {
+		if ent, _ := s.activeBanLocked(site, devID, now); ent != nil {
+			return
+		}
+	}
+	if s.deviceFlaggedLocked(owner, deviceDigest, now) {
 		return
 	}
 	prefix := netKey(owner, "")
@@ -910,19 +936,26 @@ func (s *Store) sweepLocked(now time.Time) {
 		return len(sigs) == 0
 	})
 	maps.DeleteFunc(s.pointers, func(_ string, p pointerEntry) bool { return !now.Before(p.expiresAt) })
-	maps.DeleteFunc(s.banScopes, func(key ownedDevice, scopes map[string]struct{}) bool {
-		id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: key.digest}
-		maps.DeleteFunc(scopes, func(scope string, _ struct{}) bool {
-			ent, _ := s.activeBanLocked(scope, id, now)
+	maps.DeleteFunc(s.banSites, func(digest string, sites map[string]struct{}) bool {
+		id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest}
+		maps.DeleteFunc(sites, func(site string, _ struct{}) bool {
+			ent, _ := s.activeBanLocked(site, id, now)
 			return ent == nil
 		})
-		return len(scopes) == 0
+		return len(sites) == 0
 	})
 	maps.DeleteFunc(s.history, func(_ string, c counterEntry) bool { return !now.Before(c.expiresAt) })
 	maps.DeleteFunc(s.releaseMarks, func(_ string, m releaseEntry) bool { return !now.Before(m.expiresAt) })
 	maps.DeleteFunc(s.graceKeys, func(_ string, exp time.Time) bool { return !now.Before(exp) })
 	maps.DeleteFunc(s.edges, func(_ string, es *edgeSet) bool { return !now.Before(es.expiresAt) })
 	maps.DeleteFunc(s.fingerprints, func(_ string, fp fpEntry) bool { return !now.Before(fp.expiresAt) })
+	maps.DeleteFunc(s.deviceOwners, func(digest string, owners map[string]struct{}) bool {
+		maps.DeleteFunc(owners, func(owner string, _ struct{}) bool {
+			_, ok := s.fingerprints[fpKey(owner, digest)]
+			return !ok
+		})
+		return len(owners) == 0
+	})
 	maps.DeleteFunc(s.networks, func(_ string, ns *netSet) bool { return !now.Before(ns.expiresAt) })
 	maps.DeleteFunc(s.flaggedNetworks, func(_ string, ns *netSet) bool { return !now.Before(ns.expiresAt) })
 	maps.DeleteFunc(s.machines, func(_ string, seen map[string]opentivec.MachineSighting) bool {

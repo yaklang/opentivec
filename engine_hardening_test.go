@@ -467,3 +467,50 @@ func TestBanDoesNotExtendNetworkRecoveryWindow(t *testing.T) {
 		})
 	}
 }
+
+// A visitor banned while signed in must stay banned when it returns signed out without its cookie.
+func TestDeviceBannedAfterSignInStaysBlockedSignedOut(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret:         "hardening-secret",
+		Store:          memory.New(),
+		TenantResolver: func(r *http.Request) string { return r.Header.Get("X-Test-Tenant") },
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(ip string, cookie *http.Cookie) *http.Request {
+		now = now.Add(time.Millisecond)
+		r := hardeningRequest("", cookie)
+		r.RemoteAddr = ip + ":1234"
+		return r
+	}
+	const firstIP, returnIP = "8.8.8.8", "8.8.8.9" // the same /24, but not the banned address
+	feats := reportFeatures(t, eng, request(firstIP, nil), "banned-machine", nil)
+	rec := httptest.NewRecorder()
+	_, banned, _, _, err := eng.ProcessFingerReport(rec, request(firstIP, nil), "", feats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedIn := request(firstIP, deviceCookie(rec))
+	signedIn.Header.Set("X-Test-Tenant", "acme")
+	if _, err := eng.BanVisitor(context.Background(), signedIn, "test", "abuse", 5*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 210 {
+		other := fingerprint.Features{"gl": fmt.Sprintf("%08x", i+1)}
+		if _, _, _, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), request(firstIP, nil), "", other); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec = httptest.NewRecorder()
+	_, claims, source, _, err := eng.ProcessFingerReport(rec, request(returnIP, nil), "", feats)
+	if err != nil || source != opentivec.SourceRecover || claims.DeviceID != banned.DeviceID {
+		t.Fatalf("returning device: source=%q device=%q err=%v, want %q", source, claims.DeviceID, err, banned.DeviceID)
+	}
+	dec, err := eng.Evaluate(httptest.NewRecorder(), request(returnIP, deviceCookie(rec)))
+	if err != nil || dec.Allowed || len(dec.Hits) == 0 {
+		t.Fatalf("recovered device should stay blocked: allowed=%v hits=%d err=%v", dec.Allowed, len(dec.Hits), err)
+	}
+}

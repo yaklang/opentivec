@@ -4465,11 +4465,12 @@ func TestFlaggedNetworksFollowInterleavedLift(t *testing.T) {
 		network = "192.0.2.0/24"
 	)
 	ctx := t.Context()
-	owner := opentivec.Owner(host, tenant)
+	owner := opentivec.Owner(host, tenant) // of the reports, set per case
 	feats := makeFeatures("shared-device")
 	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dig-banned", TTLMs: time.Hour.Milliseconds()}
 	siteBan := opentivec.Ban{Host: host, Tenant: tenant}
 	tenantBan := opentivec.Ban{Host: host, Tenant: tenant, TenantScope: true}
+	otherBan := opentivec.Ban{Host: host, Tenant: "other"}
 
 	type operation func(s *redis.Store, now time.Time) error
 	report := func(s *redis.Store, now time.Time) error {
@@ -4505,11 +4506,12 @@ func TestFlaggedNetworksFollowInterleavedLift(t *testing.T) {
 			return err
 		}
 	}
-	for _, tc := range []struct {
+	type testCase struct {
 		name         string
 		setup        []operation
 		outer, inner operation
-	}{
+	}
+	cases := []testCase{
 		{"lift_during_report", []operation{put(siteBan)}, report, lift(siteBan)},
 		{"lift_during_report_after_earlier_report", []operation{put(siteBan), report}, report, lift(siteBan)},
 		{"covered_lift_during_report", []operation{put(siteBan), put(tenantBan), report}, report, lift(tenantBan)},
@@ -4526,9 +4528,41 @@ func TestFlaggedNetworksFollowInterleavedLift(t *testing.T) {
 		{"report_during_inherit", []operation{putFirst}, inherit, report},
 		{"inherit_during_report", []operation{putFirst}, report, inherit},
 		{"lift_during_inherit", []operation{putFirst, report}, inherit, lift(siteBan)},
+	}
+	type variant struct {
+		reportTenant string
+		testCase
+	}
+	var variants []variant
+	for _, tc := range cases {
+		variants = append(variants, variant{tenant, tc})
+	}
+	// The device can be reported under another owner than the one that bans it.
+	for _, by := range []struct {
+		name, reportTenant string
+		ban                opentivec.Ban
+	}{
+		{"site_report", "", siteBan},
+		{"other_tenant", tenant, otherBan},
 	} {
+		for _, tc := range []testCase{
+			{"ban_during_report", nil, report, put(by.ban)},
+			{"report_during_ban", nil, put(by.ban), report},
+			{"lift_during_report", []operation{put(by.ban)}, report, lift(by.ban)},
+			{"lift_during_first_report_after_ban", []operation{report, put(by.ban)}, report, lift(by.ban)},
+			{"report_during_lift", []operation{put(by.ban), report}, lift(by.ban), report},
+			{"first_report_during_lift", []operation{put(by.ban)}, lift(by.ban), report},
+			{"lift_during_ban", []operation{report}, put(by.ban), lift(by.ban)},
+			{"ban_during_lift", []operation{report, put(by.ban)}, lift(by.ban), put(by.ban)},
+		} {
+			tc.name = by.name + "/" + tc.name
+			variants = append(variants, variant{by.reportTenant, tc})
+		}
+	}
+	for _, tc := range variants {
 		for _, tagged := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/cluster_tags=%t", tc.name, tagged), func(t *testing.T) {
+				owner = opentivec.Owner(host, tc.reportTenant)
 				opts := []redis.Option{redis.WithClusterHashTags(tagged), redis.WithTimeout(10 * time.Second)}
 				_, mr := newTestStore(t)
 				client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
@@ -4576,7 +4610,7 @@ func TestFlaggedNetworksFollowInterleavedLift(t *testing.T) {
 					if _, err := s.StoreFingerprint(ctx, owner, "dig-plain", "id-plain", "tok", feats, network, nil, now); err != nil {
 						t.Fatal(err)
 					}
-					flagged, err := s.Flagged(ctx, host, tenant, dev, now)
+					flagged, err := s.Flagged(ctx, host, tc.reportTenant, dev, now)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -4717,5 +4751,73 @@ func TestLiftEntityKeepsDeviceBannedOnAnotherSite(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A ban covers its whole scope, so the owner that reports a device can differ from the one that
+// banned it: a visitor can sign in between the two, or be served by several tenants of a site.
+func TestRecoverFingerprintFindsBansByOtherOwners(t *testing.T) {
+	const (
+		site    = "example.com"
+		network = "192.0.2.0/24"
+	)
+	for _, tc := range []struct {
+		name         string
+		reportTenant string
+		ban          opentivec.Ban
+		covered      bool
+	}{
+		{"site_report_tenant_ban", "", opentivec.Ban{Host: site, Tenant: "acme"}, true},
+		{"tenant_report_site_ban", "acme", opentivec.Ban{Host: site}, true},
+		{"other_tenant_ban", "acme", opentivec.Ban{Host: site, Tenant: "other"}, true},
+		{"other_tenant_scope", "acme", opentivec.Ban{Host: site, Tenant: "other", TenantScope: true}, false},
+		{"other_site", "", opentivec.Ban{Host: "b.example.com", Tenant: "acme"}, false},
+	} {
+		for _, reportFirst := range []bool{false, true} {
+			for _, lifted := range []bool{false, true} {
+				for _, tagged := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/report_first=%t/lifted=%t/cluster_tags=%t", tc.name, reportFirst, lifted, tagged), func(t *testing.T) {
+						ctx := context.Background()
+						now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+						s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+						mr.SetTime(now)
+						owner := opentivec.Owner(site, tc.reportTenant)
+						feats := makeFeatures("shared-device")
+						store := func(digest, id string, f fingerprint.Features) {
+							t.Helper()
+							now = now.Add(time.Second)
+							if _, err := s.StoreFingerprint(ctx, owner, digest, id, "tok", f, network, nil, now); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if reportFirst {
+							store("dig-banned", "id-banned", feats)
+						}
+						dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dig-banned", TTLMs: (5 * time.Hour).Milliseconds()}
+						entity, err := s.PutBan(ctx, tc.ban, []opentivec.Identifier{dev}, now)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !reportFirst {
+							store("dig-banned", "id-banned", feats)
+						}
+						want := ""
+						if tc.covered && !lifted {
+							want = "id-banned"
+						}
+						if lifted {
+							if err := s.LiftEntity(ctx, tc.ban.Scope(), entity, now); err != nil {
+								t.Fatal(err)
+							}
+						}
+						dropRegularNetworkIndexes(mr)
+						match, err := s.RecoverFingerprint(ctx, owner, feats, network, nil, nil, now)
+						if err != nil || match.ID != want {
+							t.Fatalf("match=%+v err=%v, want %q", match, err, want)
+						}
+					})
+				}
+			}
+		}
 	}
 }

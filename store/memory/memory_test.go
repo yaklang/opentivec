@@ -2176,3 +2176,71 @@ func TestLiftEntityKeepsDeviceBannedOnAnotherSite(t *testing.T) {
 	}
 
 }
+
+// A ban covers its whole scope, so the owner that reports a device can differ from the one that
+// banned it: a visitor can sign in between the two, or be served by several tenants of a site.
+func TestRecoverFingerprintFindsBansByOtherOwners(t *testing.T) {
+	const (
+		site    = "example.com"
+		network = "192.0.2.0/24"
+	)
+	for _, tc := range []struct {
+		name         string
+		reportTenant string
+		ban          opentivec.Ban
+		covered      bool
+	}{
+		{"site_report_tenant_ban", "", opentivec.Ban{Host: site, Tenant: "acme"}, true},
+		{"tenant_report_site_ban", "acme", opentivec.Ban{Host: site}, true},
+		{"other_tenant_ban", "acme", opentivec.Ban{Host: site, Tenant: "other"}, true},
+		{"other_tenant_scope", "acme", opentivec.Ban{Host: site, Tenant: "other", TenantScope: true}, false},
+		{"other_site", "", opentivec.Ban{Host: "b.example.com", Tenant: "acme"}, false},
+	} {
+		for _, reportFirst := range []bool{false, true} {
+			for _, lifted := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/report_first=%t/lifted=%t", tc.name, reportFirst, lifted), func(t *testing.T) {
+					ctx := context.Background()
+					now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+					s := memory.New()
+					owner := opentivec.Owner(site, tc.reportTenant)
+					feats := makeFeatures("shared-device")
+					store := func(digest, id string, f fingerprint.Features) {
+						t.Helper()
+						now = now.Add(time.Second)
+						if _, err := s.StoreFingerprint(ctx, owner, digest, id, "tok", f, network, nil, now); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if reportFirst {
+						store("dig-banned", "id-banned", feats)
+					}
+					dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dig-banned", TTLMs: (5 * time.Hour).Milliseconds()}
+					entity, err := s.PutBan(ctx, tc.ban, []opentivec.Identifier{dev}, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reportFirst {
+						store("dig-banned", "id-banned", feats)
+					}
+					want := ""
+					if tc.covered && !lifted {
+						want = "id-banned"
+					}
+					if lifted {
+						if err := s.LiftEntity(ctx, tc.ban.Scope(), entity, now); err != nil {
+							t.Fatal(err)
+						}
+					}
+					for i := range 210 {
+						id := fmt.Sprintf("other-%03d", i)
+						store("dig-"+id, id, makeFeatures(id))
+					}
+					match, err := s.RecoverFingerprint(ctx, owner, feats, network, nil, nil, now)
+					if err != nil || match.ID != want {
+						t.Fatalf("match=%+v err=%v, want %q", match, err, want)
+					}
+				})
+			}
+		}
+	}
+}
