@@ -46,6 +46,7 @@ func TestLinkMachine(t *testing.T) {
 		want    int // 1-based index of the linked earlier visitor, 0 for none
 	}{
 		{"other browser", []visitor{{exit, laptopChrome}}, visitor{exit, laptopSafari}, 1},
+		{"other browser after the Dock grew", []visitor{{exit, with(laptopChrome, fingerprint.Features{"sa": "1680x929"})}}, visitor{exit, laptopSafari}, 1},
 		{"nobody else", nil, visitor{exit, laptopSafari}, 0},
 		{"other address of one egress pool", []visitor{{"203.0.113.11", laptopChrome}}, visitor{exit, laptopSafari}, 0},
 		{"temporary IPv6 addresses", []visitor{{"2001:db8:1:2::a", laptopChrome}}, visitor{"2001:db8:1:2::b", laptopSafari}, 1},

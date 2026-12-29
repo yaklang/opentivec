@@ -1,8 +1,9 @@
 package fingerprint
 
 // machineCodes are features that every browser on a machine reads alike: platform, time zone, screen
-// size, available screen area, pixel ratio and touch points.
-var machineCodes = [...]string{"pf", "tz", "sc", "sa", "pr", "tp"}
+// size, pixel ratio and touch points. The available screen area ("sa") is not one of them: it follows
+// the Dock or taskbar, which can change its size when the second browser opens.
+var machineCodes = [...]string{"pf", "tz", "sc", "pr", "tp"}
 
 // SameMachine reports whether a and b may come from different browsers on one machine. Browsers with
 // different engines share few features, so Same rejects them. SameMachine instead requires every
