@@ -357,6 +357,66 @@ func TestFlaggedDeviceRecoversAfterManyNetworkReports(t *testing.T) {
 	}
 }
 
+func TestTenantDeviceJoiningBanStaysBlockedOnNewNetwork(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret:         "hardening-secret",
+		Store:          memory.New(),
+		TenantResolver: func(*http.Request) string { return "acme" },
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(ip string, cookie *http.Cookie) *http.Request {
+		r := hardeningRequest("", cookie)
+		r.RemoteAddr = ip + ":1234"
+		return r
+	}
+	report := func(ip string, cookie *http.Cookie, feats fingerprint.Features) (*http.Cookie, string, string) {
+		t.Helper()
+		now = now.Add(time.Millisecond)
+		rec := httptest.NewRecorder()
+		_, claims, source, _, err := eng.ProcessFingerReport(rec, request(ip, cookie), "", feats)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c := deviceCookie(rec); c != nil {
+			cookie = c
+		}
+		return cookie, claims.DeviceID, source
+	}
+
+	// Both devices are banned from one address, so the second joins the ban of the first.
+	const homeIP, newIP = "8.8.8.8", "9.9.9.9"
+	var second *http.Cookie
+	var secondID string
+	var feats fingerprint.Features
+	for _, seed := range []string{"first-machine", "second-machine"} {
+		feats = reportFeatures(t, eng, request(homeIP, nil), seed, nil)
+		second, secondID, _ = report(homeIP, nil, feats)
+		if _, err := eng.BanVisitor(context.Background(), request(homeIP, second), "test", "abuse", 5*time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if bans, err := eng.ListBans(context.Background(), hardeningHost); err != nil || len(bans) != 1 {
+		t.Fatalf("bans=%d err=%v, want one shared ban", len(bans), err)
+	}
+
+	report(newIP, second, feats)
+	for i := range 210 {
+		report(newIP, nil, fingerprint.Features{"gl": fmt.Sprintf("%08x", i+1)})
+	}
+	back, id, source := report(newIP, nil, feats)
+	if source != opentivec.SourceRecover || id != secondID {
+		t.Fatalf("returning device: source=%q device=%q, want %q", source, id, secondID)
+	}
+	dec, err := eng.Evaluate(httptest.NewRecorder(), request(newIP, back))
+	if err != nil || dec.Allowed || len(dec.Hits) == 0 {
+		t.Fatalf("recovered device should stay blocked: allowed=%v hits=%d err=%v", dec.Allowed, len(dec.Hits), err)
+	}
+}
+
 func TestBanDoesNotExtendNetworkRecoveryWindow(t *testing.T) {
 	tests := []struct {
 		name     string
