@@ -57,7 +57,6 @@ const (
 	networkTTL             = 7 * 24 * time.Hour
 	churnWindow            = 24 * time.Hour
 	maxPerNetwork          = 200
-	maxCandidates          = 64
 	twinWatch              = 7 * 24 * time.Hour
 	maxProbationsPerDevice = 16
 	minEgressTracked       = 64
@@ -292,6 +291,14 @@ func (s *Store) netKey(owner, network string) string {
 	return s.prefix + "dev:net:" + s.tag(owner+":"+network)
 }
 
+func (s *Store) flaggedNetKey(owner, network string) string {
+	return s.prefix + "dev:fnet:" + s.tag(owner+":"+network)
+}
+
+func (s *Store) devNetKey(owner, deviceDigest string) string {
+	return s.prefix + "dev:lastnet:" + s.tag(owner+":"+deviceDigest)
+}
+
 // Churn keys are sorted sets of churn times. They use new names because the former
 // "dev:churn:" and "dev:pchurn:" keys were plain counters.
 func (s *Store) churnKey(owner, deviceDigest string) string {
@@ -339,6 +346,9 @@ func (s *Store) PutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.I
 	for {
 		entity, target, err := s.tryPutBan(ctx, ban, ids, now, joined)
 		if !errors.Is(err, goredis.TxFailedErr) {
+			if err == nil && entity != "" {
+				s.indexFlaggedDeviceNetworks(ctx, opentivec.Owner(ban.Host, ban.Tenant), ids, now)
+			}
 			return entity, err
 		}
 		if (target != "" && !lostCreate) || (joined != "" && target != joined) {
@@ -1647,8 +1657,12 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 			release(refs)
 		})
 	}
-	if err != nil || !s.clusterHashTags {
+	if err != nil {
 		return ids, err
+	}
+	if !s.clusterHashTags {
+		s.removeFlaggedDeviceNetworks(ctx, owners, ids, released)
+		return ids, nil
 	}
 
 	// These keys can live in different slots from the pointer.
@@ -1668,6 +1682,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	if _, err = pipe.Exec(ctx); err != nil {
 		return nil, err
 	}
+	s.removeFlaggedDeviceNetworks(ctx, owners, ids, released)
 	return nil, s.client.Del(ctx, s.liftKey(entityID)).Err()
 }
 
@@ -2003,14 +2018,153 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 	}
 	// The network index lives in another Cluster slot, so it cannot join the transaction.
 	nk := s.netKey(owner, network)
+	devID := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: deviceDigest}
 	pipe := s.client.Pipeline()
 	pipe.ZAdd(ctx, nk, goredis.Z{Score: float64(now.UnixMilli()), Member: deviceDigest})
 	pipe.ZRemRangeByRank(ctx, nk, 0, -(maxPerNetwork + 1))
 	pipe.Expire(ctx, nk, networkTTL)
+	pipe.Set(ctx, s.devNetKey(owner, deviceDigest), encodeDeviceNetwork(network, now), networkTTL)
+	histExists := pipe.Exists(ctx, s.historyKey(owner, devID))
+	ptrExists := pipe.Exists(ctx, s.idKey(owner, devID))
 	if _, err := pipe.Exec(ctx); err != nil {
 		return 0, false, err
 	}
+	if histExists.Val() > 0 || ptrExists.Val() > 0 {
+		if err := s.recordFlaggedNetwork(ctx, owner, network, deviceDigest, now.UnixMilli(), now); err != nil {
+			return 0, false, err
+		}
+	}
 	return churn, false, nil
+}
+
+var flaggedNetworkScript = goredis.NewScript(`
+local key = KEYS[1]
+local member = ARGV[1]
+local score = tonumber(ARGV[2])
+local maxKeep = tonumber(ARGV[3])
+local ttlMs = tonumber(ARGV[4])
+local prev = tonumber(redis.call('ZSCORE', key, member))
+if not prev or score > prev then
+	redis.call('ZADD', key, score, member)
+end
+redis.call('ZREMRANGEBYRANK', key, 0, -(maxKeep + 1))
+local cur = redis.call('PTTL', key)
+if cur < 0 or ttlMs > cur then
+	redis.call('PEXPIRE', key, ttlMs)
+end
+return 1
+`)
+
+func encodeDeviceNetwork(network string, observedAt time.Time) string {
+	return strconv.FormatInt(observedAt.UnixMilli(), 10) + "|" + network
+}
+
+func decodeDeviceNetwork(raw string) (network string, observedMs int64, ok bool) {
+	msStr, net, hasSep := strings.Cut(raw, "|")
+	if !hasSep || net == "" {
+		return "", 0, false
+	}
+	ms, err := strconv.ParseInt(msStr, 10, 64)
+	if err != nil {
+		return "", 0, false
+	}
+	return net, ms, true
+}
+
+func (s *Store) recordFlaggedNetwork(ctx context.Context, owner, network, deviceDigest string, observedMs int64, now time.Time) error {
+	ttlMs := observedMs + networkTTL.Milliseconds() - now.UnixMilli()
+	if ttlMs <= 0 {
+		return nil
+	}
+	if maxTTL := networkTTL.Milliseconds(); ttlMs > maxTTL {
+		ttlMs = maxTTL
+	}
+	return flaggedNetworkScript.Run(ctx, s.client, []string{s.flaggedNetKey(owner, network)},
+		deviceDigest, observedMs, maxPerNetwork, ttlMs).Err()
+}
+
+func (s *Store) indexFlaggedDeviceNetworks(ctx context.Context, owner string, ids []opentivec.Identifier, now time.Time) {
+	var devices []string
+	seen := make(map[string]bool)
+	for _, id := range ids {
+		if id.Kind != opentivec.KindDevice || id.Digest == "" || seen[id.Digest] {
+			continue
+		}
+		seen[id.Digest] = true
+		devices = append(devices, id.Digest)
+	}
+	if len(devices) == 0 {
+		return
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*goredis.StringCmd, len(devices))
+	for i, dev := range devices {
+		cmds[i] = pipe.Get(ctx, s.devNetKey(owner, dev))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return
+	}
+	for i, cmd := range cmds {
+		raw, err := cmd.Result()
+		if err != nil || raw == "" {
+			continue
+		}
+		network, observedMs, ok := decodeDeviceNetwork(raw)
+		if !ok {
+			continue
+		}
+		_ = s.recordFlaggedNetwork(ctx, owner, network, devices[i], observedMs, now)
+	}
+}
+
+func (s *Store) removeFlaggedDeviceNetworks(ctx context.Context, owners banOwners, ids []opentivec.Identifier, released []*goredis.Cmd) {
+	type target struct {
+		owner  string
+		digest string
+	}
+	var targets []target
+	seen := make(map[target]bool)
+	for i, id := range ids {
+		if id.Kind != opentivec.KindDevice || id.Digest == "" || released[i].Val() != int64(1) {
+			continue
+		}
+		for _, owner := range owners.of(id) {
+			t := target{owner: owner, digest: id.Digest}
+			if !seen[t] {
+				seen[t] = true
+				targets = append(targets, t)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*goredis.StringCmd, len(targets))
+	for i, t := range targets {
+		cmds[i] = pipe.Get(ctx, s.devNetKey(t.owner, t.digest))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return
+	}
+	var writePipe goredis.Pipeliner
+	for i, cmd := range cmds {
+		raw, err := cmd.Result()
+		if err != nil || raw == "" {
+			continue
+		}
+		network, _, ok := decodeDeviceNetwork(raw)
+		if !ok {
+			network = raw
+		}
+		if writePipe == nil {
+			writePipe = s.client.Pipeline()
+		}
+		writePipe.ZRem(ctx, s.flaggedNetKey(targets[i].owner, network), targets[i].digest)
+	}
+	if writePipe != nil {
+		_, _ = writePipe.Exec(ctx)
+	}
 }
 
 // RecoverFingerprint searches accountDevices and recent devices on network (last 7 days)
@@ -2031,21 +2185,25 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 	candidates := append([]string(nil), accountDevices...)
 	if network != "" {
 		since := strconv.FormatInt(now.Add(-networkTTL).UnixMilli(), 10)
-		netCandidates, err := s.client.ZRevRangeByScore(ctx, s.netKey(owner, network), &goredis.ZRangeBy{
+		q := &goredis.ZRangeBy{
 			Min:   since,
 			Max:   "+inf",
-			Count: maxCandidates,
-		}).Result()
-		if err != nil {
+			Count: maxPerNetwork,
+		}
+		pipe := s.client.Pipeline()
+		flaggedCmd := pipe.ZRevRangeByScore(ctx, s.flaggedNetKey(owner, network), q)
+		netCmd := pipe.ZRevRangeByScore(ctx, s.netKey(owner, network), q)
+		if _, err := pipe.Exec(ctx); err != nil {
 			return opentivec.RecoverMatch{}, err
 		}
-		candidates = append(candidates, netCandidates...)
+		candidates = append(candidates, flaggedCmd.Val()...)
+		candidates = append(candidates, netCmd.Val()...)
 	}
 
-	unique := make([]string, 0, min(len(candidates), maxCandidates))
+	unique := make([]string, 0, len(candidates))
 	seen := make(map[string]bool, len(candidates))
 	for _, dev := range candidates {
-		if seen[dev] || len(unique) >= maxCandidates {
+		if seen[dev] {
 			continue
 		}
 		seen[dev] = true

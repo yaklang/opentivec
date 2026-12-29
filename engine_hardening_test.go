@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -314,6 +315,94 @@ func TestRecoveryLookupErrorIssuesNoIdentity(t *testing.T) {
 			_, claims, source, _, err = eng.ProcessFingerReport(httptest.NewRecorder(), returning(), "", feats)
 			if err != nil || source != opentivec.SourceRecover || claims.DeviceID != claimsA.DeviceID {
 				t.Fatalf("after store recovery: source=%q device=%q err=%v, want device %q recovered", source, claims.DeviceID, err, claimsA.DeviceID)
+			}
+		})
+	}
+}
+
+func TestFlaggedDeviceRecoversAfterManyNetworkReports(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	eng := newHardeningEngine(t, memory.New(), &now, nil)
+
+	req := hardeningRequest("", nil)
+	feats := reportFeatures(t, eng, req, "flagged-machine", nil)
+	recA := httptest.NewRecorder()
+	_, claimsA, source, _, err := eng.ProcessFingerReport(recA, req, "", feats)
+	if err != nil || source != opentivec.SourceFresh {
+		t.Fatalf("initial report: source=%q err=%v", source, err)
+	}
+	if _, err := eng.BanVisitor(context.Background(), hardeningRequest("", deviceCookie(recA)), "test", "abuse", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	// Record additional devices on the same network before the flagged device returns.
+	now = now.Add(31 * time.Minute)
+	for i := range 210 {
+		now = now.Add(time.Millisecond)
+		otherFeats := fingerprint.Features{"gl": fmt.Sprintf("%08x", i+1)}
+		if _, _, _, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), hardeningRequest("", nil), "", otherFeats); err != nil {
+			t.Fatalf("report %d: %v", i, err)
+		}
+	}
+
+	now = now.Add(time.Second)
+	recBack := httptest.NewRecorder()
+	_, claimsBack, source, _, err := eng.ProcessFingerReport(recBack, hardeningRequest("", nil), "", feats)
+	if err != nil || source != opentivec.SourceRecover || claimsBack.DeviceID != claimsA.DeviceID {
+		t.Fatalf("returning flagged device: source=%q device=%q err=%v, want %q", source, claimsBack.DeviceID, err, claimsA.DeviceID)
+	}
+	dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", deviceCookie(recBack)))
+	if err != nil || dec.Allowed || len(dec.Hits) == 0 {
+		t.Fatalf("recovered device should stay blocked: allowed=%v hits=%d err=%v", dec.Allowed, len(dec.Hits), err)
+	}
+}
+
+func TestBanDoesNotExtendNetworkRecoveryWindow(t *testing.T) {
+	tests := []struct {
+		name     string
+		banDelay time.Duration
+		visitAt  time.Duration
+	}{
+		{
+			name:     "ban_within_window_expires_on_original_observation",
+			banDelay: 6 * 24 * time.Hour,
+			visitAt:  8 * 24 * time.Hour,
+		},
+		{
+			name:     "ban_after_window_does_not_reintroduce_network",
+			banDelay: 8 * 24 * time.Hour,
+			visitAt:  10 * 24 * time.Hour,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			now := start
+			eng := newHardeningEngine(t, memory.New(), &now, nil)
+
+			req := hardeningRequest("", nil)
+			feats := reportFeatures(t, eng, req, "window-bound-machine", nil)
+			recA := httptest.NewRecorder()
+			_, claimsA, source, _, err := eng.ProcessFingerReport(recA, req, "", feats)
+			if err != nil || source != opentivec.SourceFresh {
+				t.Fatalf("initial report: source=%q err=%v", source, err)
+			}
+
+			now = start.Add(tc.banDelay)
+			if _, err := eng.BanIdentifiers(context.Background(), opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(claimsA.DeviceID)}, false, false, 4*24*time.Hour); err != nil {
+				t.Fatalf("BanIdentifiers: %v", err)
+			}
+
+			now = start.Add(tc.visitAt)
+			recNew := httptest.NewRecorder()
+			_, claimsNew, source, _, err := eng.ProcessFingerReport(recNew, hardeningRequest("", nil), "", feats)
+			if err != nil || source != opentivec.SourceFresh || claimsNew.DeviceID == claimsA.DeviceID {
+				t.Fatalf("visitor after 7d network window: source=%q device=%q old=%q err=%v, want fresh new device", source, claimsNew.DeviceID, claimsA.DeviceID, err)
+			}
+			dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", deviceCookie(recNew)))
+			if err != nil || !dec.Allowed || len(dec.Hits) != 0 {
+				t.Fatalf("fresh visitor after 7d network window should be allowed: allowed=%v hits=%d err=%v", dec.Allowed, len(dec.Hits), err)
 			}
 		})
 	}
