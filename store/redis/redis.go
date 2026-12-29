@@ -1596,6 +1596,11 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	if entScope == "" {
 		entScope = scope
 	}
+	// Isolated entities are indexed by site even when their release belongs to a tenant.
+	releaseScope := entScope
+	if fields["scored_key"] != "" && fields["tenant"] != "" {
+		releaseScope = opentivec.Owner(fields["host"], fields["tenant"])
+	}
 	owners, err := entityOwners(fields)
 	if err != nil {
 		return nil, err
@@ -1622,8 +1627,8 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 				}
 			}
 			deletions := len(keys)
-			if !s.clusterHashTags && entScope != "" {
-				keys = append(keys, s.releaseKey(entScope, id))
+			if !s.clusterHashTags && releaseScope != "" {
+				keys = append(keys, s.releaseKey(releaseScope, id))
 			}
 			released[i] = releaseIdentifierScript.Eval(ctx, refs, keys, entityID, nowMsStr, releaseTTL.Milliseconds(), deletions)
 		}
@@ -1661,8 +1666,8 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 			pipe.Del(ctx, s.historyKey(owner, id))
 			pipe.Del(ctx, s.edgeKey(owner, id))
 		}
-		if entScope != "" {
-			pipe.Set(ctx, s.releaseKey(entScope, id), nowMsStr, releaseTTL)
+		if releaseScope != "" {
+			pipe.Set(ctx, s.releaseKey(releaseScope, id), nowMsStr, releaseTTL)
 		}
 	}
 	if _, err = pipe.Exec(ctx); err != nil {
