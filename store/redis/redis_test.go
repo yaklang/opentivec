@@ -2548,6 +2548,59 @@ func testStaleMove(t *testing.T, tagged, inherit, move, late bool) {
 	}
 }
 
+// Interleave a second store's write between the reads of a pointer and of its entity.
+type interleavedPTTL struct {
+	goredis.UniversalClient
+	afterRead func()
+}
+
+func (c interleavedPTTL) PTTL(ctx context.Context, key string) *goredis.DurationCmd {
+	ttl := c.UniversalClient.PTTL(ctx, key)
+	c.afterRead()
+	return ttl
+}
+
+// The banned identifier moves to another entity, which drops its own, right after its pointer is read.
+func TestInheritBanNoticesMovedSource(t *testing.T) {
+	const host = "example.com"
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			opt := redis.WithClusterHashTags(tagged)
+			s, mr := newTestStore(t, opt)
+			now := time.Unix(1_800_000_000, 0)
+			put := func(id opentivec.Identifier) string {
+				t.Helper()
+				entity, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{id}, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return entity
+			}
+			put(device("a", time.Hour))
+			second := put(device("b", time.Hour))
+
+			client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			stale := redis.New(interleavedPTTL{client, func() {
+				if err := s.InheritBan(ctx, host, "", device("b", 0), device("a", 0), now); err != nil {
+					t.Error(err)
+				}
+			}}, opt)
+			if err := stale.InheritBan(ctx, host, "", device("a", 0), device("c", 0), now); !errors.Is(err, goredis.TxFailedErr) {
+				t.Fatalf("moved source: err=%v, want %v", err, goredis.TxFailedErr)
+			}
+			if err := s.InheritBan(ctx, host, "", device("a", 0), device("c", 0), now); err != nil {
+				t.Fatal(err)
+			}
+			checkBans(t, s, host, map[string][]string{second: {"a", "b", "c"}}, now)
+		})
+	}
+}
+
 func TestRejectedMoveLeavesEntityUnchanged(t *testing.T) {
 	for _, tagged := range []bool{false, true} {
 		for _, inherit := range []bool{false, true} {

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -38,6 +39,9 @@ const (
 	defaultBusyEgressWindow    = 24 * time.Hour
 	defaultBusyEgressDeviceAge = time.Hour
 	defaultChurnLimit          = 3
+	inheritRetryBudget         = time.Second
+	inheritRetryDelay          = 4 * time.Millisecond
+	inheritRetryMaxDelay       = 64 * time.Millisecond
 
 	// Shorter busy egress windows use a shorter one, see recordBusyEgress.
 	egressDedupWindow = time.Hour
@@ -872,22 +876,41 @@ func (e *Engine) recoverSharedDevice(w http.ResponseWriter, r *http.Request, own
 	if err == nil && !flagged {
 		return "", DeviceTokenClaims{}, ""
 	}
-	if err == nil {
-		// The recovered identity replaces the shared one on this site, so it takes over its bans here.
-		err = e.store.InheritBan(ctx, r.Host, tenant, current, matched, now)
-	}
 	if err != nil {
 		// A failed lookup cannot rule out a flagged device.
 		return "", DeviceTokenClaims{}, SourceRecoverDenied
 	}
-	// The parent domain cookie still carries the device's bans on other subdomains.
-	tok, sealed, source := e.issueRecovered(w, r, owner, match, features, true, now)
+	tok, sealed, source := "", DeviceTokenClaims{}, SourceRecoverDenied
+	// The recovered identity replaces the shared one on this site, so it takes over its bans here.
+	if e.inheritContendedBan(ctx, r.Host, tenant, current, matched, now) == nil {
+		// The parent domain cookie still carries the device's bans on other subdomains.
+		tok, sealed, source = e.issueRecovered(w, r, owner, match, features, true, now)
+	}
 	if source == SourceRecoverDenied {
 		// The browser keeps the shared credential, so the matched device's bans must hold for it here.
 		// If this fails, the next report tries again.
-		_ = e.store.InheritBan(ctx, r.Host, tenant, matched, current, now)
+		_ = e.inheritContendedBan(ctx, r.Host, tenant, matched, current, now)
 	}
 	return tok, sealed, source
+}
+
+// inheritContendedBan calls InheritBan until it succeeds or inheritRetryBudget is spent. Reports of
+// several browsers can update the ban of one flagged device at once, and a store with optimistic
+// locking, such as store/redis, then rejects all but one of them.
+func (e *Engine) inheritContendedBan(ctx context.Context, host, tenant string, from, to Identifier, now time.Time) error {
+	ctx, cancel := context.WithTimeout(ctx, inheritRetryBudget)
+	defer cancel()
+	for delay := inheritRetryDelay; ; delay = min(2*delay, inheritRetryMaxDelay) {
+		err := e.store.InheritBan(ctx, host, tenant, from, to, now)
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(rand.N(delay)): // Spread the retries of concurrent reports.
+		}
+	}
 }
 
 // RecordFingerprint records an observation for the signed device cookie on r.
