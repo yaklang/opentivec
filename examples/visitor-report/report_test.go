@@ -93,11 +93,19 @@ func TestReportOnLinkedBrowser(t *testing.T) {
 	if r := buildReport(v, nil); !strings.Contains(r.Headline, "换了个浏览器") || !strings.Contains(r.Prompt, "同一台机器") || !strings.Contains(r.Conclusion, "别的浏览器") {
 		t.Errorf("headline %q, conclusion %q", r.Headline, r.Conclusion)
 	}
-	if r := buildReport(v, []visit{{device: "new"}}); !strings.Contains(r.Headline, "第 2 次") || !strings.Contains(r.Headline, "别的浏览器") || !strings.Contains(r.Conclusion, "别的浏览器") {
+	if r := buildReport(v, []visit{{device: "new"}}); !strings.Contains(r.Headline, "第 2 次") || !strings.Contains(r.Headline, "别的编号") || !strings.Contains(r.Conclusion, "别的浏览器") {
 		t.Errorf("returning visitor: headline %q, conclusion %q", r.Headline, r.Conclusion)
 	}
+	same := fingerprint.Features{}
+	for _, name := range featureNames {
+		same[name.code] = "aaaaaaaaaaaaaaaa"
+	}
+	cleared := visit{device: "new", linked: true, features: same}
+	if r := buildReport(cleared, []visit{{device: "old", features: same}}); strings.Contains(r.Headline, "浏览器") {
+		t.Errorf("same browser without its cookies: headline %q", r.Headline)
+	}
 	v.linked = false
-	if r := buildReport(v, nil); strings.Contains(r.Headline+r.Conclusion, "别的浏览器") || !strings.Contains(r.Prompt, "同一台机器: 没法判断") {
+	if r := buildReport(v, nil); strings.Contains(r.Headline+r.Conclusion, "别的") || !strings.Contains(r.Prompt, "同一台机器: 没法判断") {
 		t.Errorf("no STUN address: headline %q, conclusion %q", r.Headline, r.Conclusion)
 	}
 	v.stun = []string{"203.0.113.9"}
