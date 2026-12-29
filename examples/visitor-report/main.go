@@ -1,0 +1,325 @@
+// Command visitor-report serves a page that shows visitors what one visit reveals about them.
+package main
+
+import (
+	"cmp"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"embed"
+	"encoding/json"
+	"flag"
+	"html"
+	"log"
+	"maps"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/collect"
+	collectweb "github.com/yaklang/opentivec/collect/web"
+	"github.com/yaklang/opentivec/fingerprint"
+	"github.com/yaklang/opentivec/infer"
+	"github.com/yaklang/opentivec/store/memory"
+)
+
+//go:embed page
+var page embed.FS
+
+const maxVisits = 500
+
+// visit is everything one page load revealed. The server's mutex guards it.
+type visit struct {
+	id       string
+	at       time.Time
+	ip       string
+	place    string
+	obs      collect.RequestObservation
+	tls      string
+	rtt      time.Duration // of the TCP connection
+	device   string        // current device identity, known before or after the browser's report
+	issued   time.Time
+	source   string // how the device identity was obtained, one of opentivec.Source*
+	features fingerprint.Features
+	sent     map[string]string // feature digests as the browser sent them
+	values   map[string]string // raw feature values, for display only
+	churn    int
+	signals  []string
+	details  []string // what the browser added to each signal
+	stun     []string // public addresses that the STUN server saw
+	decision opentivec.Decision
+	probe    probe
+}
+
+type server struct {
+	engine *opentivec.Engine
+	geo    func(ip string) string
+	html   string
+
+	mu     sync.Mutex
+	visits []*visit // oldest first
+}
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:18443", "HTTPS address; STUN uses the same UDP port")
+	geoPath := flag.String("geo", "", "optional IP2Location BIN database for IP locations")
+	flag.Parse()
+
+	geo, err := openGeo(*geoPath)
+	if err != nil {
+		log.Fatalf("open %s: %v", *geoPath, err)
+	}
+	s, err := newServer(cmp.Or(os.Getenv("OTV_SECRET"), rand.Text()), geo)
+	if err != nil {
+		log.Fatal(err)
+	}
+	ln, err := listen(*addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if pc, err := net.ListenPacket("udp", *addr); err != nil {
+		log.Printf("STUN disabled: %v", err)
+	} else {
+		go func() { log.Printf("STUN stopped: %v", collect.ServeSTUN(pc)) }()
+	}
+	host, _, _ := net.SplitHostPort(*addr)
+	cert, err := selfSigned(host)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("open https://%s (self-signed certificate)", *addr)
+	log.Fatal(serve(ln, cert, s.routes()))
+}
+
+func newServer(secret string, geo func(string) string) (*server, error) {
+	body, err := page.ReadFile("page/index.html")
+	if err != nil {
+		return nil, err
+	}
+	s := &server{geo: geo, html: string(body)}
+	s.engine, err = opentivec.NewEngine(opentivec.Config{
+		Secret:     secret,
+		Store:      memory.New(),
+		RiskScorer: infer.NewDefaultRiskScorer(),
+		ClientIPResolver: func(r *http.Request) string {
+			host, _, _ := net.SplitHostPort(r.RemoteAddr)
+			return host
+		},
+		JA4Resolver: func(r *http.Request) string {
+			ja4, _, _ := factsFrom(r.Context()).snapshot()
+			return ja4
+		},
+		H2FingerprintResolver: func(r *http.Request) string {
+			_, h2, _ := factsFrom(r.Context()).snapshot()
+			return h2
+		},
+	})
+	return s, err
+}
+
+func (s *server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.open)
+	mux.HandleFunc("GET /app.js", asset("page/app.js", "text/javascript"))
+	mux.HandleFunc("GET /style.css", asset("page/style.css", "text/css"))
+	mux.HandleFunc("GET /collector.js", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		_, _ = w.Write(collectweb.CollectorJS)
+	})
+	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("POST /collect/{visit}", s.collect)
+	mux.HandleFunc("POST /visit/{visit}", s.report)
+	mux.HandleFunc("POST /forget", func(w http.ResponseWriter, _ *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: opentivec.DefaultDeviceCookieName, Path: "/", MaxAge: -1, Secure: true, HttpOnly: true})
+		w.WriteHeader(http.StatusNoContent)
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Cache-Control", "no-store")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy", "default-src 'self'; img-src data:; worker-src blob:; base-uri 'none'; frame-ancestors 'none'")
+		// Ask Chromium for the details that its User-Agent no longer carries.
+		h.Set("Accept-CH", "Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch, Sec-CH-UA-Model")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func asset(name, contentType string) http.HandlerFunc {
+	body, err := page.ReadFile(name)
+	if err != nil {
+		panic(err)
+	}
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", contentType+"; charset=utf-8")
+		_, _ = w.Write(body)
+	}
+}
+
+// open starts a visit with what the server alone can see.
+func (s *server) open(w http.ResponseWriter, r *http.Request) {
+	decision, err := s.engine.Evaluate(w, r)
+	if err != nil {
+		http.Error(w, "evaluation failed", http.StatusInternalServerError)
+		return
+	}
+	facts := factsFrom(r.Context())
+	ja4, h2, order := facts.snapshot()
+	v := &visit{
+		rtt: facts.rtt(), // now, because the browser may close this connection before the report
+		id:  rand.Text(), at: time.Now(), ip: decision.ClientIP, place: s.geo(decision.ClientIP),
+		obs:    collect.ObserveRequest(r, collect.WithJA4(ja4), collect.WithH2(h2), collect.WithTCP(facts.syn), collect.WithHeaderOrder(order)),
+		device: decision.DeviceID, issued: decision.DeviceIssued, decision: decision,
+	}
+	if r.TLS != nil {
+		v.tls = tls.VersionName(r.TLS.Version)
+	}
+	s.mu.Lock()
+	s.visits = append(s.visits, v)
+	if len(s.visits) > maxVisits {
+		s.visits = slices.Delete(s.visits, 0, len(s.visits)-maxVisits)
+	}
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = strings.NewReplacer("{{visit}}", v.id, "{{host}}", html.EscapeString(r.Host)).WriteString(w, s.html)
+}
+
+func (s *server) find(id string) *visit {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i := slices.IndexFunc(s.visits, func(v *visit) bool { return v.id == id }); i >= 0 {
+		return s.visits[i]
+	}
+	return nil
+}
+
+// collect accepts the reports of OpenTIVec's collector.js for one visit.
+func (s *server) collect(w http.ResponseWriter, r *http.Request) {
+	v := s.find(r.PathValue("visit"))
+	if v == nil {
+		http.NotFound(w, r)
+		return
+	}
+	rep, status, err := collect.ParseReport(r, s.engine.FingerprintProfile(), s.engine.FingerprintScope(r), s.engine.AllowedSignals())
+	if err != nil {
+		http.Error(w, err.Error(), status)
+		return
+	}
+	if rep.Type != collect.ReportTypeFinger {
+		signal := rep.Action
+		if rep.Type == collect.ReportTypeAbnormal {
+			s.engine.ReportSignal(r.Context(), r, rep.Action, rep.Detail)
+		} else if s.engine.ReportWebRTCAddress(r.Context(), r, rep.Address) {
+			signal = opentivec.SignalWebRTCMismatch
+		}
+		s.mu.Lock()
+		if rep.Address != "" {
+			v.stun = append(v.stun, rep.Address)
+		}
+		if signal != "" && !slices.Contains(v.signals, signal) {
+			v.signals = append(v.signals, signal)
+			v.details = append(v.details, detailText(rep.Detail))
+		}
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	token, claims, source, churn, err := s.engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
+	if err != nil {
+		http.Error(w, "fingerprint not stored", http.StatusInternalServerError)
+		return
+	}
+	s.mu.Lock()
+	v.device, v.issued, v.source, v.churn, v.features, v.sent = claims.DeviceID, claims.IssuedAt, source, churn, rep.Features, sentDigests(rep.RawFeatures)
+	s.mu.Unlock()
+	writeJSON(w, map[string]string{"d": token})
+}
+
+func detailText(detail map[string]string) string {
+	var out []string
+	for _, key := range slices.Sorted(maps.Keys(detail)) {
+		out = append(out, key+"="+detail[key])
+	}
+	return strings.Join(out, " · ")
+}
+
+func sentDigests(raw string) map[string]string {
+	out := map[string]string{}
+	for pair := range strings.SplitSeq(raw, ",") {
+		if code, digest, ok := strings.Cut(pair, ":"); ok {
+			out[code] = digest
+		}
+	}
+	return out
+}
+
+// report merges the page's own observations into the visit and returns the report on it.
+func (s *server) report(w http.ResponseWriter, r *http.Request) {
+	v := s.find(r.PathValue("visit"))
+	if v == nil {
+		http.NotFound(w, r)
+		return
+	}
+	var p probe
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&p); err != nil {
+		http.Error(w, "invalid report", http.StatusBadRequest)
+		return
+	}
+	// By now the engine knows the signals that the browser reported after the page was opened.
+	decision, err := s.engine.Evaluate(w, r)
+	if err != nil {
+		http.Error(w, "evaluation failed", http.StatusInternalServerError)
+		return
+	}
+	s.mu.Lock()
+	v.values = make(map[string]string, len(v.sent))
+	for code, digest := range v.sent {
+		v.values[code] = p.Hashed[digest]
+	}
+	p.Hashed = nil
+	v.probe, v.decision = p, decision
+	current, earlier := *v, slices.Clone(s.visits[:max(0, slices.Index(s.visits, v))])
+	past := make([]visit, len(earlier))
+	for i, e := range earlier {
+		past[i] = *e
+	}
+	s.mu.Unlock()
+	writeJSON(w, buildReport(current, past))
+}
+
+func writeJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func selfSigned(host string) (tls.Certificate, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: "opentivec visitor-report"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().AddDate(0, 3, 0),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		template.IPAddresses = append(template.IPAddresses, ip)
+	} else if host != "" {
+		template.DNSNames = append(template.DNSNames, host)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, err
+}
