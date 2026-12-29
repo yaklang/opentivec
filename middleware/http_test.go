@@ -511,7 +511,7 @@ func TestReportHandlerLinksBrowsersOnOneMachine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const machine = "pf:00000001,tz:00000002,sc:00000003,pr:00000005,tp:00000006"
+	const machine = "pf:00000001,tz:00000002,sc:00000003,pr:00000005"
 	ids := []string{opentivec.NewDeviceID(), opentivec.NewDeviceID()}
 	for i, vendor := range []string{"sr:0000000a", "sr:0000000b"} {
 		r := httptest.NewRequest(http.MethodPost, DefaultReportPath, strings.NewReader(`{"type":"webrtc","data":{"address":"203.0.113.10","f":"`+machine+","+vendor+`"}}`))

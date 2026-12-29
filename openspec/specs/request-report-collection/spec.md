@@ -22,11 +22,11 @@ The `collect` package SHALL provide pure functions to extract normalized server-
 
 ### Requirement: Different browsers on one machine are linked by a hint only
 
-`Engine.LinkMachine` SHALL return another device identity, and send `possible_same_machine` to `SignalHandler`, when that identity reported the same STUN address (/64 for IPv6) within seven days and `fingerprint.SameMachine` accepts both. `SameMachine` requires equal `pf`, `tz`, `sc`, `pr` and `tp`, ignores `sa`, because the Dock or taskbar changes it, a readable `sr` on both sides, and a matching fingerprint when `sr` is equal. The comparison uses what each identity last reported from that address. `LinkMachine` MUST NOT merge identities, spread bans, or change stored fingerprints, churn, recovery, trust, risk or `Decision.Signals`. Shared, private, busy and carrier-grade NAT addresses MUST be skipped.
+`Engine.LinkMachine` SHALL return another device identity, and send `possible_same_machine` to `SignalHandler`, when that identity reported the same STUN address (/64 for IPv6) within seven days and `fingerprint.SameMachine` accepts both. `SameMachine` requires equal `pf`, `tz`, `sc` and `pr`, a readable `sr` on both sides, and a matching fingerprint when `sr` is equal. It ignores `sa`, which the Dock changes, and `tp`, which Firefox may round. The comparison uses what each identity last reported from that address. `LinkMachine` MUST NOT merge identities, spread bans, or change stored fingerprints, churn, recovery, trust, risk or `Decision.Signals`. Shared, private, busy and carrier-grade NAT addresses MUST be skipped.
 
 #### Scenario: Second browser behind another web exit
 
-- **WHEN** Chrome and Safari on one laptop report the same STUN address, platform, time zone, screen, pixel ratio and touch points
+- **WHEN** Chrome and Safari on one laptop report the same STUN address, platform, time zone, screen and pixel ratio
 - **THEN** the later one is linked to the earlier identity and keeps its own
 
 #### Scenario: Same browser on two machines
