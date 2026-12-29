@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -566,5 +567,60 @@ func TestJSONLWriterKeepsFirstError(t *testing.T) {
 	jw.Emit(t.Context(), Event{})
 	if err := jw.Err(); err == nil || errors.Is(err, writeErr) {
 		t.Errorf("serialization error first: Err() = %v", err)
+	}
+}
+
+func TestEventKeyDistinguishesEventsJSONCannotEncode(t *testing.T) {
+	ts := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	far := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	nan, inf := math.NaN(), math.Inf(1)
+	ban := func(entity string, rate float64) Event {
+		return Event{Kind: KindBan, Time: ts, Owner: "a.com", Ban: &BanEvent{EntityID: entity, Trigger: &RiskFeatures{FeatureMissingRate: rate}}}
+	}
+	finger := func(device string, firstSeen time.Time) Event {
+		return Event{Kind: KindFinger, Time: ts, Owner: "a.com", Finger: &FingerEvent{
+			DeviceDigest: device, FirstSeen: firstSeen, Features: fingerprint.Features{"a": "1", "b": "2"},
+		}}
+	}
+	decision := func(d DecisionEvent) Event {
+		return Event{Kind: KindDecision, Time: ts, Owner: "a.com", Decision: &d}
+	}
+	feedback := func(f FeedbackEvent) Event {
+		return Event{Kind: KindFeedback, Time: ts, Owner: "a.com", Feedback: &f}
+	}
+	lift := func(entity string, at time.Time) Event {
+		return Event{Kind: KindLift, Time: at, Owner: "a.com", Lift: &LiftEvent{EntityID: entity}}
+	}
+	// Each call builds the events anew, so equal keys cannot depend on pointer identity.
+	build := func() []Event {
+		return []Event{
+			ban("e1", nan), ban("e2", nan), ban("e1", inf),
+			finger("d1", far), finger("d2", far), finger("d1", far.Add(time.Second)),
+			lift("e1", far), lift("e2", far), lift("e1", far.Add(time.Second)),
+			decision(DecisionEvent{Risk: RiskFeatures{FeatureMissingRate: nan}}),
+			decision(DecisionEvent{RiskScore: nan}),
+			decision(DecisionEvent{RiskScore: nan, RiskBehavior: &RiskBehaviorFeatures{}}),
+			decision(DecisionEvent{RiskBehavior: &RiskBehaviorFeatures{DecayedR: nan}}),
+			decision(DecisionEvent{RiskBehavior: &RiskBehaviorFeatures{DriftSeverity: nan}}),
+			feedback(FeedbackEvent{Confidence: nan}),
+			feedback(FeedbackEvent{Features: &RiskFeatures{FeatureMissingRate: nan}}),
+			feedback(FeedbackEvent{Behavior: &RiskBehaviorFeatures{DecayedR: nan}}),
+			feedback(FeedbackEvent{Behavior: &RiskBehaviorFeatures{DriftSeverity: nan}}),
+		}
+	}
+	events, replays := build(), build()
+	seen := make(map[string]int)
+	for i, ev := range events {
+		key := EventKey(ev)
+		if EventKey(replays[i]) != key {
+			t.Errorf("event %d: replay has a different key", i)
+		}
+		if j, dup := seen[key]; dup {
+			t.Errorf("events %d and %d share key %q", j, i, key)
+		}
+		seen[key] = i
+	}
+	if !math.IsNaN(events[0].Ban.Trigger.FeatureMissingRate) || !events[3].Finger.FirstSeen.Equal(far) {
+		t.Error("EventKey modified its argument")
 	}
 }

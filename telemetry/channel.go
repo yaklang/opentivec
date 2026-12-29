@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"math"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,10 +33,73 @@ func EventKey(ev Event) string {
 	cp.Time = ev.Time.UTC()
 	raw, err := json.Marshal(cp)
 	if err != nil {
-		return string(ev.Kind) + ":" + ev.Owner + ":" + ev.Time.UTC().Format(time.RFC3339Nano)
+		raw = encodeUnmarshalable(cp)
 	}
 	sum := sha256.Sum256(raw)
 	return "sha256:" + hex.EncodeToString(sum[:16])
+}
+
+// encodeUnmarshalable encodes an event holding values JSON cannot represent, such as NaN or a
+// year beyond 9999, by moving every timestamp and float into a list of strings.
+func encodeUnmarshalable(ev Event) []byte {
+	var values []string
+	takeTime := func(t *time.Time) {
+		values = append(values, t.UTC().Format(time.RFC3339Nano))
+		*t = time.Time{}
+	}
+	takeFloat := func(f *float64) {
+		values = append(values, strconv.FormatFloat(*f, 'g', -1, 64))
+		*f = 0
+	}
+	takeBehavior := func(b *RiskBehaviorFeatures) *RiskBehaviorFeatures {
+		if b == nil {
+			return nil
+		}
+		cp := *b
+		takeFloat(&cp.DecayedR)
+		takeFloat(&cp.DriftSeverity)
+		return &cp
+	}
+	takeRisk := func(r *RiskFeatures) *RiskFeatures {
+		if r == nil {
+			return nil
+		}
+		cp := *r
+		takeFloat(&cp.FeatureMissingRate)
+		return &cp
+	}
+
+	takeTime(&ev.Time)
+	if ev.Finger != nil {
+		cp := *ev.Finger
+		takeTime(&cp.FirstSeen)
+		ev.Finger = &cp
+	}
+	if ev.Decision != nil {
+		cp := *ev.Decision
+		takeFloat(&cp.Risk.FeatureMissingRate)
+		takeFloat(&cp.RiskScore)
+		cp.RiskBehavior = takeBehavior(cp.RiskBehavior)
+		ev.Decision = &cp
+	}
+	if ev.Ban != nil {
+		cp := *ev.Ban
+		cp.Trigger = takeRisk(cp.Trigger)
+		ev.Ban = &cp
+	}
+	if ev.Feedback != nil {
+		cp := *ev.Feedback
+		takeFloat(&cp.Confidence)
+		cp.Features = takeRisk(cp.Features)
+		cp.Behavior = takeBehavior(cp.Behavior)
+		ev.Feedback = &cp
+	}
+	// Only timestamps and floats can fail to encode, and none are left.
+	raw, _ := json.Marshal(struct {
+		Event  Event    `json:"event"`
+		Values []string `json:"values"`
+	}{ev, values})
+	return raw
 }
 
 // TimeRange represents an inclusive timestamp span [Start, End] during which telemetry events were dropped.

@@ -166,16 +166,18 @@ func runMatcher(args []string, stdout, stderr io.Writer) error {
 	}
 
 	summary := map[string]any{
-		"out":                       *outPath,
-		"learned":                   report.Model.Learned,
-		"gate_admitted":             report.Gate.Admitted,
-		"gate_reason":               report.Gate.Reason,
-		"weak_positives":            report.WeakPositives,
-		"hard_negatives":            report.HardNegatives,
-		"validation_weak_positives": holdout.WeakPositives,
-		"validation_hard_negatives": holdout.HardNegatives,
-		"unlabeled_recovers":        report.UnlabeledRecovers,
-		"ambiguous_recovers":        report.AmbiguousRecovers,
+		"out":                              *outPath,
+		"learned":                          report.Model.Learned,
+		"gate_admitted":                    report.Gate.Admitted,
+		"gate_reason":                      report.Gate.Reason,
+		"weak_positives":                   report.WeakPositives,
+		"hard_negatives":                   report.HardNegatives,
+		"hard_negative_devices":            report.HardNegativeDevices,
+		"validation_weak_positives":        holdout.WeakPositives,
+		"validation_hard_negatives":        holdout.HardNegatives,
+		"validation_hard_negative_devices": holdout.HardNegativeDevices(),
+		"unlabeled_recovers":               report.UnlabeledRecovers,
+		"ambiguous_recovers":               report.AmbiguousRecovers,
 	}
 	enc := json.NewEncoder(stdout)
 	_ = enc.Encode(summary)

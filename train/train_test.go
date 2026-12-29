@@ -795,6 +795,12 @@ func TestEvaluateMatcherWeighsHardNegativesPerDevice(t *testing.T) {
 	}
 }
 
+func TestHardNegativeDevicesOfNilDataset(t *testing.T) {
+	if got := (*train.Dataset)(nil).HardNegativeDevices(); got != 0 {
+		t.Errorf("HardNegativeDevices() = %d, want 0", got)
+	}
+}
+
 func TestEvaluateMatcherWeighsPositivesPerDevice(t *testing.T) {
 	repeated := fingerprint.Features{"repeated": "1"}
 	ds := &train.Dataset{Samples: []train.PairSample{{Kind: train.PairHardNegative, Weight: 1, DeviceDigest: "n", B: fingerprint.Features{"n": "1"}}}}

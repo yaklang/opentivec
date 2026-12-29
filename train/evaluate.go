@@ -82,9 +82,12 @@ func sufficientPositives(ds *Dataset, minPositives int) bool {
 	return total+1e-9 >= float64(minPositives)
 }
 
-// hardNegativeDevices counts the devices that contributed hard negatives, so repeated
+// HardNegativeDevices counts the devices that contributed hard negatives, so repeated
 // recoveries of one device do not add up to sufficient evidence.
-func hardNegativeDevices(ds *Dataset) int {
+func (ds *Dataset) HardNegativeDevices() int {
+	if ds == nil {
+		return 0
+	}
 	devices := make(map[[2]string]struct{})
 	for _, s := range ds.Samples {
 		if s.Kind == PairHardNegative {
@@ -120,7 +123,7 @@ func EvaluateMatcherGate(
 			Baseline:  baseMetrics,
 		}
 	}
-	if hardNegativeDevices(ds) < minHardNegatives {
+	if ds.HardNegativeDevices() < minHardNegatives {
 		return GateVerdict{
 			Admitted:  false,
 			Reason:    "insufficient_hard_negatives",
