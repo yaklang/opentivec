@@ -2,6 +2,7 @@ package collect
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -108,17 +109,18 @@ const (
 	chromiumTLSSince = 93
 	chromiumTLSUntil = 159
 	chromiumCiphers  = "8daaf6152771"
-	chromiumWindow   = "|15663105|"
+	chromiumWindow   = "15663105"
 )
 
 // CheckTLSClient reports whether the TLS client behind ja4 is not the desktop Chrome or Edge that ua
-// names. Either something between the browser and the server decrypts the connection, such as
-// antivirus software or a company proxy, or another program claims to be a browser. h2 is the
+// names. Usually something between the browser and the server decrypts the connection, such as
+// antivirus software or a company proxy, or another program claims to be a browser. A company policy
+// that removes cipher suites from the browser looks the same. h2 is the
 // optional HTTP/2 fingerprint "SETTINGS|WINDOW_UPDATE|PRIORITY|pseudo-header order". Releases newer
 // than the known ones may have new cipher suites, so for them h2 has to differ as well.
 //
 // It skips phones, where apps send a browser's User-Agent through their own network stack, and
-// HTTP/3, which has cipher suites of its own.
+// HTTP/3, which has cipher suites of its own, and Yandex Browser, which can add GOST ones.
 func CheckTLSClient(ua UATraits, ja4, h2 string) (mismatch bool, reason string) {
 	switch ua.BrowserFamily {
 	case "chrome", "headlesschrome", "edge":
@@ -129,17 +131,28 @@ func CheckTLSClient(ua UATraits, ja4, h2 string) (mismatch bool, reason string) 
 		return false, ""
 	}
 	var buf [384]byte
-	if isDualCoreShellUALower(lowerASCII(buf[:0], ua.Raw)) {
+	if lu := lowerASCII(buf[:0], ua.Raw); isDualCoreShellUALower(lu) || strings.Contains(lu, "yabrowser") {
 		return false, ""
 	}
 	parts := strings.Split(strings.ToLower(strings.TrimSpace(ja4)), "_")
-	if len(parts) != 3 || len(parts[0]) != 10 || parts[0][0] != 't' || len(parts[1]) != 12 || parts[1] == chromiumCiphers {
+	if len(parts) != 3 || len(parts[0]) != 10 || parts[0][0] != 't' ||
+		!isJA4Hash(parts[1]) || !isJA4Hash(parts[2]) || parts[1] == chromiumCiphers {
 		return false, ""
 	}
-	if ua.BrowserMajor > chromiumTLSUntil && (h2 == "" || strings.Contains(h2, chromiumWindow)) {
-		return false, ""
+	if ua.BrowserMajor > chromiumTLSUntil {
+		fields := strings.Split(strings.TrimSpace(h2), "|")
+		if len(fields) != 4 || fields[1] == chromiumWindow {
+			return false, ""
+		}
+		if _, err := strconv.ParseUint(fields[1], 10, 32); err != nil {
+			return false, ""
+		}
 	}
 	return true, "cipher_suites_not_chromium"
+}
+
+func isJA4Hash(s string) bool {
+	return len(s) == 12 && strings.Trim(s, "0123456789abcdef") == ""
 }
 
 func platformContradictsUATraits(platform string, ua UATraits) bool {

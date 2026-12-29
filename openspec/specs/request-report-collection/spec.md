@@ -36,7 +36,7 @@ The `collect` package SHALL provide pure functions to extract normalized server-
 
 ### Requirement: A TLS client that is not the claimed browser is advisory
 
-The engine SHALL emit `tls_client_mismatch` when the JA4 fingerprint of a connection does not carry the cipher suites of the desktop Chrome or Edge that the User-Agent names. The signal MUST NOT veto trust or change the risk score, because antivirus software and company proxies cause it for ordinary visitors.
+The engine SHALL emit `tls_client_mismatch` when the JA4 fingerprint of a connection does not carry the cipher suites of the desktop Chrome or Edge that the User-Agent names. The signal MUST NOT veto trust or change the risk score, because antivirus software, company proxies and browser policies cause it for ordinary visitors. `tls_mismatch` takes precedence. HTTP/3 connections, phones and malformed fingerprints MUST be skipped.
 
 #### Scenario: Decrypted connection
 
@@ -45,7 +45,7 @@ The engine SHALL emit `tls_client_mismatch` when the JA4 fingerprint of a connec
 
 #### Scenario: Release newer than the known ones
 
-- **WHEN** the User-Agent names a newer release and the HTTP/2 fingerprint is missing or has Chromium's window
+- **WHEN** the User-Agent names a newer release and the HTTP/2 fingerprint is missing, malformed or has Chromium's window
 - **THEN** the engine does not emit `tls_client_mismatch`
 
 ### Requirement: Entity vector extraction operates on pure observation structs without HTTP requests

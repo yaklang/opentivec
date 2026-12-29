@@ -184,7 +184,7 @@ engine, _ := opentivec.NewEngine(opentivec.Config{
 
 ### Decrypted connections
 
-With `Config.JA4Resolver` set, `tls_client_mismatch` tells that the TLS client is not the desktop Chrome or Edge that the User-Agent names. Either another program claims to be a browser, or antivirus software or a company proxy decrypts the visitor's traffic. The second is common among ordinary users, so this signal does not veto trust. It relies on cipher suites that Chromium has kept from version 93 to 159. For newer versions it also needs `Config.H2FingerprintResolver` and an HTTP/2 window that is not Chromium's. The JA4 has to come from the visitor's own connection: behind a CDN, use the one that the CDN reports.
+With `Config.JA4Resolver` set, `tls_client_mismatch` tells that the cipher suites are not those of the desktop Chrome or Edge that the User-Agent names. Usually antivirus software or a company proxy decrypts the visitor's traffic, or another program claims to be a browser. A company policy that removes cipher suites looks the same. Ordinary users cause it, so this signal does not veto trust. It relies on cipher suites that Chromium has kept from version 93 to 159. For newer versions it also needs `Config.H2FingerprintResolver` and an HTTP/2 window that is not Chromium's. The JA4 has to come from the visitor's own connection: behind a CDN, use the one that the CDN reports.
 
 ### Automated input and proxied visitors
 
