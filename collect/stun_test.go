@@ -29,7 +29,9 @@ func TestServeSTUN(t *testing.T) {
 	defer client.Close()
 	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
 	_, _ = client.Write([]byte("not stun")) // ignored
-	_, _ = client.Write(make([]byte, 1600)) // must not end ServeSTUN on Windows
+	if _, err := client.Write(make([]byte, 1600)); err != nil { // must not end ServeSTUN on Windows
+		t.Fatal(err)
+	}
 	_, _ = client.Write(stunRequest())
 	buf := make([]byte, 100)
 	n, err := client.Read(buf)
