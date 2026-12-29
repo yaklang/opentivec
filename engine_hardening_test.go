@@ -514,3 +514,67 @@ func TestDeviceBannedAfterSignInStaysBlockedSignedOut(t *testing.T) {
 		t.Fatalf("recovered device should stay blocked: allowed=%v hits=%d err=%v", dec.Allowed, len(dec.Hits), err)
 	}
 }
+
+func TestRecoveryFailsClosedOnBusyEgressLookupError(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	st := &failingEgressStore{Store: memory.New()}
+	eng := newHardeningEngine(t, st, &now, nil)
+	ctx := t.Context()
+
+	request := func(ip string, cookie *http.Cookie) *http.Request {
+		r := hardeningRequest("", cookie)
+		r.RemoteAddr = ip + ":44321"
+		return r
+	}
+	const publicIP = "203.0.113.10"
+	feats := reportFeatures(t, eng, request(publicIP, nil), "egress-err-device", nil)
+
+	// Initial registration on a failing egress lookup must not issue a credential or drop network state.
+	st.err = errors.New("egress lookup failed")
+	recInitErr := httptest.NewRecorder()
+	tok, claims, source, _, err := eng.ProcessFingerReport(recInitErr, request(publicIP, nil), "", feats)
+	if err != nil || source != opentivec.SourceRecoverDenied || tok != "" || claims.DeviceID != "" || deviceCookie(recInitErr) != nil {
+		t.Fatalf("initial report on egress error: source=%q tok=%q claims=%+v cookie=%v err=%v, want SourceRecoverDenied", source, tok, claims, deviceCookie(recInitErr), err)
+	}
+
+	// Once the store is healthy, register and ban the device.
+	st.err = nil
+	recA := httptest.NewRecorder()
+	_, claimsA, source, _, err := eng.ProcessFingerReport(recA, request(publicIP, nil), "", feats)
+	if err != nil || source != opentivec.SourceFresh {
+		t.Fatalf("healthy initial report: source=%q err=%v", source, err)
+	}
+	cookieA := deviceCookie(recA)
+	if _, err := eng.BanIdentifiers(ctx, opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(claimsA.DeviceID)}, false, false, time.Hour); err != nil {
+		t.Fatalf("BanIdentifiers: %v", err)
+	}
+
+	// Recording a fingerprint with an existing cookie returns the egress lookup error instead of dropping network state.
+	now = now.Add(time.Minute)
+	st.err = errors.New("egress lookup failed")
+	if _, err := eng.RecordFingerprintClaims(ctx, request(publicIP, cookieA), claimsA, opentivec.SourceCookie, feats); err == nil {
+		t.Fatal("RecordFingerprintClaims on egress error: expected error, got nil")
+	}
+
+	// Recovery without a cookie must deny rather than skip network candidates and issue a fresh identity.
+	recReturn := httptest.NewRecorder()
+	tok, claims, source, _, err = eng.ProcessFingerReport(recReturn, request(publicIP, nil), "", feats)
+	if err != nil || source != opentivec.SourceRecoverDenied || tok != "" || claims.DeviceID != "" || deviceCookie(recReturn) != nil {
+		t.Fatalf("recovery on egress error: source=%q tok=%q claims=%+v cookie=%v err=%v, want SourceRecoverDenied", source, tok, claims, deviceCookie(recReturn), err)
+	}
+
+	// Static shared networks still skip egress lookup and proceed without error.
+	recPrivate := httptest.NewRecorder()
+	_, claimsPriv, sourcePriv, _, err := eng.ProcessFingerReport(recPrivate, request("10.0.0.5", nil), "", feats)
+	if err != nil || sourcePriv != opentivec.SourceFresh || claimsPriv.DeviceID == "" {
+		t.Fatalf("private IP report while egress lookup errors: source=%q claims=%+v err=%v, want SourceFresh", sourcePriv, claimsPriv, err)
+	}
+
+	// Once egress lookup recovers, the banned device is recovered normally.
+	st.err = nil
+	recRecover := httptest.NewRecorder()
+	_, claimsRec, sourceRec, _, err := eng.ProcessFingerReport(recRecover, request(publicIP, nil), "", feats)
+	if err != nil || sourceRec != opentivec.SourceRecover || claimsRec.DeviceID != claimsA.DeviceID {
+		t.Fatalf("recovery after egress store heals: source=%q got=%q want=%q err=%v", sourceRec, claimsRec.DeviceID, claimsA.DeviceID, err)
+	}
+}
