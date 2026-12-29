@@ -1634,7 +1634,7 @@ func TestReReview6_CalibratedUnlearnedFeatureWeightsSurviveCheckpointRestart(t *
 	base := fingerprint.DefaultBrowserProfile()
 	fpA := makeScopedFP("cal-dev", nil)
 	fpB := makeScopedFP("cal-dev", map[string]string{
-		"pf": "diff1", "cv": "diff2", "sc": "diff3", "sa": "diff4", "cd": "diff5", "lg": "diff6",
+		"pf": "diff1", "cv": "diff2", "sc": "diff3", "sa": "diff4", "cd": "diff5", "lg": "diff6", "tp": "diff7",
 	})
 	if base.Same(fpA, fpB) {
 		t.Fatal("expected uncalibrated base profile Same(fpA, fpB) == false")
@@ -2328,7 +2328,7 @@ func TestRound3_5_ConfigFingerprintMatcherUnifiedDigestAndConsecutiveRollback(t 
 	base := fingerprint.DefaultBrowserProfile()
 	mA, _ := infer.NewMatcher(infer.MatcherModel{
 		Profile:        *base,
-		FeatureWeights: map[string]float64{"pf": 0.05, "cv": 0.05, "sc": 0.05, "sa": 0.05, "cd": 0.05, "lg": 0.05},
+		FeatureWeights: map[string]float64{"pf": 0.05, "cv": 0.05, "sc": 0.05, "sa": 0.05, "cd": 0.05, "lg": 0.05, "tp": 0.05},
 		Learned:        false,
 	})
 	mB, _ := infer.NewMatcher(infer.MatcherModel{
@@ -2338,7 +2338,7 @@ func TestRound3_5_ConfigFingerprintMatcherUnifiedDigestAndConsecutiveRollback(t 
 	})
 	fp1 := makeScopedFP("fpm-dev", nil)
 	fp2 := makeScopedFP("fpm-dev", map[string]string{
-		"pf": "1", "cv": "2", "sc": "3", "sa": "4", "cd": "5", "lg": "6",
+		"pf": "1", "cv": "2", "sc": "3", "sa": "4", "cd": "5", "lg": "6", "tp": "7",
 	})
 	if !mA.Same(fp1, fp2) || mB.Same(fp1, fp2) {
 		t.Fatal("expected mA.Same==true and mB.Same==false on probe pair")
@@ -3139,7 +3139,7 @@ func TestRound4_6_WrappedFingerprintMatcherRejectedAndSingleExecutingIdentity(t 
 	})
 	modelB, _ := infer.NewMatcher(infer.MatcherModel{
 		Profile:        *base,
-		FeatureWeights: map[string]float64{"pf": 0.05, "cv": 0.05, "sc": 0.05, "sa": 0.05, "cd": 0.05, "lg": 0.05},
+		FeatureWeights: map[string]float64{"pf": 0.05, "cv": 0.05, "sc": 0.05, "sa": 0.05, "cd": 0.05, "lg": 0.05, "tp": 0.05},
 		Learned:        false,
 	})
 
@@ -3183,7 +3183,7 @@ func TestRound4_6_WrappedFingerprintMatcherRejectedAndSingleExecutingIdentity(t 
 	}
 	fp1 := makeScopedFP("id-dev", nil)
 	fp2 := makeScopedFP("id-dev", map[string]string{
-		"pf": "1", "cv": "2", "sc": "3", "sa": "4", "cd": "5", "lg": "6",
+		"pf": "1", "cv": "2", "sc": "3", "sa": "4", "cd": "5", "lg": "6", "tp": "7",
 	})
 	if !eng.Models().FingerprintMatcher().Same(fp1, fp2) {
 		t.Fatal("expected modelB to match probe pair before block")

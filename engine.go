@@ -904,9 +904,36 @@ func (e *Engine) ReportSignal(ctx context.Context, r *http.Request, action strin
 	if !e.allowedSignals[action] {
 		return false
 	}
+	e.recordBrowserSignal(ctx, r, action, detail)
+	return true
+}
+
+// ReportWebRTCAddress compares the public address that a STUN server saw for the browser with the
+// address of its HTTP requests, and records webrtc_mismatch when they belong to different networks.
+// It reports whether they do. Addresses of different IP versions, and a private address next to a
+// public one, say nothing about a proxy and are ignored.
+func (e *Engine) ReportWebRTCAddress(ctx context.Context, r *http.Request, address string) bool {
+	if r == nil {
+		return false
+	}
+	stun, err := netip.ParseAddr(address)
+	web, webErr := netip.ParseAddr(e.clientIP(r))
+	if err != nil || webErr != nil {
+		return false
+	}
+	stun, web = stun.Unmap(), web.Unmap()
+	if stun.Is4() != web.Is4() || IsPrivateIP(stun.String()) != IsPrivateIP(web.String()) ||
+		RecoveryNetwork(stun.String()) == RecoveryNetwork(web.String()) {
+		return false
+	}
+	e.recordBrowserSignal(ctx, r, SignalWebRTCMismatch, map[string]string{"webrtc_ip": stun.String()})
+	return true
+}
+
+func (e *Engine) recordBrowserSignal(ctx context.Context, r *http.Request, action string, detail map[string]string) {
 	rs, remember := e.store.(DeviceRiskStore)
 	if r == nil || (!remember && e.signalHandler == nil) {
-		return true
+		return
 	}
 	now := e.now()
 	_, claims, _ := e.requestDeviceClaims(r, now)
@@ -930,7 +957,6 @@ func (e *Engine) ReportSignal(ctx context.Context, r *http.Request, action strin
 			ObservedAt: now,
 		})
 	}
-	return true
 }
 
 func (e *Engine) now() time.Time {
@@ -1322,15 +1348,21 @@ func (e *Engine) rememberedSignals(risk DeviceRisk) []string {
 
 // featureMissingRate is the share of the current fingerprint profile absent from the stored
 // fingerprint; 0 when there is none, since nothing was observed to be missing. Codes outside
-// the profile (e.g. from a profile in use before a restart) do not count as present.
+// the profile (e.g. from a profile in use before a restart) do not count as present, and
+// fingerprint.Optional features do not count at all.
 func (e *Engine) featureMissingRate(risk DeviceRisk) float64 {
-	total := len(e.fpProfile.Weights)
+	total := 0
+	for code := range e.fpProfile.Weights {
+		if !fingerprint.Optional[code] {
+			total++
+		}
+	}
 	if len(risk.Features) == 0 || total == 0 {
 		return 0
 	}
 	present := 0
 	for _, code := range risk.Features {
-		if e.fpProfile.Weights[code] > 0 {
+		if e.fpProfile.Weights[code] > 0 && !fingerprint.Optional[code] {
 			present++
 		}
 	}

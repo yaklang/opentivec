@@ -2,6 +2,7 @@ package vec
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -672,5 +673,31 @@ func TestHeaderOrderObservationKeepsRequestFeatures(t *testing.T) {
 	got := Extract64(Input{Request: r, Observation: collect.ObserveRequest(nil, collect.WithHeaderOrder(order))})
 	if got != want {
 		t.Fatalf("header order in the observation changed request features:\ngot:  %v\nwant: %v", got, want)
+	}
+}
+
+// Saved classifiers depend on the meaning of EVec128 v1, so new features must not shift it.
+func TestOptionalFeaturesKeepVectorLayout(t *testing.T) {
+	full := makeFullBrowserFeatures()
+	without := maps.Clone(full)
+	for code := range fingerprint.Optional {
+		if full[code] == "" {
+			t.Fatalf("test features lack %q", code)
+		}
+		delete(without, code)
+	}
+	a, b := Extract128(Input{Features: full}), Extract128(Input{Features: without})
+	if a != b {
+		t.Error("optional features changed the vector")
+	}
+	if a[DimFPCoverageRatio] != 1 {
+		t.Errorf("coverage = %v", a[DimFPCoverageRatio])
+	}
+}
+
+func TestEngineAndInputSignals(t *testing.T) {
+	v := Extract128(Input{Signals: []string{"engine_mismatch", "robotic_input"}})
+	if v[DimAntiFPEnvMismatch] != 1 || v[DimAntiFPWebDriver] != 1 {
+		t.Errorf("env_mismatch = %v, webdriver = %v", v[DimAntiFPEnvMismatch], v[DimAntiFPWebDriver])
 	}
 }

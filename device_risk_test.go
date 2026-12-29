@@ -15,7 +15,7 @@ import (
 	"github.com/yaklang/opentivec/telemetry"
 )
 
-// halfProfile fills 12 of the 24 default browser features with digests derived from seed.
+// halfProfile fills 12 of the 24 non-optional default browser features with digests derived from seed.
 func halfProfile(seed string) fingerprint.Features {
 	codes := []string{"gl", "gp", "gx", "ft", "hc", "dm", "pf", "mp", "mc", "cv", "au", "tz"}
 	f := fingerprint.Features{}

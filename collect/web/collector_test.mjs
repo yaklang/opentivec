@@ -14,9 +14,18 @@ const source = fs.readFileSync(COLLECTOR_PATH, "utf8");
 
 const EXPECTED_FEATURES = [
   "gl", "gp", "gx", "ft", "hc", "dm", "pf", "mp", "mc",
-  "cv", "au", "tz", "to", "it", "vo", "sr",
+  "cv", "au", "tz", "to", "it", "vo", "sr", "wg", "sv",
   "sc", "sa", "cd", "pr", "tp", "pt", "lg", "sq",
 ];
+
+// The mock browser offers these two only on request, as Firefox and Safari lack them.
+const DEFAULT_FEATURES = EXPECTED_FEATURES.filter((code) => code !== "wg" && code !== "sv");
+
+const mockUserAgentData = {
+  async getHighEntropyValues() {
+    return { platform: "Windows", platformVersion: "19.0.0", architecture: "x86", bitness: "64", model: "" };
+  },
+};
 
 // Grants an exclusive lock in request order, as Web Locks do.
 function mockLocks() {
@@ -334,7 +343,7 @@ test("collector.js has valid JavaScript syntax", () => {
   assert.doesNotThrow(() => new vm.Script(source, { filename: "collector.js" }));
 });
 
-test("collector.js contains all 24 feature codes matching fingerprint.Weights", () => {
+test("collector.js contains all 26 feature codes matching fingerprint.Weights", () => {
   const fpGo = fs.readFileSync(FINGERPRINT_GO_PATH, "utf8");
   const goCodes = [...fpGo.matchAll(/"([a-z]{2})":\s*[123]/g)].map((m) => m[1]);
   assert.deepEqual([...goCodes].sort(), [...EXPECTED_FEATURES].sort());
@@ -373,9 +382,14 @@ test("collector.js includes required placeholder, branding, storage keys, and si
   assert.ok(source.includes("gpu_os_mismatch"), "missing gpu_os_mismatch check");
 });
 
-test("collector.js reports all 24 8-hex-char digests and persists returned token", async () => {
+test("collector.js reports 8-hex-char digests of all features and persists returned token", async () => {
   const substituted = source.replace("__OTV_REPORT_ENDPOINT__", "/custom/report");
-  const env = await runCollector(substituted, { responseToken: "tok_abc123" });
+  const env = createMockEnv({
+    responseToken: "tok_abc123",
+    initialLocalStorage: { _otv_g: JSON.stringify([Date.now(), "nvidia|lovelace"]) },
+  });
+  env.sandbox.navigator.userAgentData = mockUserAgentData;
+  await runInEnv(substituted, env);
 
   assert.equal(env.posts.length, 1);
   const req = env.posts[0];
@@ -643,7 +657,7 @@ test("collector.js collects window.__otv_probes, hashes to 8 hex chars, and isol
     map.get("gl"),
     crypto.createHash("sha256").update("should-not-override-builtin").digest("hex").slice(0, 8)
   );
-  for (const code of EXPECTED_FEATURES) {
+  for (const code of DEFAULT_FEATURES) {
     assert.match(map.get(code), /^[0-9a-f]{8}$/, `missing built-in feature ${code}`);
   }
 });
@@ -661,7 +675,7 @@ for (const [code, hang] of [
     await runInEnv(source, env);
     assert.deepEqual(env.posts.map((p) => p.body.type), ["finger", "abnormal"]);
     const codes = env.posts[0].body.data.f.split(",").map((pair) => pair.split(":")[0]);
-    assert.deepEqual(codes.sort(), [...EXPECTED_FEATURES, "x2"].filter((c) => c !== code).sort());
+    assert.deepEqual(codes.sort(), [...DEFAULT_FEATURES, "x2"].filter((c) => c !== code).sort());
   });
 }
 
@@ -841,7 +855,7 @@ test("collector.js reports chrome_inconsistent on desktop Chrome UA without wind
   for (const cfg of exemptUAs) {
     const env = await runCollector(source, { ...cfg, omitChrome: true });
     assert.deepEqual(
-      env.posts.filter((p) => p.body.type === "abnormal"),
+      env.posts.filter((p) => p.body.data.action === "chrome_inconsistent"),
       [],
       `unexpected chrome_inconsistent for UA: ${cfg.userAgent}`
     );
@@ -902,4 +916,236 @@ test("collector.js reports gpu_os_mismatch on contradictory OS and WebGL rendere
     winConsistent.posts.filter((p) => p.body.type === "abnormal"),
     []
   );
+});
+
+const hash8 = (text) => crypto.createHash("sha256").update(text).digest("hex").slice(0, 8);
+const featuresOf = (post) => Object.fromEntries(post.body.data.f.split(",").map((pair) => pair.split(":")));
+const abnormal = (env) => env.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data);
+
+test("collector.js reads the system version and skips an overridden User-Agent", async () => {
+  const env = createMockEnv();
+  env.sandbox.navigator.userAgentData = mockUserAgentData;
+  await runInEnv(source, env);
+  assert.equal(featuresOf(env.posts[0]).sv, hash8("Windows|19|x86|64|"));
+
+  const overridden = createMockEnv();
+  overridden.sandbox.navigator.userAgentData = {
+    async getHighEntropyValues() {
+      return { platform: "Windows", platformVersion: "", architecture: "", bitness: "", model: "" };
+    },
+  };
+  await runInEnv(source, overridden);
+  assert.equal(featuresOf(overridden.posts[0]).sv, undefined);
+});
+
+function withWebGPU(opts = {}) {
+  const env = createMockEnv({ responseToken: "tok", ...opts });
+  env.adapterRequests = 0;
+  env.sandbox.navigator.gpu = {
+    async requestAdapter() {
+      env.adapterRequests++;
+      return {
+        info: { vendor: "nvidia", architecture: "lovelace" },
+        limits: {
+          maxTextureDimension2D: 1,
+          maxBufferSize: 2,
+          maxStorageBufferBindingSize: 3,
+          maxComputeWorkgroupStorageSize: 4,
+        },
+      };
+    },
+  };
+  return env;
+}
+
+test("collector.js adds the WebGPU adapter in a second report and caches it for a week", async () => {
+  const want = hash8("nvidia|lovelace|1|2|3|4");
+  const env = withWebGPU();
+  await runInEnv(source, env);
+  const fingers = env.posts.filter((p) => p.body.type === "finger");
+  assert.equal(fingers.length, 2);
+  assert.equal(featuresOf(fingers[0]).wg, undefined);
+  assert.deepEqual(featuresOf(fingers[1]), { ...featuresOf(fingers[0]), wg: want });
+
+  // The next page sends the cached value and leaves the GPU alone.
+  await runInEnv(source, env);
+  const later = env.posts.filter((p) => p.body.type === "finger").slice(2);
+  assert.equal(later.length, 1);
+  assert.equal(featuresOf(later[0]).wg, want);
+  assert.equal(env.adapterRequests, 1);
+
+  const stale = withWebGPU({
+    initialLocalStorage: { _otv_g: JSON.stringify([Date.now() - 8 * 24 * 3600 * 1000, "nvidia|lovelace|1|2|3|4"]) },
+  });
+  await runInEnv(source, stale);
+  assert.equal(stale.adapterRequests, 1);
+  assert.equal(stale.posts.length, 1, "an unchanged adapter needs no second report");
+});
+
+test("collector.js does not start WebGPU when it cannot cache the answer", async () => {
+  const disabled = withWebGPU({ responseToken: "" }); // the server disabled local copies
+  await runInEnv(source, disabled);
+  assert.equal(disabled.adapterRequests, 0);
+  assert.equal(disabled.localMap.has("_otv_g"), false);
+
+  const blocked = withWebGPU({ throwStorage: true });
+  await runInEnv(source, blocked);
+  assert.equal(blocked.adapterRequests, 0);
+});
+
+// Node runs V8, so a Chromium User-Agent is honest here.
+test("collector.js reports engine_mismatch when the engine contradicts the User-Agent", async () => {
+  const chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
+  const cases = [
+    { userAgent: chrome, want: [] },
+    {
+      userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0",
+      want: [{ action: "engine_mismatch", claim: "firefox", engine: "v8" }],
+    },
+    {
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+      platform: "MacIntel",
+      want: [{ action: "engine_mismatch", claim: "safari", engine: "v8" }],
+    },
+    // Chrome for iOS may use either engine, and old Edge had its own.
+    {
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) CriOS/131.0.0.0 Mobile/15E148 Safari/604.1",
+      platform: "iPhone",
+      maxTouchPoints: 5,
+      want: [],
+    },
+    { userAgent: `${chrome} Edge/18.19041`, want: [] },
+    // An older engine under a newer User-Agent.
+    {
+      userAgent: chrome,
+      before: "delete Set.prototype.union;",
+      want: [{ action: "engine_mismatch", claim: "chromium 131", missing: "Set.prototype.union" }],
+    },
+    { userAgent: chrome.replace("131", "121"), before: "delete Set.prototype.union;", want: [] },
+    // The page changed the stack format, so the engine is not certain.
+    { userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0", before: "Error.stackTraceLimit = 0;", want: [] },
+  ];
+  for (const { want, before = "", ...opts } of cases) {
+    const env = await runCollector(before + source, { ...opts, omitChrome: false });
+    assert.deepEqual(abnormal(env), want, `${opts.userAgent} ${before}`);
+  }
+});
+
+function inputEnv() {
+  const handlers = {};
+  const env = createMockEnv({ globals: { addEventListener: (type, fn) => (handlers[type] = fn) } });
+  let clock = 1000;
+  const send = (type, props) => handlers[type]({ isTrusted: true, pointerType: "mouse", timeStamp: clock, ...props });
+  env.move = (x, y, props) => send("pointermove", { clientX: x, clientY: y, ...props });
+  env.click = (x, y, props) => send("pointerdown", { clientX: x, clientY: y, ...props });
+  env.type = (text, held) => {
+    for (const key of text) {
+      send("keydown", { key, code: `Key${key}` });
+      clock += held;
+      send("keyup", { key, code: `Key${key}` });
+      clock += 100;
+    }
+  };
+  env.settled = async () => {
+    await new Promise((r) => setTimeout(r, 20));
+    return abnormal(env).filter((d) => d.action === "robotic_input");
+  };
+  return env;
+}
+
+test("collector.js reports robotic_input once for input that hands do not produce", async () => {
+  const jumping = inputEnv();
+  await runInEnv(source, jumping);
+  for (const [x, y] of [[10, 10], [200, 50], [400, 300], [100, 500], [300, 100]]) {
+    jumping.move(x, y);
+    jumping.click(x, y);
+  }
+  assert.deepEqual(await jumping.settled(), [
+    { action: "robotic_input", clicks_without_movement: "3", uniform_movements: "0", instant_keys: "0" },
+  ]);
+
+  const gliding = inputEnv();
+  await runInEnv(source, gliding);
+  for (let i = 0; i < 40; i++) gliding.move(Math.floor(i * 14.3), Math.floor(i * 9.7));
+  assert.equal((await gliding.settled())[0].uniform_movements, "2");
+
+  const typing = inputEnv();
+  await runInEnv(source, typing);
+  typing.move(10, 10);
+  typing.click(10, 10);
+  typing.type("username", 0.4);
+  typing.move(10, 90);
+  typing.click(10, 90);
+  assert.equal((await typing.settled())[0].instant_keys, "8");
+});
+
+test("collector.js accepts ordinary and assisted input", async () => {
+  const cases = {
+    "moves before clicks": (e) => {
+      for (const [x, y] of [[10, 10], [200, 50], [400, 300], [100, 500], [300, 100]]) {
+        for (const d of [9, 5, 2, 0]) e.move(x - d * d, y - d);
+        e.click(x, y);
+      }
+    },
+    "repeated clicks in place": (e) => {
+      for (let i = 0; i < 9; i++) e.click(50, 50);
+    },
+    "accelerating movement": (e) => {
+      for (let i = 0; i < 60; i++) e.move(Math.round(i * i * 0.6), Math.round(i * i * 0.4));
+    },
+    "keyboard-driven pointer": (e) => {
+      for (let i = 0; i < 40; i++) e.move(i * 10, 100);
+      for (let i = 0; i < 40; i++) e.move(400 + i * 10, 100 + i * 10);
+    },
+    "barcode scanner": (e) => e.type("0123456789", 1),
+    "human typing": (e) => e.type("username", 80),
+    "coarse clock": (e) => {
+      for (const [x, y] of [[10, 10], [200, 50]]) {
+        e.move(x, y);
+        e.click(x, y);
+      }
+      e.type("username", 0);
+    },
+    touch: (e) => {
+      for (const [x, y] of [[10, 10], [200, 50], [400, 300], [100, 500], [300, 100]]) e.click(x, y, { pointerType: "touch" });
+    },
+    "events made by the page": (e) => {
+      for (const [x, y] of [[10, 10], [200, 50], [400, 300], [100, 500], [300, 100]]) e.click(x, y, { isTrusted: false });
+    },
+  };
+  for (const [name, act] of Object.entries(cases)) {
+    const env = inputEnv();
+    await runInEnv(source, env);
+    act(env);
+    assert.deepEqual(await env.settled(), [], name);
+  }
+});
+
+test("collector.js reports the STUN address only when a STUN server is configured", async () => {
+  const servers = [];
+  class MockPeer {
+    constructor(config) {
+      servers.push(config.iceServers[0].urls);
+    }
+    createDataChannel() {}
+    async createOffer() {
+      return {};
+    }
+    async setLocalDescription() {
+      this.onicecandidate({ candidate: { type: "host", address: "abc.local" } });
+      this.onicecandidate({ candidate: { type: "srflx", address: "198.51.100.7" } });
+      this.onicecandidate({ candidate: null });
+    }
+    close() {}
+  }
+  const webrtc = (env) => env.posts.filter((p) => p.body.type === "webrtc").map((p) => p.body.data);
+  const globals = { RTCPeerConnection: MockPeer };
+
+  assert.deepEqual(webrtc(await runCollector(source, { globals })), []);
+  assert.deepEqual(webrtc(await runCollector(source.replace("__OTV_STUN_SERVER__", ""), { globals })), []);
+  assert.equal(servers.length, 0);
+
+  const configured = await runCollector(source.replace("__OTV_STUN_SERVER__", "example.com:3478"), { globals });
+  assert.deepEqual(webrtc(configured), [{ address: "198.51.100.7" }]);
+  assert.deepEqual(servers, ["stun:example.com:3478"]);
 });

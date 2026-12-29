@@ -36,6 +36,9 @@ const (
 	SignalChromeInconsistent = "chrome_inconsistent"
 	SignalGPUOSMismatch      = "gpu_os_mismatch"
 	SignalIdentityDrift      = "identity_drift"
+	SignalEngineMismatch     = "engine_mismatch"
+	SignalRoboticInput       = "robotic_input"
+	SignalWebRTCMismatch     = "webrtc_mismatch"
 )
 
 // Shared network classification reasons.
@@ -312,4 +315,6 @@ var AllowedClientSignals = map[string]bool{
 	SignalWebDriver:          true,
 	SignalChromeInconsistent: true,
 	SignalGPUOSMismatch:      true,
+	SignalEngineMismatch:     true,
+	SignalRoboticInput:       true,
 }

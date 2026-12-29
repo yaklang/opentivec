@@ -187,7 +187,7 @@ func Extract128(in Input) EVec128 {
 		switch sig {
 		case "canvas_noise":
 			out[DimAntiFPCanvasNoise] = 1
-		case "env_mismatch":
+		case "env_mismatch", "engine_mismatch":
 			out[DimAntiFPEnvMismatch] = 1
 		case "worker_mismatch":
 			out[DimAntiFPWorkerMismatch] = 1
@@ -195,7 +195,7 @@ func Extract128(in Input) EVec128 {
 			out[DimAntiFPProtoTamper] = 1
 		case "fingerprint_churn":
 			out[DimAntiFPFingerprintChurn] = 1
-		case "webdriver":
+		case "webdriver", "robotic_input":
 			out[DimAntiFPWebDriver] = 1
 		case "chrome_inconsistent":
 			out[DimAntiFPChromeInconsistent] = 1
@@ -560,7 +560,7 @@ func accumulateHeaderHash(acc *[16]int32, name string) {
 func fillBrowserCoverage(out *EVec128, feats fingerprint.Features) {
 	var present, stablePresent int
 	for code, w := range fingerprint.Weights {
-		if feats[code] != "" {
+		if feats[code] != "" && !fingerprint.Optional[code] {
 			present++
 			if w >= fingerprint.StableWeight {
 				stablePresent++
@@ -604,10 +604,10 @@ func fillBrowserCoverage(out *EVec128, feats fingerprint.Features) {
 }
 
 func fillFPPatternWH(out *EVec128, feats fingerprint.Features) {
-	// 8 semantic feature buckets covering all 24 default browser features.
+	// 8 semantic feature buckets covering the 24 default browser features that are not optional.
 	var bins [8]float32
 	for code, val := range feats {
-		if val == "" {
+		if val == "" || fingerprint.Optional[code] {
 			continue
 		}
 		w := float32(fingerprint.Weights[code])
@@ -641,7 +641,7 @@ func fillFPPatternWH(out *EVec128, feats fingerprint.Features) {
 func fillBrowserFPSketch(out *EVec128, feats fingerprint.Features) {
 	dst := out[DimBrowserFPSketch0 : DimBrowserFPSketch23+1]
 	for code, digest := range feats {
-		if digest == "" {
+		if digest == "" || fingerprint.Optional[code] {
 			continue
 		}
 		w := float32(fingerprint.Weights[code])

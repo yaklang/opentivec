@@ -15,6 +15,20 @@ The `collect` package SHALL provide pure functions to extract normalized server-
 - **WHEN** `ParseReport` processes a valid JSON `finger` or `abnormal` report using a `fingerprint.Profile` and scope string
 - **THEN** it returns structured scoped `Features` with `RestoreToken` or a validated signal name and detail map without accessing storage
 
+#### Scenario: WebRTC report carries only an address
+
+- **WHEN** `ParseReport` processes a JSON `webrtc` report
+- **THEN** it returns the normalized IP address, or HTTP 400 when the value is not a plain IP address, and leaves the comparison with the client IP to `Engine.ReportWebRTCAddress`
+
+### Requirement: Features that many genuine browsers lack do not count against a visitor
+
+`fingerprint.Optional` features SHALL take part in fingerprint comparison, but SHALL NOT affect the missing-feature rate or `EVec128`.
+
+#### Scenario: Browser without WebGPU and User-Agent Client Hints
+
+- **WHEN** a browser reports every default feature except `wg` and `sv`
+- **THEN** its missing-feature rate is 0 and its `EVec128` equals the one extracted with both features present
+
 ### Requirement: Entity vector extraction operates on pure observation structs without HTTP requests
 
 The `vec` package SHALL extract `EVec64` and `EVec128` vectors from pure-data `collect` observation structs and entity state fields without requiring a `*http.Request` instance, preserving bit-exact Matryoshka prefix identity (`Extract128(in).To64() == Extract64(in)`).

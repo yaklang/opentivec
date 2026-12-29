@@ -39,6 +39,8 @@ var trustVetoSignals = map[string]TrustSignalKind{
 	"chrome_inconsistent": TrustSignalContradiction,
 	"gpu_os_mismatch":     TrustSignalContradiction,
 	"bot_cadence":         TrustSignalContradiction,
+	"engine_mismatch":     TrustSignalContradiction,
+	"robotic_input":       TrustSignalContradiction,
 }
 
 var defaultSensitiveTokens = map[string]bool{
