@@ -71,6 +71,7 @@ type feature struct {
 	Previous struct {
 		Value  string `json:"value"`
 		Digest string `json:"digest"`
+		Hidden bool   `json:"hidden"` // it differs and may be somebody else's
 	} `json:"previous"`
 }
 
@@ -202,7 +203,7 @@ func connectionSection(v visit, mismatch bool) section {
 		{Label: "STUN 出口", Value: stun, Mono: len(v.stun) > 0},
 	}, Note: note}}
 
-	syn := row{Label: "TCP 握手特征", Value: "当前系统不保存 SYN 包，没有数据"}
+	syn := row{Label: "TCP 握手特征", Value: "没有数据：系统不保存 SYN 包，或连接被网关接走了"}
 	note = ""
 	if t := v.obs.TCP; t != nil {
 		syn.Mono = true
@@ -475,6 +476,8 @@ func closest(v visit, past []visit) *match {
 	return best
 }
 
+// features lists every feature next to the earlier visit in compared. That visit may be somebody
+// else's with the same kind of machine, so what differs is shown for the visitor's own identity only.
 func features(v visit, compared *visit) []feature {
 	out := make([]feature, len(featureNames))
 	for i, f := range featureNames {
@@ -486,10 +489,12 @@ func features(v visit, compared *visit) []feature {
 		if compared == nil || digest == "" || len(compared.features) == 0 {
 			continue
 		}
-		out[i].Previous.Value, out[i].Previous.Digest = compared.values[f.code], compared.features[f.code]
 		out[i].State = "changed"
-		if out[i].Previous.Digest == digest {
+		if compared.features[f.code] == digest {
 			out[i].State = "same"
+		}
+		if out[i].Previous.Hidden = out[i].State == "changed" && compared.device != v.device; !out[i].Previous.Hidden {
+			out[i].Previous.Value, out[i].Previous.Digest = compared.values[f.code], compared.features[f.code]
 		}
 	}
 	return out

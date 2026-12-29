@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const visit = document.currentScript.dataset.visit;
+  const { visit, direct } = document.currentScript.dataset;
   const RECORD_SECONDS = 10;
   const $ = (id) => document.getElementById(id);
   const attempt = async (fn, fallback) => {
@@ -52,6 +52,8 @@
       attempt(() => navigator.userAgentData.getHighEntropyValues(["platformVersion", "architecture", "bitness", "model"]), {}),
       attempt(media, [0, 0, 0]),
       attempt(ping, 0),
+      // A gateway hides the TCP handshake, so make one connection around it. The port may be blocked.
+      attempt(() => direct && within(1500, fetch(`https://${direct}/connection/${visit}`, { method: "POST", mode: "no-cors" }))),
     ]);
     return {
       system: Object.fromEntries(["platform", "platformVersion", "architecture", "bitness", "model"].map((k) => [k, system[k] || ""])),
@@ -220,7 +222,7 @@
     }
     if (f.code === "au" && source) out.prepend(renderWave(source));
     if (f.note) out.append(el("div", "note", f.note));
-    if (f.state === "changed") out.append(el("div", "was", `上次：${clip(f.previous.value || "没有读到", 200)}`));
+    if (f.state === "changed") out.append(el("div", "was", f.previous.hidden ? "和那位旧访客不同" : `上次：${clip(f.previous.value || "没有读到", 200)}`));
     return out;
   }
 

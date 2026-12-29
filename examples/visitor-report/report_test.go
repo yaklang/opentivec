@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,14 @@ func TestReportMatchesEarlierVisits(t *testing.T) {
 	r = buildReport(v, []visit{{at: now, device: "new", features: all("bbbbbbbbbbbbbbbb"), values: map[string]string{"hc": "4"}}})
 	if f := r.Features[4]; f.Code != "hc" || f.Value != "8" || f.Previous.Value != "4" || f.State != "changed" {
 		t.Errorf("changed feature = %+v", f)
+	}
+	// Somebody else's machine of the same kind: say that a value differs, not what it was.
+	similar := all("aaaaaaaaaaaaaaaa")
+	similar["tz"] = "bbbbbbbbbbbbbbbb"
+	r = buildReport(v, []visit{{at: now, device: "old", features: similar, values: map[string]string{"tz": "Asia/Secret"}}})
+	i := slices.IndexFunc(r.Features, func(f feature) bool { return f.Code == "tz" })
+	if f := r.Features[i]; f.State != "changed" || !f.Previous.Hidden || f.Previous.Value != "" || f.Previous.Digest != "" {
+		t.Errorf("another visitor's feature = %+v", f)
 	}
 	if len(r.Vector) != 128 || len(r.Scores) != 7 {
 		t.Errorf("%d dimensions and %d classes", len(r.Vector), len(r.Scores))

@@ -1,28 +1,33 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/yaklang/opentivec/collect"
+	"golang.org/x/crypto/acme"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
 
 // connFacts is what one client connection revealed below HTTP.
 type connFacts struct {
-	tcp *net.TCPConn
+	tcp *net.TCPConn     // nil behind a gateway, whose connection says nothing about the client
 	syn *collect.TCPMeta // nil when the platform does not keep SYN packets
 
 	mu          sync.Mutex
@@ -51,26 +56,87 @@ func factsFrom(ctx context.Context) *connFacts {
 
 type tracedConn struct {
 	net.Conn
-	facts *connFacts
+	facts  *connFacts
+	client func() (net.Addr, error) // reads the gateway's PROXY header once; nil for direct connections
 }
 
-type tracedListener struct{ net.Listener }
+func (c *tracedConn) Read(p []byte) (int, error) {
+	if c.client != nil {
+		if _, err := c.client(); err != nil {
+			return 0, err
+		}
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *tracedConn) RemoteAddr() net.Addr {
+	if c.client != nil {
+		if addr, err := c.client(); err == nil {
+			return addr
+		}
+	}
+	return c.Conn.RemoteAddr()
+}
+
+// tracedListener collects connFacts. With a gateway it accepts connections from that address only,
+// each starting with a PROXY protocol v1 header.
+type tracedListener struct {
+	net.Listener
+	gateway netip.Addr
+}
 
 func (l tracedListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		tcp, _ := conn.(*net.TCPConn)
+		if !l.gateway.IsValid() {
+			return &tracedConn{Conn: conn, facts: &connFacts{tcp: tcp, syn: savedSYN(tcp)}}, nil
+		}
+		if peer, err := netip.ParseAddrPort(conn.RemoteAddr().String()); err != nil || peer.Addr().Unmap() != l.gateway {
+			conn.Close()
+			continue
+		}
+		return &tracedConn{Conn: conn, facts: &connFacts{}, client: sync.OnceValues(func() (net.Addr, error) { return readProxyHeader(conn) })}, nil
+	}
+}
+
+// readProxyHeader reads "PROXY TCP4 client server clientPort serverPort" and nothing after it.
+func readProxyHeader(conn net.Conn) (net.Addr, error) {
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	defer conn.SetReadDeadline(time.Time{})
+	line := make([]byte, 0, 107) // the longest header
+	for !bytes.HasSuffix(line, []byte("\r\n")) {
+		if len(line) == cap(line) {
+			return nil, errors.New("PROXY header too long")
+		}
+		if _, err := io.ReadFull(conn, line[len(line):len(line)+1]); err != nil {
+			return nil, err
+		}
+		line = line[:len(line)+1]
+	}
+	fields := strings.Fields(string(line))
+	if len(fields) != 6 || fields[0] != "PROXY" || fields[1] != "TCP4" && fields[1] != "TCP6" {
+		return nil, fmt.Errorf("unexpected PROXY header %q", line)
+	}
+	client, err := netip.ParseAddrPort(net.JoinHostPort(fields[2], fields[4]))
 	if err != nil {
 		return nil, err
 	}
-	tcp, _ := conn.(*net.TCPConn)
-	return &tracedConn{conn, &connFacts{tcp: tcp, syn: savedSYN(tcp)}}, nil
+	return net.TCPAddrFromAddrPort(client), nil
 }
 
 // serve runs handler over TLS on ln and attaches connFacts to every request context.
-func serve(ln net.Listener, cert tls.Certificate, handler http.Handler) error {
+func serve(ln tracedListener, certificate func(*tls.ClientHelloInfo) (*tls.Certificate, error), handler http.Handler) error {
 	h2 := &http2.Server{}
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			return context.WithValue(ctx, factsKey{}, c.(*tls.Conn).NetConn().(*tracedConn).facts)
 		},
@@ -81,9 +147,9 @@ func serve(ln net.Listener, cert tls.Certificate, handler http.Handler) error {
 			},
 		},
 	}
-	return srv.Serve(tls.NewListener(tracedListener{ln}, &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{"h2", "http/1.1"},
+	return srv.Serve(tls.NewListener(ln, &tls.Config{
+		GetCertificate: certificate,
+		NextProtos:     []string{"h2", "http/1.1", acme.ALPNProto},
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			facts := hello.Conn.(*tracedConn).facts
 			facts.mu.Lock()

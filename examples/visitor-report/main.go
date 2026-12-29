@@ -18,6 +18,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -30,6 +31,7 @@ import (
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/infer"
 	"github.com/yaklang/opentivec/store/memory"
+	"golang.org/x/crypto/acme/autocert"
 )
 
 //go:embed page
@@ -62,6 +64,7 @@ type visit struct {
 
 type server struct {
 	engine *opentivec.Engine
+	direct string // "host:port" that visitors reach without the gateway, or ""
 	geo    func(ip string) string
 	html   string
 
@@ -70,7 +73,11 @@ type server struct {
 }
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:18443", "HTTPS address; STUN uses the same UDP port")
+	addr := flag.String("addr", "127.0.0.1:18443", "HTTPS address; STUN uses the same UDP port unless -direct is set")
+	domain := flag.String("domain", "", "public domain; gets a Let's Encrypt certificate for it, which needs port 443 of the domain to lead to -addr")
+	certs := flag.String("certs", "certs", "directory for the certificates of -domain")
+	gateway := flag.String("gateway", "", "IP address of a TCP gateway in front of -addr that sends PROXY protocol v1; other clients are refused")
+	direct := flag.String("direct", "", "address that visitors of -domain reach without the gateway, for STUN and TCP handshakes")
 	geoPath := flag.String("geo", "", "optional IP2Location BIN database for IP locations")
 	flag.Parse()
 
@@ -82,22 +89,50 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ln, err := listen(*addr)
-	if err != nil {
+	ln := tracedListener{}
+	if *gateway != "" {
+		if ln.gateway, err = netip.ParseAddr(*gateway); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if ln.Listener, err = listen(*addr); err != nil {
 		log.Fatal(err)
 	}
-	if pc, err := net.ListenPacket("udp", *addr); err != nil {
+
+	var certificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	if *domain != "" {
+		m := &autocert.Manager{Prompt: autocert.AcceptTOS, HostPolicy: autocert.HostWhitelist(*domain), Cache: autocert.DirCache(*certs)}
+		certificate = m.GetCertificate
+		log.Printf("open https://%s", *domain)
+	} else {
+		host, _, _ := net.SplitHostPort(*addr)
+		cert, err := selfSigned(host)
+		if err != nil {
+			log.Fatal(err)
+		}
+		certificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil }
+		log.Printf("open https://%s (self-signed certificate)", *addr)
+	}
+
+	stunAddr := *addr
+	if *direct != "" {
+		_, port, err := net.SplitHostPort(*direct)
+		if err != nil || *domain == "" {
+			log.Fatalf("-direct needs host:port and -domain: %v", err)
+		}
+		directLn, err := listen(*direct)
+		if err != nil {
+			log.Fatal(err)
+		}
+		s.direct, stunAddr = net.JoinHostPort(*domain, port), *direct
+		go func() { log.Fatal(serve(tracedListener{Listener: directLn}, certificate, s.directRoutes())) }()
+	}
+	if pc, err := net.ListenPacket("udp", stunAddr); err != nil {
 		log.Printf("STUN disabled: %v", err)
 	} else {
 		go func() { log.Printf("STUN stopped: %v", collect.ServeSTUN(pc)) }()
 	}
-	host, _, _ := net.SplitHostPort(*addr)
-	cert, err := selfSigned(host)
-	if err != nil {
-		log.Fatal(err)
-	}
-	log.Printf("open https://%s (self-signed certificate)", *addr)
-	log.Fatal(serve(ln, cert, s.routes()))
+	log.Fatal(serve(ln, certificate, s.routes()))
 }
 
 func newServer(secret string, geo func(string) string) (*server, error) {
@@ -142,16 +177,41 @@ func (s *server) routes() http.Handler {
 		http.SetCookie(w, &http.Cookie{Name: opentivec.DefaultDeviceCookieName, Path: "/", MaxAge: -1, Secure: true, HttpOnly: true})
 		w.WriteHeader(http.StatusNoContent)
 	})
+	connect := "'self'"
+	if s.direct != "" {
+		connect += " https://" + s.direct
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Cache-Control", "no-store")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Content-Security-Policy", "default-src 'self'; img-src data:; worker-src blob:; base-uri 'none'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'self'; connect-src "+connect+"; img-src data:; worker-src blob:; base-uri 'none'; frame-ancestors 'none'")
 		// Ask Chromium for the details that its User-Agent no longer carries.
 		h.Set("Accept-CH", "Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch, Sec-CH-UA-Model")
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// directRoutes serves connections that bypass the gateway. They carry the visitor's own TCP handshake.
+func (s *server) directRoutes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /connection/{visit}", func(w http.ResponseWriter, r *http.Request) {
+		v := s.find(r.PathValue("visit"))
+		if v == nil {
+			http.NotFound(w, r)
+			return
+		}
+		facts := factsFrom(r.Context())
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		s.mu.Lock()
+		if host == v.ip { // otherwise it took another route than the page
+			v.obs.TCP, v.rtt = facts.syn, facts.rtt()
+		}
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	return mux
 }
 
 func asset(name, contentType string) http.HandlerFunc {
@@ -190,7 +250,7 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = strings.NewReplacer("{{visit}}", v.id, "{{host}}", html.EscapeString(r.Host)).WriteString(w, s.html)
+	_, _ = strings.NewReplacer("{{visit}}", v.id, "{{direct}}", s.direct, "{{stun}}", html.EscapeString(cmp.Or(s.direct, r.Host))).WriteString(w, s.html)
 }
 
 func (s *server) find(id string) *visit {
