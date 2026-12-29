@@ -300,6 +300,11 @@ func (s *Store) deviceFlaggedNetsKey(owner, deviceDigest string) string {
 	return s.prefix + "dev:fnets:" + s.tag(owner+":"+deviceDigest)
 }
 
+// deviceFlaggedLiftKey changes whenever a lift removes the device from the flagged indexes.
+func (s *Store) deviceFlaggedLiftKey(owner, deviceDigest string) string {
+	return s.prefix + "dev:flift:" + s.tag(owner+":"+deviceDigest)
+}
+
 func (s *Store) devNetKey(owner, deviceDigest string) string {
 	return s.prefix + "dev:lastnet:" + s.tag(owner+":"+deviceDigest)
 }
@@ -352,7 +357,7 @@ func (s *Store) PutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.I
 		entity, target, err := s.tryPutBan(ctx, ban, ids, now, joined)
 		if !errors.Is(err, goredis.TxFailedErr) {
 			if err == nil && entity != "" {
-				s.indexFlaggedDeviceNetworks(ctx, opentivec.Owner(ban.Host, ban.Tenant), ids, now)
+				s.indexFlaggedDeviceNetworks(ctx, opentivec.Owner(ban.Host, ban.Tenant), opentivec.Owner(ban.Host, ""), ids, now)
 			}
 			return entity, err
 		}
@@ -1666,7 +1671,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 		return ids, err
 	}
 	if !s.clusterHashTags {
-		s.removeFlaggedDeviceNetworks(ctx, owners, opentivec.Owner(fields["host"], ""), ids, released)
+		s.removeFlaggedDeviceNetworks(ctx, owners, opentivec.Owner(fields["host"], ""), ids, released, now)
 		return ids, nil
 	}
 
@@ -1687,7 +1692,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	if _, err = pipe.Exec(ctx); err != nil {
 		return nil, err
 	}
-	s.removeFlaggedDeviceNetworks(ctx, owners, opentivec.Owner(fields["host"], ""), ids, released)
+	s.removeFlaggedDeviceNetworks(ctx, owners, opentivec.Owner(fields["host"], ""), ids, released, now)
 	return nil, s.client.Del(ctx, s.liftKey(entityID)).Err()
 }
 
@@ -2032,14 +2037,14 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 		observedMs, encodeDeviceNetwork(network, now), networkTTL.Milliseconds()).Err(); err != nil {
 		return 0, false, err
 	}
-	pipe := s.client.Pipeline()
-	histExists := pipe.Exists(ctx, s.historyKey(owner, devID))
-	ptrExists := pipe.Exists(ctx, s.idKey(owner, devID))
-	if _, err := pipe.Exec(ctx); err != nil {
+	flaggedKeys := []string{s.historyKey(owner, devID), s.idKey(owner, devID)}
+	flagged, err := s.anyExists(ctx, flaggedKeys)
+	if err != nil {
 		return 0, false, err
 	}
-	if histExists.Val() > 0 || ptrExists.Val() > 0 {
-		if err := s.recordFlaggedNetwork(ctx, owner, network, deviceDigest, observedMs, now); err != nil {
+	if flagged {
+		networks := []goredis.Z{{Score: float64(observedMs), Member: network}}
+		if err := s.recordFlaggedNetworks(ctx, owner, deviceDigest, flaggedKeys, networks, now); err != nil {
 			return 0, false, err
 		}
 	}
@@ -2124,7 +2129,65 @@ func (s *Store) recordFlaggedNetwork(ctx context.Context, owner, network, device
 	return s.recordNetworkIndex(ctx, s.flaggedNetKey(owner, network), deviceDigest, observedMs, maxPerNetwork, now)
 }
 
-func (s *Store) indexFlaggedDeviceNetworks(ctx context.Context, owner string, ids []opentivec.Identifier, now time.Time) {
+func (s *Store) anyExists(ctx context.Context, keys []string) (bool, error) {
+	pipe := s.client.Pipeline()
+	found := make([]*goredis.IntCmd, len(keys))
+	for i, key := range keys {
+		found[i] = pipe.Exists(ctx, key)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(found, func(n *goredis.IntCmd) bool { return n.Val() > 0 }), nil
+}
+
+// recordFlaggedNetworks adds the device to the flagged index of each network while any of
+// flaggedKeys exists. The indexes live in other Cluster slots than the ban, so a lift can run
+// between the check and the writes. It then changes the lift mark, and the writes are undone
+// and decided again.
+func (s *Store) recordFlaggedNetworks(ctx context.Context, owner, deviceDigest string, flaggedKeys []string, networks []goredis.Z, now time.Time) error {
+	readMark := func() (string, error) {
+		mark, err := s.client.Get(ctx, s.deviceFlaggedLiftKey(owner, deviceDigest)).Result()
+		if errors.Is(err, goredis.Nil) {
+			return "", nil
+		}
+		return mark, err
+	}
+	for {
+		// The mark is read first and on its own, since a Cluster pipeline has no order across slots.
+		mark, err := readMark()
+		if err != nil {
+			return err
+		}
+		flagged, err := s.anyExists(ctx, flaggedKeys)
+		if err != nil || !flagged {
+			return err
+		}
+		for _, z := range networks {
+			if err := s.recordFlaggedNetwork(ctx, owner, z.Member.(string), deviceDigest, int64(z.Score), now); err != nil {
+				return err
+			}
+		}
+		current, err := readMark()
+		if err != nil || current == mark {
+			return err
+		}
+		pipe := s.client.Pipeline()
+		s.queueFlaggedRemoval(ctx, pipe, owner, deviceDigest, networks)
+		if _, err := pipe.Exec(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Store) queueFlaggedRemoval(ctx context.Context, pipe goredis.Pipeliner, owner, deviceDigest string, networks []goredis.Z) {
+	for _, z := range networks {
+		pipe.ZRem(ctx, s.flaggedNetKey(owner, z.Member.(string)), deviceDigest)
+		pipe.ZRem(ctx, s.deviceFlaggedNetsKey(owner, deviceDigest), z.Member)
+	}
+}
+
+func (s *Store) indexFlaggedDeviceNetworks(ctx context.Context, owner, site string, ids []opentivec.Identifier, now time.Time) {
 	var devices []string
 	seen := make(map[string]bool)
 	for _, id := range ids {
@@ -2154,13 +2217,16 @@ func (s *Store) indexFlaggedDeviceNetworks(ctx context.Context, owner string, id
 		if !ok {
 			continue
 		}
-		_ = s.recordFlaggedNetwork(ctx, owner, network, devices[i], observedMs, now)
+		id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: devices[i]}
+		flaggedKeys := []string{s.historyKey(owner, id), s.idKey(owner, id), s.idKey(site, id)}
+		networks := []goredis.Z{{Score: float64(observedMs), Member: network}}
+		_ = s.recordFlaggedNetworks(ctx, owner, devices[i], flaggedKeys, networks, now)
 	}
 }
 
 // removeFlaggedDeviceNetworks drops lifted devices from every flagged network index they were
 // written to, unless a ban in another scope of the site still covers them.
-func (s *Store) removeFlaggedDeviceNetworks(ctx context.Context, owners banOwners, site string, ids []opentivec.Identifier, released []*goredis.Cmd) {
+func (s *Store) removeFlaggedDeviceNetworks(ctx context.Context, owners banOwners, site string, ids []opentivec.Identifier, released []*goredis.Cmd, now time.Time) {
 	type target struct {
 		owner  string
 		digest string
@@ -2182,31 +2248,34 @@ func (s *Store) removeFlaggedDeviceNetworks(ctx context.Context, owners banOwner
 	if len(targets) == 0 {
 		return
 	}
-	pipe := s.client.Pipeline()
-	flagged := make([][]*goredis.IntCmd, len(targets))
-	networks := make([]*goredis.StringSliceCmd, len(targets))
-	for i, t := range targets {
+	for _, t := range targets {
 		id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: t.digest}
-		for _, key := range []string{s.historyKey(t.owner, id), s.idKey(t.owner, id), s.idKey(site, id)} {
-			flagged[i] = append(flagged[i], pipe.Exists(ctx, key))
-		}
-		networks[i] = pipe.ZRange(ctx, s.deviceFlaggedNetsKey(t.owner, t.digest), 0, -1)
-	}
-	if _, err := pipe.Exec(ctx); err != nil {
-		return
-	}
-	pipe = s.client.Pipeline()
-	for i, t := range targets {
-		if slices.ContainsFunc(flagged[i], func(n *goredis.IntCmd) bool { return n.Val() > 0 }) {
+		flaggedKeys := []string{s.historyKey(t.owner, id), s.idKey(t.owner, id), s.idKey(site, id)}
+		if flagged, err := s.anyExists(ctx, flaggedKeys); err != nil {
+			return
+		} else if flagged {
 			continue
 		}
-		for _, network := range networks[i].Val() {
-			pipe.ZRem(ctx, s.flaggedNetKey(t.owner, network), t.digest)
-			pipe.ZRem(ctx, s.deviceFlaggedNetsKey(t.owner, t.digest), network)
+		// Reports that miss the mark have already listed their network, so the read finds it.
+		pipe := s.client.Pipeline()
+		pipe.Set(ctx, s.deviceFlaggedLiftKey(t.owner, t.digest), newID(), releaseTTL)
+		listed := pipe.ZRangeWithScores(ctx, s.deviceFlaggedNetsKey(t.owner, t.digest), 0, -1)
+		if _, err := pipe.Exec(ctx); err != nil {
+			return
 		}
-	}
-	if pipe.Len() > 0 {
-		_, _ = pipe.Exec(ctx)
+		networks := listed.Val()
+		if len(networks) == 0 {
+			continue
+		}
+		pipe = s.client.Pipeline()
+		s.queueFlaggedRemoval(ctx, pipe, t.owner, t.digest, networks)
+		if _, err := pipe.Exec(ctx); err != nil {
+			return
+		}
+		// A new ban can have indexed the device before the removal.
+		if err := s.recordFlaggedNetworks(ctx, t.owner, t.digest, flaggedKeys, networks, now); err != nil {
+			return
+		}
 	}
 }
 

@@ -4428,3 +4428,143 @@ func TestLiftEntityClearsAllFlaggedNetworks(t *testing.T) {
 		}
 	}
 }
+
+// beforeCommand runs action before the client's n-th command or pipeline, counting from zero.
+type beforeCommand struct {
+	n, seen int
+	action  func()
+}
+
+func (h *beforeCommand) step() {
+	h.seen++
+	if h.seen == h.n+1 {
+		h.action()
+	}
+}
+
+func (h *beforeCommand) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+func (h *beforeCommand) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		h.step()
+		return next(ctx, cmd)
+	}
+}
+func (h *beforeCommand) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		h.step()
+		return next(ctx, cmds)
+	}
+}
+
+// Whichever command of one operation the other runs before, a device stays a candidate on its
+// networks exactly while it is flagged.
+func TestFlaggedNetworksFollowInterleavedLift(t *testing.T) {
+	const (
+		host    = "example.com"
+		tenant  = "acme"
+		network = "192.0.2.0/24"
+	)
+	ctx := t.Context()
+	owner := opentivec.Owner(host, tenant)
+	feats := makeFeatures("shared-device")
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dig-banned", TTLMs: time.Hour.Milliseconds()}
+	siteBan := opentivec.Ban{Host: host, Tenant: tenant}
+	tenantBan := opentivec.Ban{Host: host, Tenant: tenant, TenantScope: true}
+
+	type operation func(s *redis.Store, now time.Time) error
+	report := func(s *redis.Store, now time.Time) error {
+		_, err := s.StoreFingerprint(ctx, owner, dev.Digest, "id-banned", "tok", feats, network, nil, now)
+		return err
+	}
+	put := func(ban opentivec.Ban) operation {
+		return func(s *redis.Store, now time.Time) error {
+			_, err := s.PutBan(ctx, ban, []opentivec.Identifier{dev}, now)
+			return err
+		}
+	}
+	lift := func(ban opentivec.Ban) operation {
+		return func(s *redis.Store, now time.Time) error {
+			bans, err := s.ListBans(ctx, ban.Scope(), now)
+			for _, b := range bans {
+				err = errors.Join(err, s.LiftEntity(ctx, ban.Scope(), b.ID, now))
+			}
+			return err
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		setup        []operation
+		outer, inner operation
+	}{
+		{"lift_during_report", []operation{put(siteBan)}, report, lift(siteBan)},
+		{"lift_during_report_after_earlier_report", []operation{put(siteBan), report}, report, lift(siteBan)},
+		{"covered_lift_during_report", []operation{put(siteBan), put(tenantBan), report}, report, lift(tenantBan)},
+		{"report_during_lift", []operation{put(siteBan), report}, lift(siteBan), report},
+		{"lift_during_ban", []operation{report}, put(siteBan), lift(siteBan)},
+		{"other_lift_during_ban", []operation{report, put(siteBan)}, put(tenantBan), lift(siteBan)},
+		{"ban_during_other_lift", []operation{report, put(siteBan)}, lift(siteBan), put(tenantBan)},
+		{"both_lifts", []operation{report, put(siteBan), put(tenantBan)}, lift(siteBan), lift(tenantBan)},
+	} {
+		for _, tagged := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cluster_tags=%t", tc.name, tagged), func(t *testing.T) {
+				opts := []redis.Option{redis.WithClusterHashTags(tagged), redis.WithTimeout(10 * time.Second)}
+				_, mr := newTestStore(t)
+				client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+				t.Cleanup(func() { _ = client.Close() })
+				s := redis.New(client, opts...)
+				for n := 0; ; n++ {
+					if err := client.FlushDB(ctx).Err(); err != nil {
+						t.Fatal(err)
+					}
+					now := time.Now()
+					run := func(s *redis.Store, op operation) {
+						t.Helper()
+						now = now.Add(time.Millisecond)
+						// A conflicting update may be rejected, but must leave the index consistent.
+						if err := op(s, now); err != nil && !errors.Is(err, goredis.TxFailedErr) {
+							t.Fatalf("command %d: %v", n, err)
+						}
+					}
+					for _, op := range tc.setup {
+						run(s, op)
+					}
+					hook := &beforeCommand{n: n, action: func() { run(s, tc.inner) }}
+					hooked := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+					hooked.AddHook(hook)
+					run(redis.New(hooked, opts...), tc.outer)
+					_ = hooked.Close()
+					if hook.seen <= n {
+						if n == 0 {
+							t.Fatal("no command was intercepted")
+						}
+						return
+					}
+
+					// Leave the regular index to the unbanned device alone.
+					regular, err := client.Keys(ctx, "*dev:net:*").Result()
+					if err != nil || len(regular) != 1 {
+						t.Fatalf("regular indexes = %v, err=%v", regular, err)
+					}
+					if err := client.Del(ctx, regular...).Err(); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := s.StoreFingerprint(ctx, owner, "dig-plain", "id-plain", "tok", feats, network, nil, now); err != nil {
+						t.Fatal(err)
+					}
+					flagged, err := s.Flagged(ctx, host, tenant, dev, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					want := "id-plain"
+					if flagged {
+						want = "" // Both devices match, so recovery is ambiguous.
+					}
+					match, err := s.RecoverFingerprint(ctx, owner, feats, network, nil, nil, now)
+					if err != nil || match.ID != want {
+						t.Fatalf("command %d: flagged=%t match=%q err=%v, want %q", n, flagged, match.ID, err, want)
+					}
+				}
+			})
+		}
+	}
+}
