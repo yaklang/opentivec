@@ -91,7 +91,8 @@ type TrustAssessment struct {
 }
 
 // vetoSignals are anomaly signals that immediately zero out positive entity trust.
-// webrtc_mismatch is not one of them: split-tunnel VPNs of ordinary users cause it too.
+// webrtc_mismatch and tls_client_mismatch are not among them: split-tunnel VPNs and antivirus
+// software of ordinary users cause them too.
 var vetoSignals = map[string]bool{
 	SignalHeaderMismatch:     true,
 	SignalTLSMismatch:        true,

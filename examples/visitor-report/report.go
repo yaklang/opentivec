@@ -341,6 +341,7 @@ var signalTexts = map[string]finding{
 	opentivec.SignalGPUOSMismatch:      {Level: "高", Title: "显卡和系统对不上", Text: "显卡驱动类型不可能出现在它声称的系统上。"},
 	opentivec.SignalHeaderMismatch:     {Level: "高", Title: "请求头互相矛盾", Text: "User-Agent、Client Hints 和 Sec-Fetch 之间有冲突。"},
 	opentivec.SignalTLSMismatch:        {Level: "中", Title: "TLS 握手不像这个浏览器", Text: "TLS 版本过旧或缺少协议协商，也可能是企业代理解密后重新加密。"},
+	opentivec.SignalTLSClientMismatch:  {Level: "中", Title: "加密连接不是这个浏览器建立的", Text: "常见原因是杀毒软件或公司网关解密了网页流量，它能看到你访问的内容；也可能是别的程序冒充浏览器。不影响信任分。"},
 	opentivec.SignalFingerprintChurn:   {Level: "中", Title: "指纹一天内变了好几次", Text: "同一个设备编号的指纹反复大幅变化。"},
 	opentivec.SignalIdentityDrift:      {Level: "中", Title: "同一编号换了客户端", Text: "设备编号没变，浏览器或协议特征却跳变了。"},
 	opentivec.SignalBotCadence:         {Level: "中", Title: "请求节奏像机器", Text: "请求间隔过于均匀。"},
@@ -606,7 +607,7 @@ func addressKind(ip string) string {
 	case opentivec.IsCGNAT(ip):
 		return "运营商共享地址"
 	}
-	return "公网，未加载地理库"
+	return "公网"
 }
 
 func osName(ua collect.UATraits) string {

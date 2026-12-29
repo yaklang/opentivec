@@ -996,6 +996,14 @@ func (e *Engine) evaluateSignals(ctx context.Context, r *http.Request, owner, te
 		if ja4 := e.ja4Resolver(r); ja4 != "" {
 			if mismatch, reason := CheckTLSConsistency(r, ja4); mismatch {
 				emit(SignalTLSMismatch, map[string]string{"reason": reason, "ja4": ja4})
+			} else {
+				var h2 string
+				if e.h2FingerprintResolver != nil {
+					h2 = e.h2FingerprintResolver(r)
+				}
+				if mismatch, reason := CheckTLSClient(r, ja4, h2); mismatch {
+					emit(SignalTLSClientMismatch, map[string]string{"reason": reason, "ja4": ja4})
+				}
 			}
 		}
 	}

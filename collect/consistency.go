@@ -102,6 +102,46 @@ func CheckTLSMetaConsistency(ua UATraits, ja4 string) (mismatch bool, reason str
 	return false, ""
 }
 
+// What desktop Chromium has sent in every release from chromiumTLSSince to chromiumTLSUntil: the
+// JA4 hash of its TLS cipher suites and its HTTP/2 connection window.
+const (
+	chromiumTLSSince = 93
+	chromiumTLSUntil = 159
+	chromiumCiphers  = "8daaf6152771"
+	chromiumWindow   = "|15663105|"
+)
+
+// CheckTLSClient reports whether the TLS client behind ja4 is not the desktop Chrome or Edge that ua
+// names. Either something between the browser and the server decrypts the connection, such as
+// antivirus software or a company proxy, or another program claims to be a browser. h2 is the
+// optional HTTP/2 fingerprint "SETTINGS|WINDOW_UPDATE|PRIORITY|pseudo-header order". Releases newer
+// than the known ones may have new cipher suites, so for them h2 has to differ as well.
+//
+// It skips phones, where apps send a browser's User-Agent through their own network stack, and
+// HTTP/3, which has cipher suites of its own.
+func CheckTLSClient(ua UATraits, ja4, h2 string) (mismatch bool, reason string) {
+	switch ua.BrowserFamily {
+	case "chrome", "headlesschrome", "edge":
+	default:
+		return false, ""
+	}
+	if ua.IsMobile || ua.OSiOS || ua.OSAndroid || ua.IsGoodBot || ua.BrowserMajor < chromiumTLSSince {
+		return false, ""
+	}
+	var buf [384]byte
+	if isDualCoreShellUALower(lowerASCII(buf[:0], ua.Raw)) {
+		return false, ""
+	}
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(ja4)), "_")
+	if len(parts) != 3 || len(parts[0]) != 10 || parts[0][0] != 't' || len(parts[1]) != 12 || parts[1] == chromiumCiphers {
+		return false, ""
+	}
+	if ua.BrowserMajor > chromiumTLSUntil && (h2 == "" || strings.Contains(h2, chromiumWindow)) {
+		return false, ""
+	}
+	return true, "cipher_suites_not_chromium"
+}
+
 func platformContradictsUATraits(platform string, ua UATraits) bool {
 	switch {
 	case equalFoldASCII(platform, "windows"):
