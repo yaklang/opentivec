@@ -128,8 +128,8 @@ The Redis store also shares the client stack baselines behind `identity_drift` u
 | **1** (Display / Window) | `sc`, `sa`, `cd`, `pr`, `tp`, `pt`, `lg`, `sq` | Screen size, available area, color depth, pixel ratio, touch points, pointer media queries, languages, storage quota |
 
 - **Same-machine match**: weighted similarity `>= 0.82`, at least `3` matching weight-3 features, and at least `10` common features.
-- **Optional features**: many genuine browsers lack `wg` and `sv` (`fingerprint.Optional`), so their absence does not raise the missing-feature rate, and `EVec128` leaves them out to keep saved classifiers valid. Starting WebGPU can take seconds, so the collector reports without it, asks once after the page's report, sends the fingerprint again with the answer and caches it in `localStorage` (`_otv_g`) for a week. It does neither when local copies are disabled.
-- **Upgrading from 24 features**: stored fingerprints stay comparable. An engine that loads a matcher trained on the 24-feature profile through `Config.Matcher` keeps that profile and ignores the new features. `UpdateMatcher` and learner checkpoints reject a matcher with a different base profile, so retrain it or set `Config.FingerprintProfile` to a profile without `wg` and `sv`.
+- **Optional features**: many genuine browsers lack `wg` and `sv` (`fingerprint.Optional`), so they do not affect the missing-feature rate, and `EVec128` leaves them out to keep saved classifiers valid. Do not reuse these two codes for custom probes. Starting WebGPU can take seconds, so a page sends the adapter that an earlier page cached in `localStorage` (`_otv_g`). After its reports, a page without a cached answer from the last week asks for a new one. The cache is removed when local copies are disabled.
+- **Upgrading from 24 features**: stored fingerprints stay comparable. An engine that loads a matcher trained on the 24-feature profile through `Config.Matcher` keeps that profile and ignores the new features. A learner checkpoint restores with its own profile unless `BaseProfile` says otherwise. `UpdateMatcher` rejects a matcher whose base profile differs from the engine's, so retrain it or set `Config.FingerprintProfile` to a profile without `wg` and `sv`.
 - **Network recovery scope**: `/24` IPv4 (or `/48` IPv6) fingerprint recovery only serves **banned** devices and requires a unique candidate within the 7-day window.
 - **Host-page isolation**: `collect/web/collector.js` wraps every probe and callback in `try/catch`, never mutates host globals or prototypes, and never inserts visible DOM nodes.
 - **Multi-layer advisory signals**: Combines client-side deep probes (`canvas_noise`, `env_mismatch`, `worker_mismatch`, `proto_tamper`, `webdriver`, `chrome_inconsistent`, `gpu_os_mismatch`, `engine_mismatch`, `robotic_input`) with server-side cross-layer checks (`header_mismatch`, `tls_mismatch`, `bot_cadence`, `fingerprint_churn`). Signals surface on `Decision.Signals` and `SignalHandler` without triggering automatic bans. Client-side probes arrive on their own `/otv/report` request, so the engine remembers them per device credential for 24 hours (with fingerprint churn and the stored fingerprint's missing-feature rate) when the Store implements `DeviceRiskStore`, as `store/memory` and `store/redis` do. Later decisions on that credential carry them into `Decision.Signals` and trust vetoes; `canvas_noise`, `env_mismatch`, `worker_mismatch` and `proto_tamper` also feed risk scoring, while `webdriver`, `chrome_inconsistent`, `gpu_os_mismatch`, `engine_mismatch`, `robotic_input` and `webrtc_mismatch` have no risk dimension.
@@ -184,7 +184,7 @@ engine, _ := opentivec.NewEngine(opentivec.Config{
 
 ### Automated input and proxied visitors
 
-`collector.js` watches mouse and keyboard events for input that hands do not produce: three clicks in a row at new places without moving there, straight movement at constant speed, or keys released within 2 ms combined with either. It reports `robotic_input` with these counts at most once per page. Positions and keys never leave the page, and touch input and events created by scripts are ignored. Voice control and other assistive tools can move the pointer the same way, so do not block on this signal alone.
+`collector.js` watches mouse and keyboard events for input that hands do not produce within a few seconds: three clicks at new places without moving there, or two stretches of straight movement in equal steps. Keys released within 2 ms add to one click and one stretch or two of either, but prove nothing alone, because barcode scanners type like that. It reports `robotic_input` with these counts at most once per page. Positions and keys never leave the page, and touch input and events created by scripts are ignored. Voice control, remote desktops and other tools that move the pointer for a person can look the same. The signal therefore only withholds trust, it does not change the visitor class, and you should not block on it alone.
 
 `webrtc_mismatch` needs a STUN server, because only UDP traffic shows the address that a web-only proxy hides. Run the built-in one and tell the handler its public address:
 
@@ -193,12 +193,12 @@ pc, err := net.ListenPacket("udp", ":3478")
 if err != nil {
 	log.Fatal(err)
 }
-go collect.ServeSTUN(pc)
+go func() { log.Printf("STUN stopped: %v", collect.ServeSTUN(pc)) }()
 
 otv.STUNServer = "example.com:3478"
 ```
 
-The engine compares networks (/24 for IPv4, /48 for IPv6), and only addresses of the same IP version. Split-tunnel VPNs and carriers with several egress networks cause a mismatch too, so this signal does not veto trust. It reveals the visitor's address behind such a proxy to you; check your privacy obligations before enabling it.
+The engine compares networks (/24 for IPv4, /48 for IPv6), and only public addresses of the same IP version that are not in `Config.SharedCIDRs`. Behind a reverse proxy or CDN, set `Config.ClientIPResolver`, or every visitor will seem to use a proxy. Set `STUNServer` before `Mount`. Split-tunnel VPNs and carriers with several egress networks cause a mismatch too, so this signal does not veto trust. The address comes from the browser, so treat it as a hint. It reveals the visitor's address behind such a proxy to you; check your privacy obligations before enabling it.
 
 To register custom browser probes before loading `/otv/collector.js`, assign sync or async functions to `window.__otv_probes` (each return value is SHA-256 hashed to 8 hex chars and isolated in `try/catch`):
 

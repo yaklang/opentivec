@@ -29,6 +29,11 @@ The `collect` package SHALL provide pure functions to extract normalized server-
 - **WHEN** a browser reports every default feature except `wg` and `sv`
 - **THEN** its missing-feature rate is 0 and its `EVec128` equals the one extracted with both features present
 
+#### Scenario: Only optional features
+
+- **WHEN** a browser reports nothing but `wg` or `sv`
+- **THEN** its missing-feature rate and `EVec128` equal those of a visitor without any features
+
 ### Requirement: Entity vector extraction operates on pure observation structs without HTTP requests
 
 The `vec` package SHALL extract `EVec64` and `EVec128` vectors from pure-data `collect` observation structs and entity state fields without requiring a `*http.Request` instance, preserving bit-exact Matryoshka prefix identity (`Extract128(in).To64() == Extract64(in)`).

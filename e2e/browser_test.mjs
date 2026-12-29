@@ -969,11 +969,16 @@ async function main() {
     });
 
     // 23. Engine, input and egress contradictions, and none for an honest visitor
-    await runCase("23. Spoofed engine, robotic clicks and a web-only proxy are reported, an honest browser is not", async () => {
+    await runCase("23. Spoofed engine and robotic clicks are reported, an honest browser is not, and STUN answers", async () => {
+      const addresses = [];
       const signalsOf = async (ip, userAgent, act) => {
         const context = await browser.newContext({ userAgent, extraHTTPHeaders: { "X-Forwarded-For": ip } });
         try {
           const page = await context.newPage();
+          page.on("request", (r) => {
+            const body = r.postData() || "";
+            if (body.includes('"type":"webrtc"')) addresses.push(JSON.parse(body).data.address);
+          });
           await page.goto(`${BASE_URL}/`, { waitUntil: "networkidle" });
           await act(page);
           await page.waitForTimeout(500);
@@ -983,15 +988,15 @@ async function main() {
         return new Set((await adminSignals()).filter((s) => s.IP === ip).map((s) => s.Name));
       };
       const firefox = "Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0";
-      // STUN sees the loopback address, so 10.9.9.9 stands for a proxy that carries web traffic only.
-      const spoofed = await signalsOf("10.9.9.9", firefox, async (page) => {
+      const spoofed = await signalsOf("198.51.127.10", firefox, async (page) => {
         for (const [x, y] of [[50, 50], [400, 80], [90, 400], [500, 300]]) await page.mouse.click(x, y);
       });
-      for (const name of ["engine_mismatch", "robotic_input", "webrtc_mismatch"]) {
+      assert.ok(addresses.includes("127.0.0.1"), `STUN addresses: ${addresses}`);
+      for (const name of ["engine_mismatch", "robotic_input"]) {
         assert.ok(spoofed.has(name), `expected ${name}, got ${[...spoofed]}`);
       }
 
-      const honest = await signalsOf("127.0.0.1", UA["Linux x86_64"], async (page) => {
+      const honest = await signalsOf("198.51.127.20", UA["Linux x86_64"], async (page) => {
         for (const [x, y] of [[50, 50], [400, 80], [90, 400], [500, 300]]) {
           for (const left of [90, 40, 12, 3, 0]) await page.mouse.move(x + left, y + left * left * 0.02);
           await page.mouse.down();

@@ -17,7 +17,7 @@ import (
 func TestReportWebRTCAddress(t *testing.T) {
 	var clientIP string
 	eng, err := opentivec.NewEngine(opentivec.Config{
-		Secret: "secret", Store: memory.New(),
+		Secret: "secret", Store: memory.New(), SharedCIDRs: []string{"192.0.2.0/24"},
 		ClientIPResolver: func(*http.Request) string { return clientIP },
 	})
 	if err != nil {
@@ -39,6 +39,9 @@ func TestReportWebRTCAddress(t *testing.T) {
 		{"other IPv6 network", "2001:db8:1::1", "2001:db8:2::1", true},
 		{"IPv6 web and IPv4 UDP", "2001:db8:1::1", "198.51.100.7", false},
 		{"private next to public", "10.0.0.5", "198.51.100.7", false},
+		{"carrier-grade NAT", "100.64.0.2", "198.51.100.7", false},
+		{"two private networks", "10.0.0.5", "192.168.1.5", false},
+		{"shared egress", "192.0.2.10", "198.51.100.7", false},
 		{"not an address", "203.0.113.10", "abc.local", false},
 	} {
 		clientIP = tt.web
@@ -85,36 +88,41 @@ func TestWebRTCMismatchReachesLaterDecisions(t *testing.T) {
 
 // Firefox and Safari lack some optional features. That must not raise their risk.
 func TestOptionalFeaturesDoNotCountAsMissing(t *testing.T) {
-	var risk telemetry.RiskFeatures
-	eng, err := opentivec.NewEngine(opentivec.Config{
-		Secret: "secret", Store: memory.New(),
-		Telemetry: telemetry.SinkFunc(func(_ context.Context, ev telemetry.Event) {
-			if ev.Decision != nil {
-				risk = ev.Decision.Risk
-			}
-		}),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	features := fingerprint.Features{}
+	required := fingerprint.Features{}
 	for code := range fingerprint.Weights {
 		if !fingerprint.Optional[code] {
-			features[code] = "0123456789abcdef"
+			required[code] = "0123456789abcdef"
 		}
 	}
-	w := httptest.NewRecorder()
-	if _, _, _, _, err := eng.ProcessFingerReport(w, httptest.NewRequest(http.MethodPost, "https://example.com/", nil), "", features); err != nil {
-		t.Fatal(err)
-	}
-	r := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
-	for _, c := range w.Result().Cookies() {
-		r.AddCookie(c)
-	}
-	if _, err := eng.Evaluate(httptest.NewRecorder(), r); err != nil {
-		t.Fatal(err)
-	}
-	if risk.FeatureMissingRate != 0 {
-		t.Fatalf("missing rate = %v", risk.FeatureMissingRate)
+	for name, features := range map[string]fingerprint.Features{
+		"all others present": required,
+		"only an optional":   {"sv": "0123456789abcdef"},
+	} {
+		var risk telemetry.RiskFeatures
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret: "secret", Store: memory.New(),
+			Telemetry: telemetry.SinkFunc(func(_ context.Context, ev telemetry.Event) {
+				if ev.Decision != nil {
+					risk = ev.Decision.Risk
+				}
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		if _, _, _, _, err := eng.ProcessFingerReport(w, httptest.NewRequest(http.MethodPost, "https://example.com/", nil), "", features); err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+		for _, c := range w.Result().Cookies() {
+			r.AddCookie(c)
+		}
+		if _, err := eng.Evaluate(httptest.NewRecorder(), r); err != nil {
+			t.Fatal(err)
+		}
+		if risk.FeatureMissingRate != 0 {
+			t.Errorf("%s: missing rate = %v", name, risk.FeatureMissingRate)
+		}
 	}
 }

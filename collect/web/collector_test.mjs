@@ -958,32 +958,41 @@ function withWebGPU(opts = {}) {
   return env;
 }
 
-test("collector.js adds the WebGPU adapter in a second report and caches it for a week", async () => {
+test("collector.js caches the WebGPU adapter for the next page and asks again after a week", async () => {
   const want = hash8("nvidia|lovelace|1|2|3|4");
   const env = withWebGPU();
   await runInEnv(source, env);
-  const fingers = env.posts.filter((p) => p.body.type === "finger");
-  assert.equal(fingers.length, 2);
-  assert.equal(featuresOf(fingers[0]).wg, undefined);
-  assert.deepEqual(featuresOf(fingers[1]), { ...featuresOf(fingers[0]), wg: want });
+  assert.equal(env.posts.length, 1, "the page must not report twice");
+  assert.equal(featuresOf(env.posts[0]).wg, undefined);
 
-  // The next page sends the cached value and leaves the GPU alone.
   await runInEnv(source, env);
-  const later = env.posts.filter((p) => p.body.type === "finger").slice(2);
-  assert.equal(later.length, 1);
-  assert.equal(featuresOf(later[0]).wg, want);
+  assert.equal(env.posts.length, 2);
+  assert.equal(featuresOf(env.posts[1]).wg, want);
   assert.equal(env.adapterRequests, 1);
 
   const stale = withWebGPU({
-    initialLocalStorage: { _otv_g: JSON.stringify([Date.now() - 8 * 24 * 3600 * 1000, "nvidia|lovelace|1|2|3|4"]) },
+    initialLocalStorage: { _otv_g: JSON.stringify([Date.now() - 8 * 24 * 3600 * 1000, "old"]) },
   });
   await runInEnv(source, stale);
   assert.equal(stale.adapterRequests, 1);
-  assert.equal(stale.posts.length, 1, "an unchanged adapter needs no second report");
+  assert.equal(JSON.parse(stale.localMap.get("_otv_g"))[1], "nvidia|lovelace|1|2|3|4");
+});
+
+test("collector.js drops a late WebGPU answer when another page took over", async () => {
+  const env = withWebGPU();
+  const { requestAdapter } = env.sandbox.navigator.gpu;
+  const newer = JSON.stringify([Date.now(), "newer"]);
+  env.sandbox.navigator.gpu.requestAdapter = async () => {
+    env.localMap.set("_otv_g", newer);
+    return requestAdapter();
+  };
+  await runInEnv(source, env);
+  assert.equal(env.localMap.get("_otv_g"), newer);
 });
 
 test("collector.js does not start WebGPU when it cannot cache the answer", async () => {
-  const disabled = withWebGPU({ responseToken: "" }); // the server disabled local copies
+  // The server disabled local copies.
+  const disabled = withWebGPU({ responseToken: "", initialLocalStorage: { _otv_g: JSON.stringify([0, "old"]) } });
   await runInEnv(source, disabled);
   assert.equal(disabled.adapterRequests, 0);
   assert.equal(disabled.localMap.has("_otv_g"), false);
@@ -1022,6 +1031,9 @@ test("collector.js reports engine_mismatch when the engine contradicts the User-
       want: [{ action: "engine_mismatch", claim: "chromium 131", missing: "Set.prototype.union" }],
     },
     { userAgent: chrome.replace("131", "121"), before: "delete Set.prototype.union;", want: [] },
+    // Frameworks replace whole built-ins and leave out newer methods.
+    { userAgent: chrome, before: "globalThis.Set = class Set {};", want: [] },
+    { userAgent: chrome, before: "globalThis.Promise = class extends Promise {}; Promise.try = undefined;", want: [] },
     // The page changed the stack format, so the engine is not certain.
     { userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0", before: "Error.stackTraceLimit = 0;", want: [] },
   ];
@@ -1036,11 +1048,20 @@ function inputEnv() {
   const env = createMockEnv({ globals: { addEventListener: (type, fn) => (handlers[type] = fn) } });
   let clock = 1000;
   const send = (type, props) => handlers[type]({ isTrusted: true, pointerType: "mouse", timeStamp: clock, ...props });
+  env.wait = (ms) => (clock += ms);
   env.move = (x, y, props) => send("pointermove", { clientX: x, clientY: y, ...props });
   env.click = (x, y, props) => send("pointerdown", { clientX: x, clientY: y, ...props });
-  env.type = (text, held) => {
+  env.jump = (x, y, props) => {
+    env.move(x, y, props);
+    env.click(x, y, props);
+    clock += 500;
+  };
+  env.glide = (from) => {
+    for (let i = 0; i < 13; i++) env.move(from + Math.floor(i * 14.3), Math.floor(i * 9.7));
+  };
+  env.type = (text, held, props) => {
     for (const key of text) {
-      send("keydown", { key, code: `Key${key}` });
+      send("keydown", { key, code: `Key${key}`, ...props });
       clock += held;
       send("keyup", { key, code: `Key${key}` });
       clock += 100;
@@ -1053,38 +1074,61 @@ function inputEnv() {
   return env;
 }
 
+const PLACES = [[10, 10], [200, 50], [400, 300], [100, 500], [300, 100]];
+
 test("collector.js reports robotic_input once for input that hands do not produce", async () => {
   const jumping = inputEnv();
   await runInEnv(source, jumping);
-  for (const [x, y] of [[10, 10], [200, 50], [400, 300], [100, 500], [300, 100]]) {
-    jumping.move(x, y);
-    jumping.click(x, y);
-  }
+  for (const [x, y] of PLACES) jumping.jump(x, y);
   assert.deepEqual(await jumping.settled(), [
     { action: "robotic_input", clicks_without_movement: "3", uniform_movements: "0", instant_keys: "0" },
   ]);
 
   const gliding = inputEnv();
   await runInEnv(source, gliding);
-  for (let i = 0; i < 40; i++) gliding.move(Math.floor(i * 14.3), Math.floor(i * 9.7));
+  gliding.glide(0);
+  gliding.wait(3000);
+  gliding.glide(500);
   assert.equal((await gliding.settled())[0].uniform_movements, "2");
 
-  const typing = inputEnv();
-  await runInEnv(source, typing);
-  typing.move(10, 10);
-  typing.click(10, 10);
-  typing.type("username", 0.4);
-  typing.move(10, 90);
-  typing.click(10, 90);
-  assert.equal((await typing.settled())[0].instant_keys, "8");
+  // User name, password, button.
+  const login = inputEnv();
+  await runInEnv(source, login);
+  login.jump(10, 10);
+  login.type("username", 0.4);
+  login.jump(10, 90);
+  login.type("password", 0.4);
+  login.jump(10, 170);
+  assert.deepEqual(await login.settled(), [
+    { action: "robotic_input", clicks_without_movement: "2", uniform_movements: "0", instant_keys: "16" },
+  ]);
 });
 
 test("collector.js accepts ordinary and assisted input", async () => {
   const cases = {
     "moves before clicks": (e) => {
-      for (const [x, y] of [[10, 10], [200, 50], [400, 300], [100, 500], [300, 100]]) {
+      for (const [x, y] of PLACES) {
         for (const d of [9, 5, 2, 0]) e.move(x - d * d, y - d);
         e.click(x, y);
+      }
+    },
+    "ordinary clicks between jumps": (e) => {
+      for (const [x, y] of PLACES) {
+        e.jump(x, y);
+        for (let d = 1; d <= 5; d++) e.move(x + d, y);
+        e.click(x + 5, y);
+      }
+    },
+    "jumps far apart in time": (e) => {
+      for (const [x, y] of PLACES) {
+        e.jump(x, y);
+        e.wait(11000);
+      }
+    },
+    "glides far apart in time": (e) => {
+      for (let i = 0; i < 4; i++) {
+        e.glide(i * 100);
+        e.wait(11000);
       }
     },
     "repeated clicks in place": (e) => {
@@ -1097,20 +1141,30 @@ test("collector.js accepts ordinary and assisted input", async () => {
       for (let i = 0; i < 40; i++) e.move(i * 10, 100);
       for (let i = 0; i < 40; i++) e.move(400 + i * 10, 100 + i * 10);
     },
-    "barcode scanner": (e) => e.type("0123456789", 1),
-    "human typing": (e) => e.type("username", 80),
-    "coarse clock": (e) => {
-      for (const [x, y] of [[10, 10], [200, 50]]) {
-        e.move(x, y);
-        e.click(x, y);
+    "barcode scanner after one jump": (e) => {
+      e.jump(10, 10);
+      e.jump(300, 90);
+      e.type("0123456789", 1);
+    },
+    "human typing between jumps": (e) => {
+      for (const [x, y] of PLACES.slice(0, 3)) {
+        e.jump(x, y);
+        e.type("username", 80);
       }
+    },
+    "input method composition": (e) => {
+      for (const [x, y] of PLACES.slice(0, 3)) e.jump(x, y);
+      e.type("username", 1, { isComposing: true });
+    },
+    "coarse clock": (e) => {
+      for (const [x, y] of PLACES.slice(0, 3)) e.jump(x, y);
       e.type("username", 0);
     },
     touch: (e) => {
-      for (const [x, y] of [[10, 10], [200, 50], [400, 300], [100, 500], [300, 100]]) e.click(x, y, { pointerType: "touch" });
+      for (const [x, y] of PLACES) e.jump(x, y, { pointerType: "touch" });
     },
     "events made by the page": (e) => {
-      for (const [x, y] of [[10, 10], [200, 50], [400, 300], [100, 500], [300, 100]]) e.click(x, y, { isTrusted: false });
+      for (const [x, y] of PLACES) e.jump(x, y, { isTrusted: false });
     },
   };
   for (const [name, act] of Object.entries(cases)) {

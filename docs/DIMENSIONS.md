@@ -149,7 +149,7 @@
 | `82` | `antifp_worker_mismatch` | `whitebox` | 1 if Web Worker properties contradict the main window |
 | `83` | `antifp_proto_tamper` | `whitebox` | 1 if native browser API prototypes appear tampered or proxied |
 | `84` | `antifp_fingerprint_churn` | `whitebox` | Normalized fingerprint churn intensity from signal or churn count |
-| `85` | `antifp_webdriver` | `whitebox` | 1 if navigator.webdriver is set or pointer/key input looks automated |
+| `85` | `antifp_webdriver` | `whitebox` | 1 if navigator.webdriver or automation hook signal is present |
 | `86` | `antifp_chrome_inconsistent` | `whitebox` | 1 if Chromium runtime object consistency check failed |
 | `87` | `antifp_gpu_os_mismatch` | `whitebox` | 1 if WebGL GPU renderer contradicts the advertised OS |
 | `88` | `behavior_bot_cadence` | `whitebox` | 1 if automated/periodic request cadence signal is present |

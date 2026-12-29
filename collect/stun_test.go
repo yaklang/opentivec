@@ -66,9 +66,11 @@ func TestSTUNResponse(t *testing.T) {
 	response[0] = 1
 	badLength := bytes.Clone(req)
 	badLength[3] = 4
+	unaligned := append(bytes.Clone(req), 0)
+	unaligned[3] = 1
 	badCookie := bytes.Clone(req)
 	badCookie[4] = 0
-	for name, b := range map[string][]byte{"empty": nil, "short": req[:19], "response": response, "length": badLength, "cookie": badCookie} {
+	for name, b := range map[string][]byte{"empty": nil, "short": req[:19], "response": response, "length": badLength, "unaligned": unaligned, "cookie": badCookie} {
 		if stunResponse(b, from) != nil {
 			t.Errorf("%s: got a response", name)
 		}

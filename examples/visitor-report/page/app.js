@@ -350,7 +350,7 @@
 
   $("forget").onclick = async () => {
     await fetch("/forget", { method: "POST" });
-    localStorage.clear(); // also the cached WebGPU answer
+    for (const key of ["_otv_k", "_otv_g"]) localStorage.removeItem(key);
     await within(1000, new Promise((resolve) => {
       const request = indexedDB.deleteDatabase("_otv_s");
       request.onsuccess = request.onerror = request.onblocked = resolve;

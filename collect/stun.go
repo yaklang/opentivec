@@ -17,7 +17,9 @@ const (
 
 // ServeSTUN answers STUN binding requests (RFC 8489) on pc until it is closed, then returns nil.
 // Browsers learn their public UDP address from it, see middleware.Handler.STUNServer. It keeps no
-// state, needs no authentication and ignores every other kind of packet.
+// state, needs no authentication and ignores every other kind of packet. It covers what browsers send
+// and is not a general STUN server: it does not interpret the attributes of a request.
+// Any read error other than closing pc ends it, so log the result.
 func ServeSTUN(pc net.PacketConn) error {
 	buf := make([]byte, 1500)
 	for {
@@ -41,7 +43,7 @@ func ServeSTUN(pc net.PacketConn) error {
 // stunResponse returns nil unless req is a binding request.
 func stunResponse(req []byte, from netip.AddrPort) []byte {
 	if len(req) < stunHeaderBytes || binary.BigEndian.Uint16(req) != stunBindingRequest ||
-		binary.BigEndian.Uint32(req[4:]) != stunMagicCookie || int(binary.BigEndian.Uint16(req[2:])) != len(req)-stunHeaderBytes {
+		binary.BigEndian.Uint32(req[4:]) != stunMagicCookie || int(binary.BigEndian.Uint16(req[2:])) != len(req)-stunHeaderBytes || len(req)%4 != 0 {
 		return nil
 	}
 	ip := from.Addr().Unmap().AsSlice()

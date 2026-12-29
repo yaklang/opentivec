@@ -910,8 +910,9 @@ func (e *Engine) ReportSignal(ctx context.Context, r *http.Request, action strin
 
 // ReportWebRTCAddress compares the public address that a STUN server saw for the browser with the
 // address of its HTTP requests, and records webrtc_mismatch when they belong to different networks.
-// It reports whether they do. Addresses of different IP versions, and a private address next to a
-// public one, say nothing about a proxy and are ignored.
+// It reports whether they do. Only public addresses of the same IP version are compared: private and
+// carrier-grade NAT addresses, and configured shared egress networks, say nothing about a proxy.
+// Behind a reverse proxy, Config.ClientIPResolver has to return the visitor's address.
 func (e *Engine) ReportWebRTCAddress(ctx context.Context, r *http.Request, address string) bool {
 	if r == nil {
 		return false
@@ -922,7 +923,7 @@ func (e *Engine) ReportWebRTCAddress(ctx context.Context, r *http.Request, addre
 		return false
 	}
 	stun, web = stun.Unmap(), web.Unmap()
-	if stun.Is4() != web.Is4() || IsPrivateIP(stun.String()) != IsPrivateIP(web.String()) ||
+	if stun.Is4() != web.Is4() || ClassifySharedIP(stun.String(), e.sharedPrefixes, false) != "" || ClassifySharedIP(web.String(), e.sharedPrefixes, false) != "" ||
 		RecoveryNetwork(stun.String()) == RecoveryNetwork(web.String()) {
 		return false
 	}
@@ -1357,14 +1358,18 @@ func (e *Engine) featureMissingRate(risk DeviceRisk) float64 {
 			total++
 		}
 	}
-	if len(risk.Features) == 0 || total == 0 {
-		return 0
-	}
-	present := 0
+	present, observed := 0, 0
 	for _, code := range risk.Features {
-		if e.fpProfile.Weights[code] > 0 && !fingerprint.Optional[code] {
+		if fingerprint.Optional[code] {
+			continue
+		}
+		observed++
+		if e.fpProfile.Weights[code] > 0 {
 			present++
 		}
+	}
+	if observed == 0 || total == 0 {
+		return 0
 	}
 	return 1 - float64(present)/float64(total)
 }

@@ -158,8 +158,8 @@
       };
     }
 
-    // Starting the GPU for this can take seconds, so the fingerprint only uses the cached answer of
-    // an earlier page and refreshWebGPU asks at most once a week.
+    // Starting the GPU for this can take seconds, so a page sends what an earlier page cached and
+    // refreshWebGPU asks at most once a week, after the page's reports.
     const WEBGPU_KEY = "_otv_g";
     const WEBGPU_MAX_AGE = 7 * 24 * 3600 * 1000;
 
@@ -172,16 +172,18 @@
       }
     }
 
-    // Returns the new value, or "" when it is unchanged, unavailable or cannot be cached.
     async function refreshWebGPU() {
       const old = cachedWebGPU();
-      if (old.fresh || !navigator.gpu) return "";
+      if (old.fresh || !navigator.gpu) return;
       // Keeps other pages from asking too. Expires after a minute in case this page closes first.
       const retryAt = Date.now() - WEBGPU_MAX_AGE + 60000;
-      localStorage.setItem(WEBGPU_KEY, JSON.stringify([retryAt, old.value]));
+      const claim = JSON.stringify([retryAt, old.value, Math.random()]);
+      localStorage.setItem(WEBGPU_KEY, claim);
       const value = await webgpuAdapter();
-      localStorage.setItem(WEBGPU_KEY, JSON.stringify([Date.now(), value]));
-      return value === old.value ? "" : value;
+      // A page that took over, or a server that disabled local copies, has changed the entry since.
+      if (localStorage.getItem(WEBGPU_KEY) === claim) {
+        localStorage.setItem(WEBGPU_KEY, JSON.stringify([Date.now(), value]));
+      }
     }
 
     async function webgpuAdapter() {
@@ -450,17 +452,17 @@
       if (oneLine !== Boolean(chromium)) return { claim, engine: oneLine ? "v8" : "other" };
 
       // Language features cannot be switched off, so a release that shipped one always has it.
+      // Pages may replace whole built-ins, as zone.js does with Promise, and those prove nothing.
+      const isNative = (fn) => Function.prototype.toString.call(fn).includes("[native code]");
       const shipped = [
-        ["Array.prototype.toSorted", () => Array.prototype.toSorted, 110, 115],
-        ["Object.groupBy", () => Object.groupBy, 117, 119],
-        ["Promise.withResolvers", () => Promise.withResolvers, 119, 121],
-        ["Set.prototype.union", () => Set.prototype.union, 122, 127],
-        ["Promise.try", () => Promise.try, 128, 134],
-        ["RegExp.escape", () => RegExp.escape, 136, 134],
+        ["Array.prototype.toSorted", Array, () => Array.prototype.toSorted, 110, 115],
+        ["Object.groupBy", Object, () => Object.groupBy, 117, 119],
+        ["Set.prototype.union", Set, () => Set.prototype.union, 122, 127],
+        ["RegExp.escape", RegExp, () => RegExp.escape, 136, 134],
       ];
-      for (const [name, read, inChromium, inFirefox] of shipped) {
+      for (const [name, owner, read, inChromium, inFirefox] of shipped) {
         const since = chromium ? inChromium : firefox ? inFirefox : Infinity;
-        if (Number(chromium || firefox) >= since && typeof read() !== "function") {
+        if (Number(chromium || firefox) >= since && isNative(owner) && typeof read() !== "function") {
           return { claim: `${claim} ${chromium || firefox}`, missing: name };
         }
       }
@@ -471,19 +473,26 @@
     // Positions and keys stay in this function. Touch input and events made by scripts are ignored.
     function watchInput(report) {
       const WINDOW = 13;
+      const LIMIT_MS = 10000; // evidence further apart than this does not add up
       let points = []; // the latest mouse positions
-      let uniform = 0; // stretches of straight movement at constant speed
+      let uniform = 0; // stretches of straight movement in equal steps
       let moves = 0; // since the last click
       let click = null;
       let jumps = 0; // clicks in a row at a new place without moving there
       let instant = 0; // key presses in a row that lasted at most 2 ms
+      let lastAt = 0; // time of the latest evidence
       let reported = false;
       const down = new Map();
 
+      const evidence = (e) => {
+        if (e.timeStamp - lastAt > LIMIT_MS) jumps = uniform = instant = 0;
+        lastAt = e.timeStamp;
+      };
+
       const check = () => {
         if (reported) return;
-        // Barcode scanners and on-screen keyboards type instantly too, so keys alone prove nothing.
-        if (jumps >= 3 || uniform >= 2 || (instant >= 8 && jumps + uniform > 0)) {
+        // Barcode scanners type instantly too, so keys only add to other evidence.
+        if (jumps >= 3 || uniform >= 2 || (instant >= 8 && jumps + uniform >= 2)) {
           reported = true;
           report({
             clicks_without_movement: String(jumps),
@@ -519,6 +528,7 @@
         points.push([e.clientX, e.clientY]);
         if (points.length > WINDOW) points.shift();
         if (points.length === WINDOW && isUniform()) {
+          evidence(e);
           uniform++;
           points = [];
           check();
@@ -526,22 +536,30 @@
       });
       watch("pointerdown", (e) => {
         if (e.pointerType !== "mouse") return;
-        if (click && Math.hypot(e.clientX - click[0], e.clientY - click[1]) > 30) {
-          jumps = moves <= 1 ? jumps + 1 : 0;
+        if (moves > 1) {
+          jumps = 0;
+        } else if (click && Math.hypot(e.clientX - click[0], e.clientY - click[1]) > 30) {
+          evidence(e);
+          jumps++;
         }
         click = [e.clientX, e.clientY];
         moves = 0;
         check();
       });
       watch("keydown", (e) => {
-        if (!e.repeat && e.code && e.key && e.key.length === 1) down.set(e.code, e.timeStamp);
+        if (!e.repeat && !e.isComposing && e.code && e.key && e.key.length === 1) down.set(e.code, e.timeStamp);
       });
       watch("keyup", (e) => {
         if (!down.has(e.code)) return;
         const held = e.timeStamp - down.get(e.code);
         down.delete(e.code);
         // Exactly 0 comes from a coarse clock.
-        instant = held > 0 && held <= 2 ? instant + 1 : 0;
+        if (held > 0 && held <= 2) {
+          evidence(e);
+          instant++;
+        } else {
+          instant = 0;
+        }
         check();
       });
     }
@@ -775,6 +793,11 @@
         const body = answer && answer.ok ? await answer.json() : null;
         if (body && typeof body.d === "string") {
           mayStore = body.d !== "";
+          if (!mayStore) {
+            try {
+              localStorage.removeItem(WEBGPU_KEY);
+            } catch (_) {}
+          }
           await writeCopy(body.d);
         }
       } catch (_) {}
@@ -798,12 +821,7 @@
       }
 
       try {
-        const webgpu = features && mayStore ? await refreshWebGPU() : "";
-        if (webgpu) {
-          const kept = features.split(",").filter((pair) => !pair.startsWith("wg:"));
-          kept.push(`wg:${(await digest(webgpu)).slice(0, 8)}`);
-          await post({ type: "finger", data: { f: kept.join(",") } });
-        }
+        if (mayStore) await refreshWebGPU();
       } catch (_) {}
     }
 

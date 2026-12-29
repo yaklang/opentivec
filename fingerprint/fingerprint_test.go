@@ -227,3 +227,23 @@ func TestEmptyDigestsCountAsMissing(t *testing.T) {
 		t.Errorf("EntropyMatcher.Similarity = %v, %d, %d, %d", share, stable, mismatch, common)
 	}
 }
+
+// Records from before wg and sv only compare the other 24 features. Two agreeing optional features
+// allow one more unit of differing weight.
+func TestOptionalFeaturesMoveTheMargin(t *testing.T) {
+	base := Parse(fullRaw(1, nil), "t:1")
+	drift := func(codes ...string) Features {
+		changed := map[string]string{}
+		for _, code := range codes {
+			changed[code] = "ffffffff"
+		}
+		return Parse(fullRaw(1, changed), "t:1")
+	}
+	nine := drift("gl", "cv", "au", "sc", "sa")
+	if !Same(base, nine) || Same(dropFeatures(base, "wg", "sv"), nine) {
+		t.Error("want differing weight 9 accepted out of 53 and rejected out of 49")
+	}
+	if Same(base, drift("gl", "gp")) {
+		t.Error("two contradicting stable features must still be rejected")
+	}
+}

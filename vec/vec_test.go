@@ -690,6 +690,9 @@ func TestOptionalFeaturesKeepVectorLayout(t *testing.T) {
 	if a != b {
 		t.Error("optional features changed the vector")
 	}
+	if Extract128(Input{Features: fingerprint.Features{"sv": "0123456789abcdef"}}) != Extract128(Input{}) {
+		t.Error("an optional feature alone created a browser context")
+	}
 	if a[DimFPCoverageRatio] != 1 {
 		t.Errorf("coverage = %v", a[DimFPCoverageRatio])
 	}
@@ -697,7 +700,7 @@ func TestOptionalFeaturesKeepVectorLayout(t *testing.T) {
 
 func TestEngineAndInputSignals(t *testing.T) {
 	v := Extract128(Input{Signals: []string{"engine_mismatch", "robotic_input"}})
-	if v[DimAntiFPEnvMismatch] != 1 || v[DimAntiFPWebDriver] != 1 {
+	if v[DimAntiFPEnvMismatch] != 1 || v[DimAntiFPWebDriver] != 0 {
 		t.Errorf("env_mismatch = %v, webdriver = %v", v[DimAntiFPEnvMismatch], v[DimAntiFPWebDriver])
 	}
 }

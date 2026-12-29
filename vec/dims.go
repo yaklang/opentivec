@@ -228,7 +228,7 @@ var allDimSpecs = [Dim128]DimSpec{
 	{Index: 82, Name: "antifp_worker_mismatch", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "1 if Web Worker properties contradict the main window"},
 	{Index: 83, Name: "antifp_proto_tamper", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "1 if native browser API prototypes appear tampered or proxied"},
 	{Index: 84, Name: "antifp_fingerprint_churn", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "Normalized fingerprint churn intensity from signal or churn count"},
-	{Index: 85, Name: "antifp_webdriver", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "1 if navigator.webdriver is set or pointer/key input looks automated"},
+	{Index: 85, Name: "antifp_webdriver", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "1 if navigator.webdriver or automation hook signal is present"},
 	{Index: 86, Name: "antifp_chrome_inconsistent", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "1 if Chromium runtime object consistency check failed"},
 	{Index: 87, Name: "antifp_gpu_os_mismatch", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "1 if WebGL GPU renderer contradicts the advertised OS"},
 	{Index: 88, Name: "behavior_bot_cadence", Tier: 2, Group: "2B", Interp: Whitebox, Summary: "1 if automated/periodic request cadence signal is present"},

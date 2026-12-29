@@ -341,7 +341,7 @@ var signalTexts = map[string]finding{
 	opentivec.SignalIdentityDrift:      {Level: "中", Title: "同一编号换了客户端", Text: "设备编号没变，浏览器或协议特征却跳变了。"},
 	opentivec.SignalBotCadence:         {Level: "中", Title: "请求节奏像机器", Text: "请求间隔过于均匀。"},
 	opentivec.SignalEngineMismatch:     {Level: "高", Title: "浏览器内核和 User-Agent 不符", Text: "真正的 JavaScript 引擎或版本，不是它自称的那个浏览器。"},
-	opentivec.SignalRoboticInput:       {Level: "高", Title: "鼠标或按键不像人手", Text: "点击前不移动、匀速走直线，或按键一碰就松。读屏、语音控制等辅助工具偶尔也会这样。"},
+	opentivec.SignalRoboticInput:       {Level: "高", Title: "鼠标或按键不像人手", Text: "点击前不移动、等距走直线，或再加上按键一碰就松。远程桌面、语音控制等偶尔也会这样。"},
 	opentivec.SignalWebRTCMismatch:     {Level: "中", Title: "网页和 UDP 出口不同", Text: "代理只接管了网页流量，WebRTC 露出了另一个出口。公司 VPN 分流也会这样，不影响信任分。"},
 }
 
@@ -529,7 +529,7 @@ func explain(code string, v visit) string {
 	case "vo":
 		return fmt.Sprintf("系统自带 %d 种朗读语音", strings.Count(value, ",")-strings.Count(value, ", ")+1) // names contain ", " themselves
 	case "wg":
-		return "显卡厂商、架构和四项计算上限；没有它的浏览器很多，缺了不算异常"
+		return "显卡厂商、架构和四项计算上限；下次打开才会带上，缺了不算异常"
 	case "sv":
 		return "系统、主版本、处理器架构、位数、机型；Windows 主版本 13 及以上就是 Windows 11"
 	case "sc":
