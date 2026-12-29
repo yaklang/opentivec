@@ -8,9 +8,12 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/yaklang/opentivec"
@@ -1469,5 +1472,381 @@ func TestLegacyQuotaCompatibility(t *testing.T) {
 	}
 	if mr.Exists(s.ProfileKey(owner, devClean.Kind, devClean.Digest)) {
 		t.Fatal("malformed q10 timestamp on target 2 must abort writes on target 1")
+	}
+}
+
+func TestLegacyQuotaSubsecondExpiryNotExtended(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
+	base := time.Unix(1800000000, 0).UTC()
+	host, tenant := "app.example.com", "acme"
+	owner := opentivec.Owner(host, tenant)
+
+	// Sub-second legacy keys at capacity=1 must not be extended to full 24h/10m windows.
+	devFull := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-legacy-subsec-full"}
+	q24Key := s.QuotaKey24h(owner, devFull.Kind, devFull.Digest)
+	q10Key := s.QuotaKey10m(owner, devFull.Kind, devFull.Digest)
+	if _, err := mr.SAdd(q24Key, "legacyA"); err != nil {
+		t.Fatal(err)
+	}
+	mr.SetTTL(q24Key, 400*time.Millisecond)
+	mr.HSet(q10Key, "shapeA|old", "1")
+	mr.SetTTL(q10Key, 400*time.Millisecond)
+
+	params := ledger.DefaultPolicyParams()
+	params.MaxQuotaMembers = 1
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:  owner,
+		Now:    base,
+		Params: params,
+		Targets: []redis.LedgerCommitTarget{{
+			ID: devFull,
+			Signal: ledger.EvidenceSignal{
+				ShapeKeys:          []string{"rejectedShape"},
+				ScopedValueDigests: []ledger.ShapeValueDigest{{Shape: "shapeA", Digest: "rejectedVal"}},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("commit against near-expiry legacy quota: %v", err)
+	}
+
+	if ttl := mr.TTL(q24Key); ttl > time.Second {
+		t.Fatalf("near-expiry legacy q24 TTL extended to %v, want <= 1s", ttl)
+	}
+	if ttl := mr.TTL(q10Key); ttl > time.Second {
+		t.Fatalf("near-expiry legacy q10 TTL extended to %v, want <= 1s", ttl)
+	}
+
+	mr.FastForward(2 * time.Second)
+	res2s, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{devFull},
+		ReadQuotas: true, Params: params, Now: base.Add(2 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("EvalLookupLedgerPipeline +2s: %v", err)
+	}
+	snap2s := res2s.Quotas[devFull.Kind+":"+devFull.Digest]
+	if snap2s.Shapes24h != 0 || len(snap2s.ScopedValues10m) != 0 {
+		t.Fatalf("near-expiry legacy quota still active at +2s: %+v", snap2s)
+	}
+
+	// Sub-second legacy keys with free capacity keep the new member while letting the legacy entry expire.
+	devRoom := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-legacy-subsec-room"}
+	q24Room := s.QuotaKey24h(owner, devRoom.Kind, devRoom.Digest)
+	q10Room := s.QuotaKey10m(owner, devRoom.Kind, devRoom.Digest)
+	if _, err := mr.SAdd(q24Room, "legacyA"); err != nil {
+		t.Fatal(err)
+	}
+	mr.SetTTL(q24Room, 400*time.Millisecond)
+	mr.HSet(q10Room, "shapeA|old", "1")
+	mr.SetTTL(q10Room, 400*time.Millisecond)
+
+	paramsRoom := ledger.DefaultPolicyParams()
+	paramsRoom.MaxQuotaMembers = 2
+	nowRoom := base.Add(2 * time.Second)
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:  owner,
+		Now:    nowRoom,
+		Params: paramsRoom,
+		Targets: []redis.LedgerCommitTarget{{
+			ID: devRoom,
+			Signal: ledger.EvidenceSignal{
+				ShapeKeys:          []string{"freshShape"},
+				ScopedValueDigests: []ledger.ShapeValueDigest{{Shape: "shapeA", Digest: "freshVal"}},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("commit with free capacity: %v", err)
+	}
+
+	mr.FastForward(2 * time.Second)
+	roomRes, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{devRoom},
+		ReadQuotas: true, Params: paramsRoom, Now: nowRoom.Add(2 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("EvalLookupLedgerPipeline room +2s: %v", err)
+	}
+	roomSnap := roomRes.Quotas[devRoom.Kind+":"+devRoom.Digest]
+	if roomSnap.Shapes24h != 1 {
+		t.Fatalf("room Shapes24h at +2s = %d, want 1", roomSnap.Shapes24h)
+	}
+	if vals := roomSnap.ScopedValues10m["shapeA"]; len(vals) != 1 {
+		t.Fatalf("room ScopedValues10m at +2s = %v, want only freshVal", vals)
+	} else if _, ok := vals["freshVal"]; !ok {
+		t.Fatalf("room ScopedValues10m missing freshVal: %v", vals)
+	}
+
+	// Persistent legacy keys (no TTL, PTTL == -1) still migrate cleanly and remain active.
+	devNoTTL := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-legacy-nottl"}
+	q24NoTTL := s.QuotaKey24h(owner, devNoTTL.Kind, devNoTTL.Digest)
+	q10NoTTL := s.QuotaKey10m(owner, devNoTTL.Kind, devNoTTL.Digest)
+	if _, err := mr.SAdd(q24NoTTL, "legacyPersistent"); err != nil {
+		t.Fatal(err)
+	}
+	mr.HSet(q10NoTTL, "shapeA|persistent", "1")
+
+	nowNoTTL := nowRoom.Add(2 * time.Second)
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:  owner,
+		Now:    nowNoTTL,
+		Params: params,
+		Targets: []redis.LedgerCommitTarget{{
+			ID: devNoTTL,
+			Signal: ledger.EvidenceSignal{
+				ShapeKeys:          []string{"rejectedShape"},
+				ScopedValueDigests: []ledger.ShapeValueDigest{{Shape: "shapeA", Digest: "rejectedVal"}},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("commit against persistent legacy quota: %v", err)
+	}
+	mr.FastForward(2 * time.Second)
+	noTTLRes, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{devNoTTL},
+		ReadQuotas: true, Params: params, Now: nowNoTTL.Add(2 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("EvalLookupLedgerPipeline persistent +2s: %v", err)
+	}
+	noTTLSnap := noTTLRes.Quotas[devNoTTL.Kind+":"+devNoTTL.Digest]
+	if noTTLSnap.Shapes24h != 1 || len(noTTLSnap.ScopedValues10m["shapeA"]) != 1 {
+		t.Fatalf("persistent legacy quota should remain active at +2s: %+v", noTTLSnap)
+	}
+}
+
+type pipelineAfterHook struct {
+	armed     atomic.Bool
+	targetKey string
+	onAfter   func()
+}
+
+func (h *pipelineAfterHook) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+func (h *pipelineAfterHook) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return next
+}
+func (h *pipelineAfterHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		err := next(ctx, cmds)
+		if !h.armed.Load() || h.onAfter == nil {
+			return err
+		}
+		matched := false
+		for _, cmd := range cmds {
+			for _, arg := range cmd.Args() {
+				if s, ok := arg.(string); ok && s == h.targetKey {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if matched && h.armed.CompareAndSwap(true, false) {
+			h.onAfter()
+		}
+		return err
+	}
+}
+
+func TestLegacyQuotaReadDuringConcurrentMigration(t *testing.T) {
+	ctx := t.Context()
+	mr := miniredis.RunT(t)
+	base := time.Unix(1800000000, 0).UTC()
+	host, tenant := "app.example.com", "acme"
+	owner := opentivec.Owner(host, tenant)
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-legacy-race"}
+
+	writerClient := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = writerClient.Close() })
+	writerStore := redis.New(writerClient, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
+
+	readerClient := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = readerClient.Close() })
+	readerStore := redis.New(readerClient, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
+
+	q24Key := writerStore.QuotaKey24h(owner, dev.Kind, dev.Digest)
+	if _, err := mr.SAdd(q24Key, "legacyA"); err != nil {
+		t.Fatal(err)
+	}
+	mr.SetTTL(q24Key, 10*time.Hour)
+
+	var migrateErr error
+	hook := &pipelineAfterHook{
+		targetKey: q24Key,
+		onAfter: func() {
+			_, migrateErr = writerStore.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+				Owner: owner,
+				Now:   base,
+				Targets: []redis.LedgerCommitTarget{{
+					ID:     dev,
+					Signal: ledger.EvidenceSignal{ShapeKeys: []string{"shapeB"}},
+				}},
+			})
+		},
+	}
+	hook.armed.Store(true)
+	readerClient.AddHook(hook)
+
+	res, err := readerStore.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
+		ReadQuotas: true, Now: base,
+	})
+	if migrateErr != nil {
+		t.Fatalf("concurrent migration commit failed: %v", migrateErr)
+	}
+	if err != nil {
+		t.Fatalf("EvalLookupLedgerPipeline during migration failed: %v", err)
+	}
+	if got := res.Quotas[dev.Kind+":"+dev.Digest].Shapes24h; got != 1 && got != 2 {
+		t.Fatalf("Shapes24h during migration = %d, want 1 or 2", got)
+	}
+
+	afterRes, err := readerStore.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
+		ReadQuotas: true, Now: base,
+	})
+	if err != nil {
+		t.Fatalf("EvalLookupLedgerPipeline after migration failed: %v", err)
+	}
+	if got := afterRes.Quotas[dev.Kind+":"+dev.Digest].Shapes24h; got != 2 {
+		t.Fatalf("Shapes24h after migration = %d, want 2", got)
+	}
+
+	// Concurrent readers racing with a live legacy SET -> ZSET migration must never see ErrScoringRead.
+	devConc := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-legacy-conc"}
+	q24Conc := writerStore.QuotaKey24h(owner, devConc.Kind, devConc.Digest)
+	if _, err := mr.SAdd(q24Conc, "legacyA"); err != nil {
+		t.Fatal(err)
+	}
+	mr.SetTTL(q24Conc, 10*time.Hour)
+
+	const readers = 8
+	start := make(chan struct{})
+	errCh := make(chan error, readers+1)
+	var wg sync.WaitGroup
+	for range readers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			out, rerr := writerStore.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+				Host: host, Tenant: tenant, IDs: []opentivec.Identifier{devConc},
+				ReadQuotas: true, Now: base,
+			})
+			if rerr != nil {
+				errCh <- fmt.Errorf("reader error: %w", rerr)
+				return
+			}
+			got := out.Quotas[devConc.Kind+":"+devConc.Digest].Shapes24h
+			if got != 1 && got != 2 {
+				errCh <- fmt.Errorf("unexpected Shapes24h=%d", got)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		if _, werr := writerStore.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+			Owner: owner,
+			Now:   base,
+			Targets: []redis.LedgerCommitTarget{{
+				ID:     devConc,
+				Signal: ledger.EvidenceSignal{ShapeKeys: []string{"shapeB"}},
+			}},
+		}); werr != nil {
+			errCh <- fmt.Errorf("writer error: %w", werr)
+		}
+	}()
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+}
+
+func TestQuotaLateWritePreservesNewerTimestamp(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
+	base := time.Unix(1800000000, 0).UTC()
+	host, tenant := "app.example.com", "acme"
+	owner := opentivec.Owner(host, tenant)
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-late-write"}
+
+	sig := ledger.EvidenceSignal{
+		ShapeKeys:          []string{"shapeA"},
+		ScopedValueDigests: []ledger.ShapeValueDigest{{Shape: "shapeA", Digest: "v1"}},
+	}
+
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:   owner,
+		Now:     base,
+		Targets: []redis.LedgerCommitTarget{{ID: dev, Signal: sig}},
+	}); err != nil {
+		t.Fatalf("commit at t: %v", err)
+	}
+
+	// Out-of-order commit with an earlier timestamp must not move the member's expiry backward.
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:   owner,
+		Now:     base.Add(-time.Second),
+		Targets: []redis.LedgerCommitTarget{{ID: dev, Signal: sig}},
+	}); err != nil {
+		t.Fatalf("late commit at t-1s: %v", err)
+	}
+
+	mr.FastForward(599 * time.Second)
+	res599, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
+		ReadQuotas: true, Now: base.Add(599 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("EvalLookupLedgerPipeline +599s: %v", err)
+	}
+	snap599 := res599.Quotas[dev.Kind+":"+dev.Digest]
+	if vals := snap599.ScopedValues10m["shapeA"]; len(vals) != 1 {
+		t.Fatalf("ScopedValues10m at +599s = %v, want 1", vals)
+	}
+	if snap599.Shapes24h != 1 {
+		t.Fatalf("Shapes24h at +599s = %d, want 1", snap599.Shapes24h)
+	}
+
+	mr.FastForward(time.Second)
+	res600, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
+		ReadQuotas: true, Now: base.Add(600 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("EvalLookupLedgerPipeline +600s: %v", err)
+	}
+	if vals := res600.Quotas[dev.Kind+":"+dev.Digest].ScopedValues10m["shapeA"]; len(vals) != 0 {
+		t.Fatalf("ScopedValues10m at +600s = %v, want 0", vals)
+	}
+
+	mr.FastForward(86399*time.Second - 600*time.Second)
+	res86399, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
+		ReadQuotas: true, Now: base.Add(86399 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("EvalLookupLedgerPipeline +86399s: %v", err)
+	}
+	if got := res86399.Quotas[dev.Kind+":"+dev.Digest].Shapes24h; got != 1 {
+		t.Fatalf("Shapes24h at +86399s = %d, want 1", got)
+	}
+
+	mr.FastForward(time.Second)
+	res86400, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
+		ReadQuotas: true, Now: base.Add(86400 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("EvalLookupLedgerPipeline +86400s: %v", err)
+	}
+	if got := res86400.Quotas[dev.Kind+":"+dev.Digest].Shapes24h; got != 0 {
+		t.Fatalf("Shapes24h at +86400s = %d, want 0", got)
 	}
 }

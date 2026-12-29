@@ -29,6 +29,18 @@ var (
 	isolatedBanScript  = goredis.NewScript(isolatedBanLua)
 )
 
+const quota24hCountLua = `
+local t = redis.call('TYPE', KEYS[1]).ok
+if t == 'none' then
+  return 0
+elseif t == 'zset' then
+  return redis.call('ZCOUNT', KEYS[1], ARGV[1], '+inf')
+elseif t == 'set' then
+  return redis.call('SCARD', KEYS[1])
+end
+return redis.error_reply('WRONGTYPE Operation against a key holding the wrong kind of value')
+`
+
 const (
 	defaultIsolatedBanSource = "entity_scoring"
 	defaultIsolatedBanReason = "entity_ban"
@@ -726,12 +738,10 @@ type LedgerPipelineResult struct {
 }
 
 type pipelineQuotaCmds struct {
-	q24Key    string
-	q24       *goredis.IntCmd
-	q24Legacy *goredis.IntCmd
-	q10       *goredis.MapStringStringCmd
-	slow24    *goredis.IntCmd
-	slow7d    *goredis.IntCmd
+	q24    *goredis.Cmd
+	q10    *goredis.MapStringStringCmd
+	slow24 *goredis.IntCmd
+	slow7d *goredis.IntCmd
 }
 
 type ledgerPipelineCmds struct {
@@ -780,7 +790,6 @@ func (s *Store) EvalLookupLedgerPipeline(ctx context.Context, req LedgerPipeline
 	entities, matched, releasedMs := decodeBanPointers(cmds)
 	res.ReleasedMs = releasedMs
 
-	resolvedLegacyQ24 := s.resolveLegacyQuota24h(ctx, &cmds)
 	if hasScoringPipelineErr(cmds) {
 		res.ScoringErr = ErrScoringRead
 	} else {
@@ -789,7 +798,7 @@ func (s *Store) EvalLookupLedgerPipeline(ctx context.Context, req LedgerPipeline
 	if extraStart < len(allCmds) {
 		res.ExtraHookErr = firstNonNilCmdErr(allCmds[extraStart:])
 	}
-	if res.ScoringErr == nil && res.ExtraHookErr == nil && isNonNilErr(execErr) && !(resolvedLegacyQ24 && isWrongTypeErr(execErr)) {
+	if res.ScoringErr == nil && res.ExtraHookErr == nil && isNonNilErr(execErr) {
 		return LedgerPipelineResult{}, execErr
 	}
 	if len(entities) > 0 {
@@ -860,8 +869,7 @@ func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner,
 			q24Key := s.QuotaKey24h(owner, t.Kind, t.Digest)
 			qsKey := s.SlowLedgerKey(owner, t.Kind, t.Digest)
 			c.quotas[t.Kind+":"+t.Digest] = pipelineQuotaCmds{
-				q24Key: q24Key,
-				q24:    pipe.ZCount(ctx, q24Key, min24Exclusive, "+inf"),
+				q24:    pipe.Eval(ctx, quota24hCountLua, []string{q24Key}, min24Exclusive),
 				q10:    pipe.HGetAll(ctx, s.QuotaKey10m(owner, t.Kind, t.Digest)),
 				slow24: pipe.ZCount(ctx, qsKey, min24, "+inf"),
 				slow7d: pipe.ZCount(ctx, qsKey, min7d, "+inf"),
@@ -903,38 +911,6 @@ func firstNonNilCmdErr(cmds []goredis.Cmder) error {
 	return nil
 }
 
-func (s *Store) resolveLegacyQuota24h(ctx context.Context, c *ledgerPipelineCmds) bool {
-	var keys []string
-	for k, grp := range c.quotas {
-		if isWrongTypeErr(grp.q24.Err()) {
-			keys = append(keys, k)
-		}
-	}
-	if len(keys) == 0 {
-		return false
-	}
-	pipe := s.client.Pipeline()
-	cmds := make(map[string]*goredis.IntCmd, len(keys))
-	for _, k := range keys {
-		cmds[k] = pipe.SCard(ctx, c.quotas[k].q24Key)
-	}
-	_, _ = pipe.Exec(ctx)
-	resolved := false
-	for k, cmd := range cmds {
-		grp := c.quotas[k]
-		grp.q24Legacy = cmd
-		c.quotas[k] = grp
-		if !isNonNilErr(cmd.Err()) {
-			resolved = true
-		}
-	}
-	return resolved
-}
-
-func isWrongTypeErr(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "WRONGTYPE")
-}
-
 func hasScoringPipelineErr(c ledgerPipelineCmds) bool {
 	for _, cmd := range c.profiles {
 		if isNonNilErr(cmd.Err()) {
@@ -952,11 +928,7 @@ func hasScoringPipelineErr(c ledgerPipelineCmds) bool {
 		}
 	}
 	for _, grp := range c.quotas {
-		q24Err := grp.q24.Err()
-		if grp.q24Legacy != nil {
-			q24Err = grp.q24Legacy.Err()
-		}
-		if isNonNilErr(q24Err) || isNonNilErr(grp.q10.Err()) || isNonNilErr(grp.slow24.Err()) || isNonNilErr(grp.slow7d.Err()) {
+		if isNonNilErr(grp.q24.Err()) || isNonNilErr(grp.q10.Err()) || isNonNilErr(grp.slow24.Err()) || isNonNilErr(grp.slow7d.Err()) {
 			return true
 		}
 	}
@@ -1070,9 +1042,9 @@ func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuo
 	q10Cutoff := now.Unix() - ledger.CeilSeconds(cfg.ScopedValueQuota10mTTL)
 	quotas := make(map[string]ledger.QuotaSnapshot, len(cmds))
 	for k, grp := range cmds {
-		q24 := int(grp.q24.Val())
-		if grp.q24Legacy != nil {
-			q24 = int(grp.q24Legacy.Val())
+		q24, err := grp.q24.Int()
+		if err != nil {
+			return false
 		}
 		q10Active, ok := filterScopedValues10m(grp.q10.Val(), q10Cutoff)
 		if !ok {

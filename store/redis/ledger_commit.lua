@@ -171,51 +171,85 @@ end
 
 local function chargeQuota(q24, q10, qs, nowSec, cfg, q24CSV, q10CSV, recSlow, slowMem, q10Info)
   if q24CSV ~= '' then
+    local migratedLegacyPTTL = nil
+    local legacyScore = nil
     if redis.call('TYPE', q24).ok == 'set' then
-      local remTTL = redis.call('TTL', q24)
-      local legacyScore = nowSec
-      if remTTL > 0 then
-        legacyScore = nowSec - math.max(0, cfg.q24TTL - math.min(cfg.q24TTL, remTTL))
+      local remPTTL = redis.call('PTTL', q24)
+      if remPTTL == -1 then
+        legacyScore = nowSec
+      elseif remPTTL > 0 then
+        local cappedMs = math.min(cfg.q24TTL * 1000, remPTTL)
+        migratedLegacyPTTL = cappedMs
+        local remSec = math.ceil(cappedMs / 1000)
+        legacyScore = nowSec - math.max(0, cfg.q24TTL - remSec)
+      else
+        legacyScore = nowSec - cfg.q24TTL
       end
       local members = redis.call('SMEMBERS', q24)
       redis.call('DEL', q24)
-      for _, m in ipairs(members) do
-        redis.call('ZADD', q24, legacyScore, m)
+      if legacyScore > nowSec - cfg.q24TTL then
+        for _, m in ipairs(members) do
+          redis.call('ZADD', q24, legacyScore, m)
+        end
       end
     end
     redis.call('ZREMRANGEBYSCORE', q24, '-inf', nowSec - cfg.q24TTL)
     local card = redis.call('ZCARD', q24)
+    local refreshedOrAdded = false
     for item in string.gmatch(q24CSV, '[^,]+') do
-      if redis.call('ZSCORE', q24, item) ~= false then
-        redis.call('ZADD', q24, nowSec, item)
+      local existing = redis.call('ZSCORE', q24, item)
+      if existing ~= false then
+        local existingScore = tonumber(existing)
+        if existingScore == nil or nowSec > existingScore then
+          redis.call('ZADD', q24, nowSec, item)
+          refreshedOrAdded = true
+        elseif nowSec == existingScore then
+          refreshedOrAdded = true
+        end
       elseif card < cfg.maxQuotaMem then
         redis.call('ZADD', q24, nowSec, item)
         card = card + 1
+        refreshedOrAdded = true
       end
     end
     local newest = redis.call('ZREVRANGE', q24, 0, 0, 'WITHSCORES')
     if #newest >= 2 then
       local maxScore = tonumber(newest[2]) or nowSec
-      local ttlSec = math.floor(maxScore + cfg.q24TTL - nowSec)
-      if ttlSec < 1 then ttlSec = 1 end
-      if ttlSec > cfg.q24TTL then ttlSec = cfg.q24TTL end
-      redis.call('EXPIRE', q24, ttlSec)
+      local maxTTLMs = cfg.q24TTL * 1000
+      local ttlMs
+      if not refreshedOrAdded and migratedLegacyPTTL ~= nil and legacyScore ~= nil and maxScore <= legacyScore then
+        ttlMs = migratedLegacyPTTL
+      else
+        ttlMs = math.floor(maxScore + cfg.q24TTL - nowSec) * 1000
+      end
+      if ttlMs < 1 then ttlMs = 1 end
+      if ttlMs > maxTTLMs then ttlMs = maxTTLMs end
+      redis.call('PEXPIRE', q24, ttlMs)
     else
       redis.call('DEL', q24)
     end
   end
   if q10CSV ~= '' then
-    local remTTL = redis.call('TTL', q10)
+    local remPTTL = redis.call('PTTL', q10)
     local info = q10Info or inspectQ10(q10, nowSec, cfg.q10TTL)
     for _, k in ipairs(info.expired) do
       redis.call('HDEL', q10, k)
     end
     local active = info.active
     local activeCount = info.count
+    local migratedLegacyPTTL = nil
+    local migratedLegacyTS = nil
     if #info.legacy > 0 then
-      local inferredTS = nowSec
-      if remTTL > 0 then
-        inferredTS = nowSec - math.max(0, cfg.q10TTL - math.min(cfg.q10TTL, remTTL))
+      local inferredTS
+      if remPTTL == -1 then
+        inferredTS = nowSec
+      elseif remPTTL > 0 then
+        local cappedMs = math.min(cfg.q10TTL * 1000, remPTTL)
+        migratedLegacyPTTL = cappedMs
+        local remSec = math.ceil(cappedMs / 1000)
+        inferredTS = nowSec - math.max(0, cfg.q10TTL - remSec)
+      else
+        inferredTS = nowSec - cfg.q10TTL
       end
       local cutoff = nowSec - cfg.q10TTL
       if inferredTS <= cutoff then
@@ -225,9 +259,10 @@ local function chargeQuota(q24, q10, qs, nowSec, cfg, q24CSV, q10CSV, recSlow, s
           activeCount = activeCount - 1
         end
       else
-        if inferredTS == 1 then
+        if inferredTS <= 1 then
           inferredTS = 2
         end
+        migratedLegacyTS = inferredTS
         local legacyStr = string.format('%.0f', inferredTS)
         for _, k in ipairs(info.legacy) do
           redis.call('HSET', q10, k, legacyStr)
@@ -236,18 +271,27 @@ local function chargeQuota(q24, q10, qs, nowSec, cfg, q24CSV, q10CSV, recSlow, s
       end
     end
     local nowTS = nowSec
-    if nowTS == 1 then
+    if nowTS <= 1 then
       nowTS = 2
     end
     local nowTSStr = string.format('%.0f', nowTS)
+    local refreshedOrAdded = false
     for item in string.gmatch(q10CSV, '[^,]+') do
-      if active[item] ~= nil then
-        redis.call('HSET', q10, item, nowTSStr)
-        active[item] = nowTSStr
+      local existing = active[item]
+      if existing ~= nil then
+        local existingTS = tonumber(existing)
+        if existingTS == nil or nowTS > existingTS then
+          redis.call('HSET', q10, item, nowTSStr)
+          active[item] = nowTSStr
+          refreshedOrAdded = true
+        elseif nowTS == existingTS then
+          refreshedOrAdded = true
+        end
       elseif activeCount < cfg.maxQuotaMem then
         redis.call('HSET', q10, item, nowTSStr)
         active[item] = nowTSStr
         activeCount = activeCount + 1
+        refreshedOrAdded = true
       end
     end
     if activeCount <= 0 then
@@ -260,13 +304,18 @@ local function chargeQuota(q24, q10, qs, nowSec, cfg, q24CSV, q10CSV, recSlow, s
           maxTS = ts
         end
       end
-      local ttlSec = cfg.q10TTL
+      local maxTTLMs = cfg.q10TTL * 1000
+      local ttlMs = maxTTLMs
       if maxTS ~= nil then
-        ttlSec = math.floor(maxTS + cfg.q10TTL - nowSec)
+        if not refreshedOrAdded and migratedLegacyPTTL ~= nil and migratedLegacyTS ~= nil and maxTS <= migratedLegacyTS then
+          ttlMs = migratedLegacyPTTL
+        else
+          ttlMs = math.floor(maxTS + cfg.q10TTL - nowSec) * 1000
+        end
       end
-      if ttlSec < 1 then ttlSec = 1 end
-      if ttlSec > cfg.q10TTL then ttlSec = cfg.q10TTL end
-      redis.call('EXPIRE', q10, ttlSec)
+      if ttlMs < 1 then ttlMs = 1 end
+      if ttlMs > maxTTLMs then ttlMs = maxTTLMs end
+      redis.call('PEXPIRE', q10, ttlMs)
     end
   end
   if recSlow == 1 then
