@@ -57,7 +57,6 @@ const (
 	networkTTL             = 7 * 24 * time.Hour
 	churnWindow            = 24 * time.Hour
 	maxPerNetwork          = 200
-	maxCandidates          = 64
 	twinWatch              = 7 * 24 * time.Hour
 	maxProbationsPerDevice = 16
 	minEgressTracked       = 64
@@ -292,6 +291,20 @@ func (s *Store) netKey(owner, network string) string {
 	return s.prefix + "dev:net:" + s.tag(owner+":"+network)
 }
 
+func (s *Store) flaggedNetKey(owner, network string) string {
+	return s.prefix + "dev:fnet:" + s.tag(owner+":"+network)
+}
+
+// deviceBanSitesKey lists the sites that may hold a ban on the device.
+func (s *Store) deviceBanSitesKey(deviceDigest string) string {
+	return s.prefix + "dev:fsites:" + s.tag(deviceDigest)
+}
+
+// deviceNetworksKey maps each owner that observed the device to the last network it saw.
+func (s *Store) deviceNetworksKey(deviceDigest string) string {
+	return s.prefix + "dev:lastnets:" + s.tag(deviceDigest)
+}
+
 // Churn keys are sorted sets of churn times. They use new names because the former
 // "dev:churn:" and "dev:pchurn:" keys were plain counters.
 func (s *Store) churnKey(owner, deviceDigest string) string {
@@ -339,6 +352,9 @@ func (s *Store) PutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.I
 	for {
 		entity, target, err := s.tryPutBan(ctx, ban, ids, now, joined)
 		if !errors.Is(err, goredis.TxFailedErr) {
+			if err == nil && entity != "" {
+				s.indexBannedDevices(ctx, ban.Scope(), ids, now)
+			}
 			return entity, err
 		}
 		if (target != "" && !lostCreate) || (joined != "" && target != joined) {
@@ -1540,6 +1556,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 		if err != nil {
 			return err
 		}
+		s.indexBannedDevices(ctx, scope, []opentivec.Identifier{to}, now)
 	}
 	return nil
 }
@@ -2011,14 +2028,201 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 	}
 	// The network index lives in another Cluster slot, so it cannot join the transaction.
 	nk := s.netKey(owner, network)
-	pipe := s.client.Pipeline()
-	pipe.ZAdd(ctx, nk, goredis.Z{Score: float64(now.UnixMilli()), Member: deviceDigest})
-	pipe.ZRemRangeByRank(ctx, nk, 0, -(maxPerNetwork + 1))
-	pipe.Expire(ctx, nk, networkTTL)
-	if _, err := pipe.Exec(ctx); err != nil {
+	observedMs := now.UnixMilli()
+	if err := s.recordNetworkIndex(ctx, nk, deviceDigest, observedMs, maxPerNetwork, now); err != nil {
 		return 0, false, err
 	}
+	if err := updateDeviceNetworkScript.Run(ctx, s.client, []string{s.deviceNetworksKey(deviceDigest)},
+		owner, observedMs, network, networkTTL.Milliseconds()).Err(); err != nil {
+		return 0, false, err
+	}
+	flagged, err := s.flaggedDevices(ctx, owner, []string{deviceDigest})
+	if err != nil {
+		return 0, false, err
+	}
+	if flagged[deviceDigest] {
+		if err := s.recordNetworkIndex(ctx, s.flaggedNetKey(owner, network), deviceDigest, observedMs, maxPerNetwork, now); err != nil {
+			return 0, false, err
+		}
+	}
 	return churn, false, nil
+}
+
+var networkIndexScript = goredis.NewScript(`
+local key = KEYS[1]
+local member = ARGV[1]
+local score = tonumber(ARGV[2])
+local maxKeep = tonumber(ARGV[3])
+local ttlMs = tonumber(ARGV[4])
+local prev = tonumber(redis.call('ZSCORE', key, member))
+if not prev or score > prev then
+	redis.call('ZADD', key, score, member)
+	redis.call('ZREMRANGEBYRANK', key, 0, -(maxKeep + 1))
+	local cur = redis.call('PTTL', key)
+	if cur < 0 or ttlMs > cur then
+		redis.call('PEXPIRE', key, ttlMs)
+	end
+end
+return 1
+`)
+
+// updateDeviceNetworkScript keeps the newest observation of each owner as "<observedMs>|<network>"
+// and drops those that have left the network window.
+var updateDeviceNetworkScript = goredis.NewScript(`
+local key = KEYS[1]
+local owner = ARGV[1]
+local observedMs = tonumber(ARGV[2])
+local ttlMs = tonumber(ARGV[4])
+local entries = redis.call('HGETALL', key)
+for i = 1, #entries, 2 do
+	local prevMs = tonumber(string.match(entries[i + 1], '^(%d+)|'))
+	if entries[i] == owner then
+		if prevMs and observedMs < prevMs then
+			return 0
+		end
+	elseif not prevMs or prevMs <= observedMs - ttlMs then
+		redis.call('HDEL', key, entries[i])
+	end
+end
+redis.call('HSET', key, owner, ARGV[2] .. '|' .. ARGV[3])
+redis.call('PEXPIRE', key, ttlMs)
+return 1
+`)
+
+func decodeDeviceNetwork(raw string) (network string, observedMs int64, ok bool) {
+	msStr, net, hasSep := strings.Cut(raw, "|")
+	if !hasSep || net == "" {
+		return "", 0, false
+	}
+	ms, err := strconv.ParseInt(msStr, 10, 64)
+	if err != nil {
+		return "", 0, false
+	}
+	return net, ms, true
+}
+
+func (s *Store) recordNetworkIndex(ctx context.Context, key, member string, observedMs int64, maxKeep int, now time.Time) error {
+	ttlMs := observedMs + networkTTL.Milliseconds() - now.UnixMilli()
+	if ttlMs <= 0 {
+		return nil
+	}
+	if maxTTL := networkTTL.Milliseconds(); ttlMs > maxTTL {
+		ttlMs = maxTTL
+	}
+	return networkIndexScript.Run(ctx, s.client, []string{key},
+		member, observedMs, maxKeep, ttlMs).Err()
+}
+
+// banApplies reports whether a ban in scope can cover a device reported under owner. A site ban
+// also covers visitors of every tenant, whose reports do not say which site they came from.
+func banApplies(scope, owner string) bool {
+	return scope == owner || (isTenantScope(owner) && !isTenantScope(scope))
+}
+
+func isTenantScope(scope string) bool {
+	return strings.HasPrefix(scope, opentivec.TenantScope(""))
+}
+
+// flaggedDevices returns the devices of owner that have a ban history or are banned in the owner's
+// scope or, for a tenant, on a site recorded by indexBannedDevices. Recorded sites only say where
+// to look: the ban itself decides, so one left behind by a lift has no effect.
+func (s *Store) flaggedDevices(ctx context.Context, owner string, digests []string) (map[string]bool, error) {
+	flagged := make(map[string]bool, len(digests))
+	if len(digests) == 0 {
+		return flagged, nil
+	}
+	device := func(digest string) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest}
+	}
+	type check struct {
+		digest string
+		found  *goredis.IntCmd
+	}
+	run := func(pipe goredis.Pipeliner, checks []check) error {
+		if len(checks) == 0 {
+			return nil
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return err
+		}
+		for _, c := range checks {
+			if c.found.Val() > 0 {
+				flagged[c.digest] = true
+			}
+		}
+		return nil
+	}
+
+	pipe := s.client.Pipeline()
+	var checks []check
+	sites := make(map[string]*goredis.StringSliceCmd)
+	for _, digest := range digests {
+		id := device(digest)
+		checks = append(checks,
+			check{digest, pipe.Exists(ctx, s.historyKey(owner, id))},
+			check{digest, pipe.Exists(ctx, s.idKey(owner, id))})
+		if isTenantScope(owner) {
+			sites[digest] = pipe.ZRange(ctx, s.deviceBanSitesKey(digest), 0, -1)
+		}
+	}
+	if err := run(pipe, checks); err != nil {
+		return nil, err
+	}
+
+	pipe = s.client.Pipeline()
+	checks = nil
+	for digest, recorded := range sites {
+		if flagged[digest] {
+			continue
+		}
+		for _, site := range recorded.Val() {
+			checks = append(checks, check{digest, pipe.Exists(ctx, s.idKey(site, device(digest)))})
+		}
+	}
+	if err := run(pipe, checks); err != nil {
+		return nil, err
+	}
+	return flagged, nil
+}
+
+// indexBannedDevices makes a ban on the devices among ids in scope visible to later reports of
+// tenants, which do not know the site, and indexes the last network that each owner covered by
+// the ban observed. Those owners can differ from the one that banned the device, since a visitor
+// can report before signing in or under another tenant. A report stores its network before it
+// reads the sites, so one of the two always sees the other. It is best effort, since the ban
+// itself is already in effect. Lifts leave the entries behind: RecoverFingerprint ignores those
+// of devices that are no longer flagged.
+func (s *Store) indexBannedDevices(ctx context.Context, scope string, ids []opentivec.Identifier, now time.Time) {
+	for _, id := range uniqueIdentifiers(ids) {
+		if id.Kind != opentivec.KindDevice || id.Digest == "" {
+			continue
+		}
+		if !isTenantScope(scope) {
+			key := s.deviceBanSitesKey(id.Digest)
+			nowMs := now.UnixMilli()
+			pipe := s.client.Pipeline()
+			pipe.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(nowMs, 10))
+			pipe.ZAdd(ctx, key, goredis.Z{Score: float64(nowMs + maxBan.Milliseconds()), Member: scope})
+			pipe.PExpire(ctx, key, maxBan)
+			if _, err := pipe.Exec(ctx); err != nil {
+				return
+			}
+		}
+		// The networks are read only once the site is stored.
+		observed, err := s.client.HGetAll(ctx, s.deviceNetworksKey(id.Digest)).Result()
+		if err != nil {
+			return
+		}
+		for owner, raw := range observed {
+			network, observedMs, ok := decodeDeviceNetwork(raw)
+			if !ok || !banApplies(scope, owner) {
+				continue
+			}
+			if err := s.recordNetworkIndex(ctx, s.flaggedNetKey(owner, network), id.Digest, observedMs, maxPerNetwork, now); err != nil {
+				return
+			}
+		}
+	}
 }
 
 // RecoverFingerprint searches accountDevices and recent devices on network (last 7 days)
@@ -2037,23 +2241,38 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 	defer cancel()
 
 	candidates := append([]string(nil), accountDevices...)
+	// Devices found only in the flagged index count only while they are flagged.
+	flaggedOnly := make(map[string]bool)
 	if network != "" {
 		since := strconv.FormatInt(now.Add(-networkTTL).UnixMilli(), 10)
-		netCandidates, err := s.client.ZRevRangeByScore(ctx, s.netKey(owner, network), &goredis.ZRangeBy{
+		q := &goredis.ZRangeBy{
 			Min:   since,
 			Max:   "+inf",
-			Count: maxCandidates,
-		}).Result()
-		if err != nil {
+			Count: maxPerNetwork,
+		}
+		pipe := s.client.Pipeline()
+		flaggedCmd := pipe.ZRevRangeByScore(ctx, s.flaggedNetKey(owner, network), q)
+		netCmd := pipe.ZRevRangeByScore(ctx, s.netKey(owner, network), q)
+		if _, err := pipe.Exec(ctx); err != nil {
 			return opentivec.RecoverMatch{}, err
 		}
-		candidates = append(candidates, netCandidates...)
+		candidates = append(candidates, flaggedCmd.Val()...)
+		candidates = append(candidates, netCmd.Val()...)
+		for _, dev := range flaggedCmd.Val() {
+			flaggedOnly[dev] = true
+		}
+		for _, dev := range netCmd.Val() {
+			delete(flaggedOnly, dev)
+		}
+		for _, dev := range accountDevices {
+			delete(flaggedOnly, dev)
+		}
 	}
 
-	unique := make([]string, 0, min(len(candidates), maxCandidates))
+	unique := make([]string, 0, len(candidates))
 	seen := make(map[string]bool, len(candidates))
 	for _, dev := range candidates {
-		if seen[dev] || len(unique) >= maxCandidates {
+		if seen[dev] {
 			continue
 		}
 		seen[dev] = true
@@ -2072,7 +2291,8 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 		return opentivec.RecoverMatch{}, err
 	}
 
-	var match opentivec.RecoverMatch
+	var matches []opentivec.RecoverMatch
+	var unconfirmed []string
 	for i, cmd := range cmds {
 		fields, err := cmd.Result()
 		if err != nil {
@@ -2084,18 +2304,33 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 		id := fields["_id"]
 		delete(fields, "_id")
 		candidateFeats := fingerprint.Features(fields)
-		if id == "" || id == match.ID || !matcher.Same(candidateFeats, features) {
+		if id == "" || !matcher.Same(candidateFeats, features) {
+			continue
+		}
+		if flaggedOnly[unique[i]] {
+			unconfirmed = append(unconfirmed, unique[i])
+		}
+		matches = append(matches, opentivec.RecoverMatch{
+			ID:        id,
+			Device:    unique[i],
+			Account:   slices.Contains(accountDevices, unique[i]),
+			Candidate: maps.Clone(candidateFeats),
+		})
+	}
+	flagged, err := s.flaggedDevices(ctx, owner, unconfirmed)
+	if err != nil {
+		return opentivec.RecoverMatch{}, err
+	}
+
+	var match opentivec.RecoverMatch
+	for _, m := range matches {
+		if m.ID == match.ID || (flaggedOnly[m.Device] && !flagged[m.Device]) {
 			continue
 		}
 		if match.ID != "" {
 			return opentivec.RecoverMatch{}, nil
 		}
-		match = opentivec.RecoverMatch{
-			ID:        id,
-			Device:    unique[i],
-			Account:   slices.Contains(accountDevices, unique[i]),
-			Candidate: maps.Clone(candidateFeats),
-		}
+		match = m
 	}
 	return match, nil
 }

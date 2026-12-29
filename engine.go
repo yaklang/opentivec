@@ -519,16 +519,17 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 			dec.TwinSplit = true
 			dec.DeviceID = next.DeviceID
 			dec.DeviceIssued = next.IssuedAt
+			dec.Identifiers = replaceDeviceIdentifier(ids, e.deviceIdentifier(next.DeviceID))
 		}
 	}
 	if len(hits) > 0 || dec.TwinSplit {
 		dec.Trust = AssessTrust(TrustInput{ActiveBan: len(hits) > 0, TwinSplit: dec.TwinSplit, Signals: dec.Signals, SignalsUnknown: dec.SignalsUnknown}, e.trustCfg)
-		e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, risk, now, &dec)
+		e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, ids, snap, risk, now, &dec)
 		return dec, nil
 	}
 
 	dec.Trust = e.assessRequestTrust(ctx, r.Host, tenant, subject, deviceID, dec.DeviceIssued, dec.Signals, dec.SignalsUnknown, now)
-	e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, snap, risk, now, &dec)
+	e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, ids, snap, risk, now, &dec)
 
 	if len(ids) > 0 {
 		e.recordObservations(ctx, owner, ids, issued, sharedReason, releasedMs, now)
@@ -579,11 +580,20 @@ func (e *Engine) BanVisitor(ctx context.Context, r *http.Request, source, reason
 	tenant := e.tenant(r)
 	subject := e.subject(r)
 	session := e.session(r)
-	_, claims, _ := e.requestDeviceClaims(r, now)
+	_, claims, hasClaims := e.requestDeviceClaims(r, now)
 	deviceID := claims.DeviceID
+	owner := Owner(r.Host, tenant)
+	if hasClaims {
+		twin, err := e.isTwinCopy(ctx, owner, claims, now)
+		if err != nil {
+			return "", err
+		}
+		if twin {
+			deviceID = e.twinDeviceID(claims)
+		}
+	}
 
 	ids := e.buildIdentifiers(r, subject, deviceID, session, ip)
-	owner := Owner(r.Host, tenant)
 	sharedReason := e.sharedNetworkReason(ctx, r, owner, ip, now)
 
 	ban := Ban{
@@ -1439,12 +1449,7 @@ func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldClaims Dev
 	nextID := e.twinDeviceID(oldClaims)
 	from := e.deviceIdentifier(oldClaims.DeviceID)
 	to := e.deviceIdentifier(nextID)
-	// InheritBan would displace a ban the replacement already has.
-	hits, _, err := e.store.LookupBans(ctx, r.Host, e.tenant(r), []Identifier{to}, now)
-	if err == nil && len(hits) == 0 {
-		err = e.store.InheritBan(ctx, r.Host, e.tenant(r), from, to, now)
-	}
-	if err != nil {
+	if err := e.store.InheritBan(ctx, r.Host, e.tenant(r), from, to, now); err != nil {
 		// An unbanned replacement would let a banned twin escape; keep the old credential.
 		return "", DeviceTokenClaims{}
 	}
@@ -1467,7 +1472,7 @@ func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldClaims Dev
 	return tok, newClaims
 }
 
-func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner string, claims DeviceTokenClaims, snap *ModelSnapshot, risk DeviceRisk, now time.Time, dec *Decision) {
+func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner string, claims DeviceTokenClaims, requestIDs []Identifier, snap *ModelSnapshot, risk DeviceRisk, now time.Time, dec *Decision) {
 	var riskScorer *infer.RiskScorer
 	if snap != nil {
 		riskScorer = snap.RiskScorer
@@ -1494,7 +1499,7 @@ func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner str
 			ev.Decision = &telemetry.DecisionEvent{
 				DeviceDigest: devDigest,
 				TokenDigest:  e.tokenDigest(claims.TokenID),
-				Identifiers:  toTelemetryRefs(dec.Identifiers),
+				Identifiers:  toTelemetryRefs(requestIDs),
 				Allowed:      dec.Allowed,
 				Exempt:       dec.Exempt,
 				SharedNet:    dec.SharedNetwork,
@@ -1642,6 +1647,17 @@ func (e *Engine) emitTelemetry(ctx context.Context, now time.Time, owner string,
 func (e *Engine) deviceIdentifier(deviceID string) Identifier {
 	d := IdentityDigest(e.secret, KindDevice, deviceID)
 	return Identifier{Kind: KindDevice, Digest: d, Label: d[:8]}
+}
+
+func replaceDeviceIdentifier(ids []Identifier, dev Identifier) []Identifier {
+	out := slices.Clone(ids)
+	for i := range out {
+		if out[i].Kind == KindDevice {
+			out[i] = dev
+			return out
+		}
+	}
+	return append(out, dev)
 }
 
 func (e *Engine) issueDeviceClaims(w http.ResponseWriter, r *http.Request, claims DeviceTokenClaims, existingToken string, now time.Time) (string, DeviceTokenClaims) {

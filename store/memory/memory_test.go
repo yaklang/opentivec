@@ -1718,3 +1718,565 @@ func TestRecordMachine(t *testing.T) {
 		t.Fatalf("%d sightings kept: %v", len(got), got)
 	}
 }
+
+func TestRecoverFingerprintSearchesAllRetainedNetworkDevices(t *testing.T) {
+	ctx := context.Background()
+	s := memory.New()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	const (
+		host    = "example.com"
+		owner   = "example.com"
+		network = "192.0.2.0/24"
+	)
+
+	targetFeats := makeFeatures("target-device")
+	if _, err := s.StoreFingerprint(ctx, owner, "dig-target", "target-id", "tok-target", targetFeats, network, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Record additional devices within the per-network candidate set.
+	for i := range 100 {
+		t1 := now.Add(time.Duration(i+1) * time.Second)
+		dig := fmt.Sprintf("dig-other-%03d", i)
+		id := fmt.Sprintf("id-other-%03d", i)
+		if _, err := s.StoreFingerprint(ctx, owner, dig, id, "tok", makeFeatures(id), network, nil, t1); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	match, err := s.RecoverFingerprint(ctx, owner, targetFeats, network, []string{"acct-1", "acct-2"}, nil, now.Add(200*time.Second))
+	if err != nil || match.ID != "target-id" {
+		t.Fatalf("RecoverFingerprint with 100 newer devices: match=%+v err=%v", match, err)
+	}
+
+	// Flag the target device and verify it stays recoverable as newer unflagged devices are recorded.
+	banTime := now.Add(201 * time.Second)
+	if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{
+		{Kind: opentivec.KindDevice, Digest: "dig-target", TTLMs: time.Hour.Milliseconds()},
+	}, banTime); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 210 {
+		t1 := banTime.Add(time.Duration(i+1) * time.Second)
+		dig := fmt.Sprintf("dig-more-%03d", i)
+		id := fmt.Sprintf("id-more-%03d", i)
+		if _, err := s.StoreFingerprint(ctx, owner, dig, id, "tok", makeFeatures(id), network, nil, t1); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	match, err = s.RecoverFingerprint(ctx, owner, targetFeats, network, nil, nil, banTime.Add(220*time.Second))
+	if err != nil || match.ID != "target-id" {
+		t.Fatalf("RecoverFingerprint for flagged device after 210 newer devices: match=%+v err=%v", match, err)
+	}
+}
+
+func TestRecoverFingerprintBanPreservesNetworkWindow(t *testing.T) {
+	const (
+		host    = "example.com"
+		owner   = "example.com"
+		network = "192.0.2.0/24"
+	)
+
+	t.Run("ban_within_window_expires_at_original_observation", func(t *testing.T) {
+		ctx := context.Background()
+		s := memory.New()
+		start := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+		targetFeats := makeFeatures("target-device")
+		if _, err := s.StoreFingerprint(ctx, owner, "dig-target", "target-id", "tok-target", targetFeats, network, nil, start); err != nil {
+			t.Fatal(err)
+		}
+		// A later report without a network observation must not refresh the prior network timestamp.
+		if _, err := s.StoreFingerprint(ctx, owner, "dig-target", "target-id", "tok-target", targetFeats, "", nil, start.Add(5*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		banTime := start.Add(6 * 24 * time.Hour)
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{
+			{Kind: opentivec.KindDevice, Digest: "dig-target", TTLMs: (4 * 24 * time.Hour).Milliseconds()},
+		}, banTime); err != nil {
+			t.Fatal(err)
+		}
+
+		// Still within 7 days of the Day 0 observation.
+		day6h23 := start.Add(6*24*time.Hour + 23*time.Hour)
+		if match, err := s.RecoverFingerprint(ctx, owner, targetFeats, network, nil, nil, day6h23); err != nil || match.ID != "target-id" {
+			t.Fatalf("within 7d window: match=%+v err=%v, want target-id", match, err)
+		}
+
+		// Keep the flagged network index alive with a newer flagged device to verify per-device expiry.
+		otherFeats := makeFeatures("newer-flagged-device")
+		if _, err := s.StoreFingerprint(ctx, owner, "dig-other", "other-id", "tok-other", otherFeats, network, nil, day6h23); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{
+			{Kind: opentivec.KindDevice, Digest: "dig-other", TTLMs: (4 * 24 * time.Hour).Milliseconds()},
+		}, day6h23); err != nil {
+			t.Fatal(err)
+		}
+
+		// Day 8: target's network observation is past the 7-day window; newer device remains recoverable.
+		day8 := start.Add(8 * 24 * time.Hour)
+		if match, err := s.RecoverFingerprint(ctx, owner, targetFeats, network, nil, nil, day8); err != nil || match.ID != "" {
+			t.Fatalf("day 8 expired target: match=%+v err=%v, want empty", match, err)
+		}
+		if match, err := s.RecoverFingerprint(ctx, owner, otherFeats, network, nil, nil, day8); err != nil || match.ID != "other-id" {
+			t.Fatalf("day 8 newer flagged device: match=%+v err=%v, want other-id", match, err)
+		}
+	})
+
+	t.Run("ban_after_window_does_not_readd_expired_network", func(t *testing.T) {
+		ctx := context.Background()
+		s := memory.New()
+		start := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+		targetFeats := makeFeatures("delayed-ban-device")
+		if _, err := s.StoreFingerprint(ctx, owner, "dig-target", "target-id", "tok-target", targetFeats, network, nil, start); err != nil {
+			t.Fatal(err)
+		}
+
+		banTime := start.Add(8 * 24 * time.Hour)
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{
+			{Kind: opentivec.KindDevice, Digest: "dig-target", TTLMs: (4 * 24 * time.Hour).Milliseconds()},
+		}, banTime); err != nil {
+			t.Fatal(err)
+		}
+
+		day10 := start.Add(10 * 24 * time.Hour)
+		if match, err := s.RecoverFingerprint(ctx, owner, targetFeats, network, nil, nil, day10); err != nil || match.ID != "" {
+			t.Fatalf("day 10 after delayed ban: match=%+v err=%v, want empty", match, err)
+		}
+	})
+
+	t.Run("older_ban_does_not_shorten_newer_flagged_device_window", func(t *testing.T) {
+		ctx := context.Background()
+		s := memory.New()
+		start := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+		oldFeats := makeFeatures("old-device")
+		newFeats := makeFeatures("new-device")
+		if _, err := s.StoreFingerprint(ctx, owner, "dig-old", "old-id", "tok-old", oldFeats, network, nil, start); err != nil {
+			t.Fatal(err)
+		}
+
+		day5 := start.Add(5 * 24 * time.Hour)
+		if _, err := s.StoreFingerprint(ctx, owner, "dig-new", "new-id", "tok-new", newFeats, network, nil, day5); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{
+			{Kind: opentivec.KindDevice, Digest: "dig-new", TTLMs: (4 * 24 * time.Hour).Milliseconds()},
+		}, day5); err != nil {
+			t.Fatal(err)
+		}
+
+		day6 := start.Add(6 * 24 * time.Hour)
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{
+			{Kind: opentivec.KindDevice, Digest: "dig-old", TTLMs: (4 * 24 * time.Hour).Milliseconds()},
+		}, day6); err != nil {
+			t.Fatal(err)
+		}
+
+		day8 := start.Add(8 * 24 * time.Hour)
+		if match, err := s.RecoverFingerprint(ctx, owner, oldFeats, network, nil, nil, day8); err != nil || match.ID != "" {
+			t.Fatalf("day 8 old device: match=%+v err=%v, want empty", match, err)
+		}
+		if match, err := s.RecoverFingerprint(ctx, owner, newFeats, network, nil, nil, day8); err != nil || match.ID != "new-id" {
+			t.Fatalf("day 8 new device: match=%+v err=%v, want new-id", match, err)
+		}
+	})
+}
+
+func TestRecoverFingerprintOutOfOrderNetworkWrites(t *testing.T) {
+	const (
+		host       = "example.com"
+		owner      = "example.com"
+		network    = "192.0.2.0/24"
+		oldNetwork = "198.51.100.0/24"
+	)
+
+	for _, reverse := range []bool{false, true} {
+		name := "in_order"
+		if reverse {
+			name = "out_of_order"
+		}
+		t.Run("normal_device/"+name, func(t *testing.T) {
+			ctx := context.Background()
+			s := memory.New()
+			base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			targetFeats := makeFeatures("target-device")
+			otherFeats := makeFeatures("other-device")
+
+			first, second := base, base.Add(time.Second)
+			if reverse {
+				first, second = second, first
+			}
+			if _, err := s.StoreFingerprint(ctx, owner, "dig-target", "target-id", "tok-target", targetFeats, network, nil, first); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.StoreFingerprint(ctx, owner, "dig-target", "target-id", "tok-target", targetFeats, network, nil, second); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.StoreFingerprint(ctx, owner, "dig-other", "other-id", "tok-other", otherFeats, network, nil, base.Add(2*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+
+			inWindow := base.Add(7*24*time.Hour + 500*time.Millisecond)
+			if match, err := s.RecoverFingerprint(ctx, owner, targetFeats, network, nil, nil, inWindow); err != nil || match.ID != "target-id" {
+				t.Fatalf("within 7d of newer observation: match=%+v err=%v, want target-id", match, err)
+			}
+			afterWindow := base.Add(7*24*time.Hour + 1500*time.Millisecond)
+			if match, err := s.RecoverFingerprint(ctx, owner, targetFeats, network, nil, nil, afterWindow); err != nil || match.ID != "" {
+				t.Fatalf("past 7d of newer observation: match=%+v err=%v, want empty", match, err)
+			}
+		})
+
+		for _, sameNetwork := range []bool{true, false} {
+			netCase := "different_network"
+			if sameNetwork {
+				netCase = "same_network"
+			}
+			t.Run("flagged_after_writes/"+netCase+"/"+name, func(t *testing.T) {
+				ctx := context.Background()
+				s := memory.New()
+				base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+				targetFeats := makeFeatures("target-device")
+
+				olderNet := oldNetwork
+				if sameNetwork {
+					olderNet = network
+				}
+				type write struct {
+					at  time.Time
+					net string
+				}
+				writes := []write{
+					{at: base, net: olderNet},
+					{at: base.Add(time.Second), net: network},
+				}
+				if reverse {
+					writes[0], writes[1] = writes[1], writes[0]
+				}
+				for _, w := range writes {
+					if _, err := s.StoreFingerprint(ctx, owner, "dig-target", "target-id", "tok-target", targetFeats, w.net, nil, w.at); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				banTime := base.Add(6 * 24 * time.Hour)
+				if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{
+					{Kind: opentivec.KindDevice, Digest: "dig-target", TTLMs: (4 * 24 * time.Hour).Milliseconds()},
+				}, banTime); err != nil {
+					t.Fatal(err)
+				}
+				for i := range 210 {
+					t1 := banTime.Add(time.Duration(i+1) * time.Second)
+					dig := fmt.Sprintf("dig-more-%03d", i)
+					id := fmt.Sprintf("id-more-%03d", i)
+					if _, err := s.StoreFingerprint(ctx, owner, dig, id, "tok", makeFeatures(id), network, nil, t1); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				inWindow := base.Add(7*24*time.Hour + 500*time.Millisecond)
+				if match, err := s.RecoverFingerprint(ctx, owner, targetFeats, network, nil, nil, inWindow); err != nil || match.ID != "target-id" {
+					t.Fatalf("flagged within 7d of newer observation: match=%+v err=%v, want target-id", match, err)
+				}
+				afterWindow := base.Add(7*24*time.Hour + 1500*time.Millisecond)
+				if match, err := s.RecoverFingerprint(ctx, owner, targetFeats, network, nil, nil, afterWindow); err != nil || match.ID != "" {
+					t.Fatalf("flagged past 7d of newer observation: match=%+v err=%v, want empty", match, err)
+				}
+			})
+		}
+	}
+}
+
+func TestLiftEntityClearsAllFlaggedNetworks(t *testing.T) {
+	const (
+		host     = "example.com"
+		networkA = "192.0.2.0/24"
+		networkB = "198.51.100.0/24"
+	)
+	for _, tc := range []struct {
+		name      string
+		tenant    string
+		networks  []string
+		secondBan bool
+		want      string
+	}{
+		{name: "same_network", networks: []string{networkA}, want: "id-plain"},
+		{name: "moved_network", networks: []string{networkA, networkB}, want: "id-plain"},
+		{name: "moved_network_tenant", tenant: "acme", networks: []string{networkA, networkB}, want: "id-plain"},
+		// The device is still banned, so it stays a candidate and the match stays ambiguous.
+		{name: "other_scope_still_banned", tenant: "acme", networks: []string{networkA, networkB}, secondBan: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			s := memory.New()
+			owner := opentivec.Owner(host, tc.tenant)
+			feats := makeFeatures("shared-device")
+			store := func(digest, id string, f fingerprint.Features, network string) {
+				t.Helper()
+				now = now.Add(time.Second)
+				if _, err := s.StoreFingerprint(ctx, owner, digest, id, "tok", f, network, nil, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			store("dig-lifted", "id-lifted", feats, networkA)
+			dev := []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: "dig-lifted", TTLMs: time.Hour.Milliseconds()}}
+			ban := opentivec.Ban{Host: host, Tenant: tc.tenant}
+			entity, err := s.PutBan(ctx, ban, dev, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.secondBan {
+				if _, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tc.tenant, TenantScope: true}, dev, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, network := range tc.networks {
+				store("dig-lifted", "id-lifted", feats, network)
+			}
+			if err := s.LiftEntity(ctx, ban.Scope(), entity, now); err != nil {
+				t.Fatal(err)
+			}
+
+			// Newer devices push the lifted one out of the regular index of network A.
+			for i := range 200 {
+				id := fmt.Sprintf("other-%03d", i)
+				store("dig-"+id, id, makeFeatures(id), networkA)
+			}
+			store("dig-plain", "id-plain", feats, networkA)
+
+			match, err := s.RecoverFingerprint(ctx, owner, feats, networkA, nil, nil, now)
+			if err != nil || match.ID != tc.want {
+				t.Fatalf("match=%+v err=%v, want %q", match, err, tc.want)
+			}
+		})
+	}
+}
+
+// Bans that leave no history for the device and are stored outside the owner's scope must still
+// keep it a recovery candidate on networks it reports from later.
+func TestRecoverFingerprintFindsJoinedAndInheritedBans(t *testing.T) {
+	const (
+		site     = "example.com"
+		networkA = "192.0.2.0/24"
+		networkB = "198.51.100.0/24"
+	)
+	device := func(digest string) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: (5 * time.Hour).Milliseconds()}
+	}
+	ip := opentivec.Identifier{Kind: opentivec.KindIP, Digest: "ip", TTLMs: (5 * time.Hour).Milliseconds()}
+	for _, tenant := range []string{"", "acme"} {
+		for _, how := range []string{"joined", "inherited"} {
+			for _, reportFirst := range []bool{false, true} {
+				for _, lifted := range []bool{false, true} {
+
+					t.Run(fmt.Sprintf("%s/tenant=%q/report_first=%t/lifted=%t", how, tenant, reportFirst, lifted), func(t *testing.T) {
+						ctx := context.Background()
+						now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+						s := memory.New()
+						owner := opentivec.Owner(site, tenant)
+						ban := opentivec.Ban{Host: site, Tenant: tenant}
+						feats := makeFeatures("shared-device")
+						store := func(digest, id string, f fingerprint.Features, network string) {
+							t.Helper()
+							now = now.Add(time.Second)
+							if _, err := s.StoreFingerprint(ctx, owner, digest, id, "tok", f, network, nil, now); err != nil {
+								t.Fatal(err)
+							}
+						}
+
+						recoverOn := networkB
+						if reportFirst {
+							recoverOn = networkA // The only report precedes the ban.
+							store("dig-second", "id-second", feats, networkA)
+						}
+						entity, err := s.PutBan(ctx, ban, []opentivec.Identifier{device("dig-first"), ip}, now)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if how == "joined" {
+							joined, err := s.PutBan(ctx, ban, []opentivec.Identifier{device("dig-second"), ip}, now)
+							if err != nil || joined != entity {
+								t.Fatalf("joined %q err=%v, want %q", joined, err, entity)
+							}
+						} else if err := s.InheritBan(ctx, site, tenant, device("dig-first"), device("dig-second"), now); err != nil {
+							t.Fatal(err)
+						}
+						if !reportFirst {
+							store("dig-second", "id-second", feats, networkB)
+						}
+						want := "id-second"
+						if lifted {
+							if err := s.LiftEntity(ctx, ban.Scope(), entity, now); err != nil {
+								t.Fatal(err)
+							}
+							// A report after the lift must not be taken for a banned one.
+							store("dig-second", "id-second", feats, recoverOn)
+							want = ""
+						}
+						for i := range 210 {
+							id := fmt.Sprintf("other-%03d", i)
+							store("dig-"+id, id, makeFeatures(id), recoverOn)
+						}
+						match, err := s.RecoverFingerprint(ctx, owner, feats, recoverOn, nil, nil, now)
+						if err != nil || match.ID != want {
+							t.Fatalf("match=%+v err=%v, want %q", match, err, want)
+						}
+					})
+
+				}
+			}
+		}
+	}
+}
+
+// One tenant can serve several sites, and each site keeps its own ban.
+func TestLiftEntityKeepsDeviceBannedOnAnotherSite(t *testing.T) {
+	const network = "192.0.2.0/24"
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	s := memory.New()
+	owner := opentivec.Owner("a.example.com", "acme")
+	feats := makeFeatures("shared-device")
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dig-banned", TTLMs: (5 * time.Hour).Milliseconds()}
+	entities := make(map[string]string)
+	for _, host := range []string{"a.example.com", "b.example.com"} {
+		entity, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: "acme"}, []opentivec.Identifier{dev}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entities[host] = entity
+	}
+	store := func(digest, id string, f fingerprint.Features) {
+		t.Helper()
+		now = now.Add(time.Second)
+		if _, err := s.StoreFingerprint(ctx, owner, digest, id, "tok", f, network, nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store(dev.Digest, "id-banned", feats)
+	for _, step := range []struct{ host, want string }{{"a.example.com", "id-banned"}, {"b.example.com", ""}} {
+		if err := s.LiftEntity(ctx, step.host, entities[step.host], now); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 210 {
+			id := fmt.Sprintf("other-%03d", i)
+			store("dig-"+id, id, makeFeatures(id))
+		}
+		match, err := s.RecoverFingerprint(ctx, owner, feats, network, nil, nil, now)
+		if err != nil || match.ID != step.want {
+			t.Fatalf("after lift on %s: match=%+v err=%v, want %q", step.host, match, err, step.want)
+		}
+	}
+
+}
+
+// A ban covers its whole scope, so the owner that reports a device can differ from the one that
+// banned it: a visitor can sign in between the two, or be served by several tenants of a site.
+func TestRecoverFingerprintFindsBansByOtherOwners(t *testing.T) {
+	const (
+		site    = "example.com"
+		network = "192.0.2.0/24"
+	)
+	for _, tc := range []struct {
+		name         string
+		reportTenant string
+		ban          opentivec.Ban
+		covered      bool
+	}{
+		{"site_report_tenant_ban", "", opentivec.Ban{Host: site, Tenant: "acme"}, true},
+		{"tenant_report_site_ban", "acme", opentivec.Ban{Host: site}, true},
+		{"other_tenant_ban", "acme", opentivec.Ban{Host: site, Tenant: "other"}, true},
+		{"other_tenant_scope", "acme", opentivec.Ban{Host: site, Tenant: "other", TenantScope: true}, false},
+		{"other_site", "", opentivec.Ban{Host: "b.example.com", Tenant: "acme"}, false},
+	} {
+		for _, reportFirst := range []bool{false, true} {
+			for _, lifted := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/report_first=%t/lifted=%t", tc.name, reportFirst, lifted), func(t *testing.T) {
+					ctx := context.Background()
+					now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+					s := memory.New()
+					owner := opentivec.Owner(site, tc.reportTenant)
+					feats := makeFeatures("shared-device")
+					store := func(digest, id string, f fingerprint.Features) {
+						t.Helper()
+						now = now.Add(time.Second)
+						if _, err := s.StoreFingerprint(ctx, owner, digest, id, "tok", f, network, nil, now); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if reportFirst {
+						store("dig-banned", "id-banned", feats)
+					}
+					dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dig-banned", TTLMs: (5 * time.Hour).Milliseconds()}
+					entity, err := s.PutBan(ctx, tc.ban, []opentivec.Identifier{dev}, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reportFirst {
+						store("dig-banned", "id-banned", feats)
+					}
+					want := ""
+					if tc.covered && !lifted {
+						want = "id-banned"
+					}
+					if lifted {
+						if err := s.LiftEntity(ctx, tc.ban.Scope(), entity, now); err != nil {
+							t.Fatal(err)
+						}
+					}
+					for i := range 210 {
+						id := fmt.Sprintf("other-%03d", i)
+						store("dig-"+id, id, makeFeatures(id))
+					}
+					match, err := s.RecoverFingerprint(ctx, owner, feats, network, nil, nil, now)
+					if err != nil || match.ID != want {
+						t.Fatalf("match=%+v err=%v, want %q", match, err, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A device that joined a ban has no ban history, so it stops being flagged when the ban expires.
+func TestRecoverFingerprintIgnoresExpiredJoinedBan(t *testing.T) {
+	const network = "192.0.2.0/24"
+	ctx := t.Context()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	s := memory.New()
+	feats := makeFeatures("shared-device")
+	store := func(digest, id string, f fingerprint.Features) {
+		t.Helper()
+		now = now.Add(time.Second)
+		if _, err := s.StoreFingerprint(ctx, "example.com", digest, id, "tok", f, network, nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ttl := time.Hour.Milliseconds()
+	ip := opentivec.Identifier{Kind: opentivec.KindIP, Digest: "ip", TTLMs: ttl}
+	for _, digest := range []string{"dig-first", "dig-joined"} {
+		ids := []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl}, ip}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com"}, ids, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store("dig-joined", "id-joined", feats)
+	now = now.Add(2 * time.Hour)
+	// Newer devices push the joined one out of the regular index.
+	for i := range 200 {
+		id := fmt.Sprintf("other-%03d", i)
+		store("dig-"+id, id, makeFeatures(id))
+	}
+	store("dig-plain", "id-plain", feats)
+	match, err := s.RecoverFingerprint(ctx, "example.com", feats, network, nil, nil, now)
+	if err != nil || match.ID != "id-plain" {
+		t.Fatalf("match=%+v err=%v, want id-plain", match, err)
+	}
+}
