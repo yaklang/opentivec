@@ -732,6 +732,9 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 			newTok, newClaims := e.splitTwin(w, r, c, now)
 			return newTok, newClaims, SourceTwinSplit
 		}
+		if newTok, newClaims, src := e.recoverSharedDevice(w, r, owner, tok, c, features, snap, now); src != "" {
+			return newTok, newClaims, src
+		}
 		if domain := MatchCookieDomain(r.Host, e.cookieDomains); domain != "" {
 			if _, domainOK := OpenDeviceTokenClaims(e.secret, domain, tok, e.deviceLifetime, now); !domainOK && !e.otherDeviceOnDomain(r, now) {
 				newTok, sealed := e.issueDeviceClaims(w, r, c, "", now)
@@ -750,6 +753,9 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 		if twin {
 			newTok, newClaims := e.splitTwin(w, r, c, now)
 			return newTok, newClaims, SourceTwinSplit
+		}
+		if newTok, newClaims, src := e.recoverSharedDevice(w, r, owner, restoreToken, c, features, snap, now); src != "" {
+			return newTok, newClaims, src
 		}
 		targetScope := SiteScope(r.Host)
 		if domain := MatchCookieDomain(r.Host, e.cookieDomains); domain != "" {
@@ -770,31 +776,8 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 		return "", DeviceTokenClaims{}, SourceRecoverDenied
 	}
 	if len(match.ID) == deviceIDHexLen {
-		// Seal first but do not expose the recovered credential until the
-		// store can isolate its observations from the confirmed baseline.
-		tok, sealed := e.issueDeviceClaims(nil, r, DeviceTokenClaims{
-			DeviceID:  match.ID,
-			IssuedAt:  now,
-			ExpiresAt: now.Add(e.deviceLifetime),
-		}, "", now)
-		devDigest := IdentityDigest(e.secret, KindDevice, match.ID)
-		tokDigest := e.tokenDigest(sealed.TokenID)
-		if tok != "" && e.store.MarkRecovered(ctx, owner, devDigest, tokDigest, sealed.IssuedAt, sealed.ExpiresAt) == nil {
-			e.issueDeviceClaims(w, r, sealed, tok, now)
-			e.emitTelemetry(ctx, now, owner, telemetry.KindRecover, func(ev *telemetry.Event) {
-				ev.Recover = &telemetry.RecoverEvent{
-					DeviceDigest: devDigest,
-					TokenDigest:  tokDigest,
-					Candidate:    maps.Clone(match.Candidate),
-					Current:      maps.Clone(features),
-					Account:      match.Account,
-				}
-			})
-			return tok, sealed, SourceRecover
-		}
-		// A fresh identity would erase the flagged device's ban history.
-		if flagged, err := e.store.Flagged(ctx, r.Host, e.tenant(r), Identifier{Kind: KindDevice, Digest: match.Device}, now); err != nil || flagged {
-			return "", DeviceTokenClaims{}, SourceRecoverDenied
+		if tok, sealed, src := e.issueRecovered(w, r, owner, match, features, false, now); src != "" {
+			return tok, sealed, src
 		}
 	}
 
@@ -805,6 +788,86 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 		ExpiresAt: now.Add(e.deviceLifetime),
 	}, "", now)
 	return tok, sealed, SourceFresh
+}
+
+// issueRecovered issues a credential for the matched device, on a host-only cookie if hostOnly.
+// The source is empty when registration failed for a device that is not flagged.
+func (e *Engine) issueRecovered(w http.ResponseWriter, r *http.Request, owner string, match RecoverMatch, features fingerprint.Features, hostOnly bool, now time.Time) (string, DeviceTokenClaims, string) {
+	ctx := r.Context()
+	// Seal first but do not expose the recovered credential until the
+	// store can isolate its observations from the confirmed baseline.
+	tok, sealed := e.issueScopedClaims(nil, r, DeviceTokenClaims{
+		DeviceID:  match.ID,
+		IssuedAt:  now,
+		ExpiresAt: now.Add(e.deviceLifetime),
+	}, "", hostOnly, now)
+	devDigest := IdentityDigest(e.secret, KindDevice, match.ID)
+	tokDigest := e.tokenDigest(sealed.TokenID)
+	if tok != "" && e.store.MarkRecovered(ctx, owner, devDigest, tokDigest, sealed.IssuedAt, sealed.ExpiresAt) == nil {
+		e.issueScopedClaims(w, r, sealed, tok, hostOnly, now)
+		e.emitTelemetry(ctx, now, owner, telemetry.KindRecover, func(ev *telemetry.Event) {
+			ev.Recover = &telemetry.RecoverEvent{
+				DeviceDigest: devDigest,
+				TokenDigest:  tokDigest,
+				Candidate:    maps.Clone(match.Candidate),
+				Current:      maps.Clone(features),
+				Account:      match.Account,
+			}
+		})
+		return tok, sealed, SourceRecover
+	}
+	// Another identity would erase the flagged device's ban history.
+	if flagged, err := e.store.Flagged(ctx, r.Host, e.tenant(r), Identifier{Kind: KindDevice, Digest: match.Device}, now); err != nil || flagged {
+		return "", DeviceTokenClaims{}, SourceRecoverDenied
+	}
+	return "", DeviceTokenClaims{}, ""
+}
+
+// recoverSharedDevice applies fingerprint recovery to a parent domain credential whose device has no
+// fingerprint under owner yet. Such a device is new to this site even though another subdomain issued
+// it, so a flagged device of this site is recovered as it is for a visitor without a credential.
+// The source is empty when the credential stays in use, as it does with a Store that does not
+// implement DeviceRiskStore.
+func (e *Engine) recoverSharedDevice(w http.ResponseWriter, r *http.Request, owner, token string, claims DeviceTokenClaims, features fingerprint.Features, snap *ModelSnapshot, now time.Time) (string, DeviceTokenClaims, string) {
+	domain := MatchCookieDomain(r.Host, e.cookieDomains)
+	if domain == "" || len(features) == 0 {
+		return "", DeviceTokenClaims{}, ""
+	}
+	if _, shared := OpenDeviceTokenClaims(e.secret, domain, token, e.deviceLifetime, now); !shared {
+		return "", DeviceTokenClaims{}, ""
+	}
+	if _, ok := e.store.(DeviceRiskStore); !ok {
+		return "", DeviceTokenClaims{}, ""
+	}
+	ctx := r.Context()
+	known, err := e.deviceRisk(ctx, owner, claims, now)
+	if err == nil && len(known.Features) > 0 {
+		return "", DeviceTokenClaims{}, ""
+	}
+	var match RecoverMatch
+	if err == nil {
+		match, err = e.recoverDeviceMatch(ctx, r, owner, features, e.fpProfileMatcher(snap), now)
+	}
+	if err == nil && (len(match.ID) != deviceIDHexLen || match.ID == claims.DeviceID) {
+		return "", DeviceTokenClaims{}, ""
+	}
+	var matchFlagged, currentFlagged bool
+	if err == nil {
+		// Matches among the account's devices need not be flagged.
+		matchFlagged, err = e.store.Flagged(ctx, r.Host, e.tenant(r), Identifier{Kind: KindDevice, Digest: match.Device}, now)
+	}
+	if err == nil && matchFlagged {
+		currentFlagged, err = e.store.Flagged(ctx, r.Host, e.tenant(r), e.deviceIdentifier(claims.DeviceID), now)
+	}
+	if err != nil {
+		// A failed lookup cannot rule out a flagged device.
+		return "", DeviceTokenClaims{}, SourceRecoverDenied
+	}
+	if !matchFlagged || currentFlagged {
+		return "", DeviceTokenClaims{}, ""
+	}
+	// The parent domain cookie still carries the device's bans on other subdomains.
+	return e.issueRecovered(w, r, owner, match, features, true, now)
 }
 
 // RecordFingerprint records an observation for the signed device cookie on r.
@@ -1539,11 +1602,17 @@ func (e *Engine) deviceIdentifier(deviceID string) Identifier {
 }
 
 func (e *Engine) issueDeviceClaims(w http.ResponseWriter, r *http.Request, claims DeviceTokenClaims, existingToken string, now time.Time) (string, DeviceTokenClaims) {
+	return e.issueScopedClaims(w, r, claims, existingToken, e.otherDeviceOnDomain(r, now), now)
+}
+
+// issueScopedClaims issues a parent domain credential if the host has one configured and hostOnly
+// is false, and a host-only credential otherwise.
+func (e *Engine) issueScopedClaims(w http.ResponseWriter, r *http.Request, claims DeviceTokenClaims, existingToken string, hostOnly bool, now time.Time) (string, DeviceTokenClaims) {
 	domain := MatchCookieDomain(r.Host, e.cookieDomains)
 	key := domain
 	if domain == "" {
 		key = SiteScope(r.Host)
-	} else if e.otherDeviceOnDomain(r, now) {
+	} else if hostOnly {
 		key, domain = hostOnlyScope(r.Host, domain), ""
 	}
 	token := existingToken
