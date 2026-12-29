@@ -290,7 +290,8 @@ type RiskDatasetOptions struct {
 	// ScopedCandidateLosses maps identifier keys (owner + "\x00" + kind + "\x00" + digest, or
 	// owner wildcard owner + "\x00*\x00*") to time spans of overflow-evicted candidate DecisionEvents.
 	ScopedCandidateLosses map[string][]telemetry.TimeRange
-	// MaxEntityCleanWeight optionally caps the total y=0 clean-decision weight contributed by a single entity.
+	// MaxEntityCleanWeight optionally caps the total sample weight contributed by a single entity
+	// per class (positive and negative).
 	MaxEntityCleanWeight float64
 }
 
@@ -808,7 +809,6 @@ func BuildRiskDataset(events []telemetry.Event, opts RiskDatasetOptions) *RiskDa
 	// A missing/evicted BanEvent at T_ban can quarantine decisions in [T_ban - QuarantineWindow, T_ban + QuarantineWindow]
 	// or consume a trigger decision in [T_ban - TriggerWindow, T_ban].
 	forwardLossHorizon := max(quarantineWin, max(opts.MinMaturity, triggerWin))
-	cleanIdxByEntity := make(map[string][]int)
 	for idx, td := range decisions {
 		if observed.used[idx] || !td.ev.Allowed || td.ev.Exempt {
 			continue
@@ -835,7 +835,6 @@ func BuildRiskDataset(events []telemetry.Event, opts RiskDatasetOptions) *RiskDa
 			ds.LossTaintedDecisions++
 			continue
 		}
-		sIdx := len(ds.Samples)
 		ds.Samples = append(ds.Samples, RiskSample{
 			Owner:     td.owner,
 			EntityKey: entKey,
@@ -846,26 +845,40 @@ func BuildRiskDataset(events []telemetry.Event, opts RiskDatasetOptions) *RiskDa
 			Weight:    1.0,
 			Time:      td.time,
 		})
-		cleanIdxByEntity[entKey] = append(cleanIdxByEntity[entKey], sIdx)
 		ds.Negatives++
 	}
 
-	if opts.MaxEntityCleanWeight > 0 {
-		for _, idxs := range cleanIdxByEntity {
+	if opts.MaxEntityCleanWeight > 0 && finite(opts.MaxEntityCleanWeight) {
+		capRiskEntityWeights(ds, opts.MaxEntityCleanWeight)
+	}
+
+	return ds
+}
+
+func capRiskEntityWeights(ds *RiskDataset, maxW float64) {
+	posByEntity := make(map[string][]int)
+	negByEntity := make(map[string][]int)
+	for i, s := range ds.Samples {
+		if s.Label >= 0.5 {
+			posByEntity[s.EntityKey] = append(posByEntity[s.EntityKey], i)
+		} else {
+			negByEntity[s.EntityKey] = append(negByEntity[s.EntityKey], i)
+		}
+	}
+	for _, groups := range []map[string][]int{posByEntity, negByEntity} {
+		for _, idxs := range groups {
 			var total float64
 			for _, sIdx := range idxs {
 				total += ds.Samples[sIdx].Weight
 			}
-			if total > opts.MaxEntityCleanWeight {
-				scale := opts.MaxEntityCleanWeight / total
+			if total > maxW {
+				scale := maxW / total
 				for _, sIdx := range idxs {
 					ds.Samples[sIdx].Weight *= scale
 				}
 			}
 		}
 	}
-
-	return ds
 }
 
 // SplitRiskDatasetByEntity deterministically partitions ds into entity-disjoint train and

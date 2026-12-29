@@ -1,9 +1,11 @@
 package train
 
 import (
+	"fmt"
 	"math"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/infer"
@@ -207,5 +209,137 @@ func TestRiskGateMinimumsUseWeight(t *testing.T) {
 		if gate := EvaluateRiskIncumbentGate(ds, scorer, scorer, 10, 10); gate.Reason != c.reason {
 			t.Errorf("%s: incumbent gate %+v, want %s", c.name, gate, c.reason)
 		}
+	}
+}
+
+func TestRiskEntityWeightCapAppliesToAllClasses(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	var events []telemetry.Event
+
+	// One entity emits many repeated ban events on the same entity ID.
+	for i := range 20 {
+		events = append(events, telemetry.Event{
+			ID:    fmt.Sprintf("ban-repeat-%d", i),
+			Kind:  telemetry.KindBan,
+			Time:  t0.Add(time.Duration(i) * time.Second),
+			Owner: "app.example",
+			Ban: &telemetry.BanEvent{
+				Scope:       "app.example",
+				EntityID:    "ent-repeat",
+				Identifiers: []telemetry.DigestRef{{Kind: "device", Digest: "dev-repeat"}},
+				Trigger:     &telemetry.RiskFeatures{HeaderMismatch: true},
+			},
+		})
+	}
+	// Ten distinct positive entities with a different feature.
+	for i := range 10 {
+		dev := fmt.Sprintf("dev-pos-%d", i)
+		events = append(events, telemetry.Event{
+			ID:    fmt.Sprintf("ban-pos-%d", i),
+			Kind:  telemetry.KindBan,
+			Time:  t0.Add(time.Minute + time.Duration(i)*time.Second),
+			Owner: "app.example",
+			Ban: &telemetry.BanEvent{
+				Scope:       "app.example",
+				EntityID:    fmt.Sprintf("ent-pos-%d", i),
+				Identifiers: []telemetry.DigestRef{{Kind: "device", Digest: dev}},
+				Trigger:     &telemetry.RiskFeatures{ProtoTamper: true},
+			},
+		})
+	}
+	// One entity with repeated false-positive lifts and a mature clean decision.
+	for i := range 5 {
+		entID := fmt.Sprintf("ent-fp-%d", i)
+		events = append(events,
+			telemetry.Event{
+				ID:    fmt.Sprintf("ban-fp-%d", i),
+				Kind:  telemetry.KindBan,
+				Time:  t0.Add(2*time.Minute + time.Duration(i)*time.Second),
+				Owner: "app.example",
+				Ban: &telemetry.BanEvent{
+					Scope:       "app.example",
+					EntityID:    entID,
+					Identifiers: []telemetry.DigestRef{{Kind: "device", Digest: "dev-fp"}},
+					Trigger:     &telemetry.RiskFeatures{CanvasNoise: true},
+				},
+			},
+			telemetry.Event{
+				ID:    fmt.Sprintf("lift-fp-%d", i),
+				Kind:  telemetry.KindLift,
+				Time:  t0.Add(3*time.Minute + time.Duration(i)*time.Second),
+				Owner: "app.example",
+				Lift: &telemetry.LiftEvent{
+					Scope:         "app.example",
+					EntityID:      entID,
+					FalsePositive: true,
+				},
+			},
+		)
+	}
+	// Ten distinct clean negative entities.
+	for i := range 10 {
+		events = append(events, telemetry.Event{
+			ID:    fmt.Sprintf("clean-%d", i),
+			Kind:  telemetry.KindDecision,
+			Time:  t0.Add(4*time.Minute + time.Duration(i)*time.Second),
+			Owner: "app.example",
+			Decision: &telemetry.DecisionEvent{
+				DeviceDigest: fmt.Sprintf("dev-clean-%d", i),
+				Allowed:      true,
+			},
+		})
+	}
+
+	const maxW = 4.0
+	ds := BuildRiskDataset(events, RiskDatasetOptions{
+		MaxEntityCleanWeight: maxW,
+	})
+
+	posW := make(map[string]float64)
+	negW := make(map[string]float64)
+	for _, s := range ds.Samples {
+		if s.Label >= 0.5 {
+			posW[s.EntityKey] += s.Weight
+		} else {
+			negW[s.EntityKey] += s.Weight
+		}
+	}
+	if got := posW["app.example\x00device:dev-repeat"]; math.Abs(got-maxW) > 1e-9 {
+		t.Fatalf("repeated positive entity weight = %v, want %v", got, maxW)
+	}
+	if got := negW["app.example\x00device:dev-fp"]; math.Abs(got-maxW) > 1e-9 {
+		t.Fatalf("repeated false-positive lift entity weight = %v, want %v", got, maxW)
+	}
+
+	// A scorer focused only on the repeated entity must not beat one focused on the distinct entities.
+	scorerFor := func(in infer.RiskInput) *infer.RiskScorer {
+		m := infer.RiskModel{Version: infer.CurrentRiskModelVersion, FeatureSpace: infer.RiskFeatureSpaceV1, Learned: true, Bias: -2}
+		vec := infer.EncodeRiskVector(in)
+		for d := range m.Weights {
+			m.Weights[d] = 4 * vec[d]
+		}
+		s, err := infer.NewRiskScorer(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	repeatOnly := scorerFor(infer.RiskInput{HeaderMismatch: true})
+	distinctOnly := scorerFor(infer.RiskInput{ProtoTamper: true})
+	if gate := EvaluateRiskIncumbentGate(ds, repeatOnly, distinctOnly, 3, 3); gate.Admitted || gate.Reason != "auc_regression" {
+		t.Fatalf("repeated entity dominated incumbent gate: %+v", gate)
+	}
+
+	// A single entity's repeated ban events alone cannot satisfy MinPositives above the cap.
+	onlyRepeat := BuildRiskDataset(events[:20], RiskDatasetOptions{MaxEntityCleanWeight: maxW})
+	for i := range 10 {
+		onlyRepeat.Samples = append(onlyRepeat.Samples, RiskSample{
+			Owner: "app.example", EntityKey: fmt.Sprintf("app.example\x00device:n-%d", i), Label: 0, Weight: 1,
+		})
+		onlyRepeat.Negatives++
+	}
+	rep, err := TrainRisk(onlyRepeat, RiskTrainConfig{MinPositives: 10, MinNegatives: 10})
+	if err != nil || rep.Gate.Admitted || rep.Gate.Reason != "insufficient_positives" {
+		t.Fatalf("single repeated entity passed minimum positive evidence: rep=%+v err=%v", rep, err)
 	}
 }
