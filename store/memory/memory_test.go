@@ -2244,3 +2244,39 @@ func TestRecoverFingerprintFindsBansByOtherOwners(t *testing.T) {
 		}
 	}
 }
+
+// A device that joined a ban has no ban history, so it stops being flagged when the ban expires.
+func TestRecoverFingerprintIgnoresExpiredJoinedBan(t *testing.T) {
+	const network = "192.0.2.0/24"
+	ctx := t.Context()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	s := memory.New()
+	feats := makeFeatures("shared-device")
+	store := func(digest, id string, f fingerprint.Features) {
+		t.Helper()
+		now = now.Add(time.Second)
+		if _, err := s.StoreFingerprint(ctx, "example.com", digest, id, "tok", f, network, nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ttl := time.Hour.Milliseconds()
+	ip := opentivec.Identifier{Kind: opentivec.KindIP, Digest: "ip", TTLMs: ttl}
+	for _, digest := range []string{"dig-first", "dig-joined"} {
+		ids := []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl}, ip}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com"}, ids, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store("dig-joined", "id-joined", feats)
+	now = now.Add(2 * time.Hour)
+	// Newer devices push the joined one out of the regular index.
+	for i := range 200 {
+		id := fmt.Sprintf("other-%03d", i)
+		store("dig-"+id, id, makeFeatures(id))
+	}
+	store("dig-plain", "id-plain", feats)
+	match, err := s.RecoverFingerprint(ctx, "example.com", feats, network, nil, nil, now)
+	if err != nil || match.ID != "id-plain" {
+		t.Fatalf("match=%+v err=%v, want id-plain", match, err)
+	}
+}

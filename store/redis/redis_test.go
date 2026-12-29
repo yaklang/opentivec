@@ -4628,6 +4628,81 @@ func TestFlaggedNetworksFollowInterleavedLift(t *testing.T) {
 	}
 }
 
+// Whichever command of a lift fails, repeating the lift must leave the device out of recovery
+// unless another ban still covers it.
+func TestRepeatedLiftKeepsRecoveryConsistent(t *testing.T) {
+	const (
+		host    = "example.com"
+		tenant  = "acme"
+		network = "192.0.2.0/24"
+	)
+	owner := opentivec.Owner(host, tenant)
+	feats := makeFeatures("shared-device")
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dig-lifted", TTLMs: time.Hour.Milliseconds()}
+	for _, tagged := range []bool{false, true} {
+		for _, applied := range []bool{false, true} {
+			for _, stillBanned := range []bool{false, true} {
+				t.Run(fmt.Sprintf("cluster_tags=%t/applied=%t/still_banned=%t", tagged, applied, stillBanned), func(t *testing.T) {
+					ctx := t.Context()
+					opt := redis.WithClusterHashTags(tagged)
+					for n := 0; ; n++ {
+						s, mr := newTestStore(t, opt)
+						now := time.Unix(1_800_000_000, 0)
+						mr.SetTime(now)
+						ban := opentivec.Ban{Host: host, Tenant: tenant}
+						entity, err := s.PutBan(ctx, ban, []opentivec.Identifier{dev}, now)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if stillBanned {
+							if _, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant, TenantScope: true}, []opentivec.Identifier{dev}, now); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if _, err := s.StoreFingerprint(ctx, owner, dev.Digest, "id-lifted", "tok", feats, network, nil, now); err != nil {
+							t.Fatal(err)
+						}
+
+						seen := 0
+						hook := &failOnce{applied: applied, match: func(_, _ string) bool {
+							seen++
+							return seen == n+1
+						}}
+						client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+						client.AddHook(hook)
+						failing := redis.New(client, opt)
+						// The failure may be reported or not. Either way a repeated lift completes it.
+						_ = failing.LiftEntity(ctx, ban.Scope(), entity, now)
+						_ = client.Close()
+						if err := s.LiftEntity(ctx, ban.Scope(), entity, now); err != nil {
+							t.Fatalf("command %d: repeated lift: %v", n, err)
+						}
+
+						dropRegularNetworkIndexes(mr)
+						if _, err := s.StoreFingerprint(ctx, owner, "dig-plain", "id-plain", "tok", feats, network, nil, now); err != nil {
+							t.Fatal(err)
+						}
+						want := "id-plain"
+						if stillBanned {
+							want = "" // Both devices match, so recovery is ambiguous.
+						}
+						match, err := s.RecoverFingerprint(ctx, owner, feats, network, nil, nil, now)
+						if err != nil || match.ID != want {
+							t.Fatalf("command %d: match=%q err=%v, want %q", n, match.ID, err, want)
+						}
+						if !hook.fired {
+							if n == 0 {
+								t.Fatal("no command failed")
+							}
+							return
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 // dropRegularNetworkIndexes has the effect of many newer devices on every network.
 func dropRegularNetworkIndexes(mr *miniredis.Miniredis) {
 	for _, key := range mr.Keys() {
@@ -4819,5 +4894,48 @@ func TestRecoverFingerprintFindsBansByOtherOwners(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A device that joined a ban has no ban history, so it stops being flagged when the ban expires.
+func TestRecoverFingerprintIgnoresExpiredJoinedBan(t *testing.T) {
+	const network = "192.0.2.0/24"
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+			mr.SetTime(now)
+			feats := makeFeatures("shared-device")
+			store := func(digest, id string, f fingerprint.Features) {
+				t.Helper()
+				now = now.Add(time.Second)
+				if _, err := s.StoreFingerprint(ctx, "example.com", digest, id, "tok", f, network, nil, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ttl := time.Hour.Milliseconds()
+			ip := opentivec.Identifier{Kind: opentivec.KindIP, Digest: "ip", TTLMs: ttl}
+			for _, digest := range []string{"dig-first", "dig-joined"} {
+				ids := []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl}, ip}
+				if _, err := s.PutBan(ctx, opentivec.Ban{Host: "example.com"}, ids, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store("dig-joined", "id-joined", feats)
+			now = now.Add(2 * time.Hour)
+			mr.FastForward(2 * time.Hour)
+			mr.SetTime(now)
+			// Newer devices push the joined one out of the regular index.
+			for i := range 200 {
+				id := fmt.Sprintf("other-%03d", i)
+				store("dig-"+id, id, makeFeatures(id))
+			}
+			store("dig-plain", "id-plain", feats)
+			match, err := s.RecoverFingerprint(ctx, "example.com", feats, network, nil, nil, now)
+			if err != nil || match.ID != "id-plain" {
+				t.Fatalf("match=%+v err=%v, want id-plain", match, err)
+			}
+		})
 	}
 }

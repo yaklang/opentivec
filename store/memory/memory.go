@@ -502,13 +502,6 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 			delete(s.history, histKey(owner, id))
 			delete(s.edges, edgeKey(owner, id))
 		}
-		if id.Kind == opentivec.KindDevice {
-			for owner := range s.deviceOwners[id.Digest] {
-				if banApplies(entScope, owner) {
-					s.removeFlaggedNetworksLocked(owner, ent.Host, id.Digest, now)
-				}
-			}
-		}
 		if entScope != "" {
 			s.releaseMarks[releaseKey(entScope, id)] = releaseEntry{
 				tsMs:      nowMs,
@@ -815,30 +808,6 @@ func (s *Store) recordFlaggedNetworkLocked(owner, deviceDigest string, now time.
 	s.addNetworkDeviceLocked(s.flaggedNetworks, owner, fp.network, deviceDigest, fp.networkAt, now)
 }
 
-// removeFlaggedNetworksLocked drops the device from every flagged network index of owner,
-// unless a ban in another scope of host still covers it.
-func (s *Store) removeFlaggedNetworksLocked(owner, host, deviceDigest string, now time.Time) {
-	devID := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: deviceDigest}
-	if site := opentivec.Owner(host, ""); banApplies(site, owner) {
-		if ent, _ := s.activeBanLocked(site, devID, now); ent != nil {
-			return
-		}
-	}
-	if s.deviceFlaggedLocked(owner, deviceDigest, now) {
-		return
-	}
-	prefix := netKey(owner, "")
-	for nk, ns := range s.flaggedNetworks {
-		if !strings.HasPrefix(nk, prefix) {
-			continue
-		}
-		delete(ns.devices, deviceDigest)
-		if len(ns.devices) == 0 {
-			delete(s.flaggedNetworks, nk)
-		}
-	}
-}
-
 func appendRecentNetwork(dst []string, m map[string]*netSet, owner, network string, now time.Time) []string {
 	ns := m[netKey(owner, network)]
 	if ns == nil || !now.Before(ns.expiresAt) {
@@ -885,7 +854,12 @@ func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fin
 
 	candidates := append([]string(nil), accountDevices...)
 	if network != "" {
-		candidates = appendRecentNetwork(candidates, s.flaggedNetworks, owner, network, now)
+		// Lifts and expired bans leave their entries behind.
+		for _, dev := range appendRecentNetwork(nil, s.flaggedNetworks, owner, network, now) {
+			if s.deviceFlaggedLocked(owner, dev, now) {
+				candidates = append(candidates, dev)
+			}
+		}
 		candidates = appendRecentNetwork(candidates, s.networks, owner, network, now)
 	}
 
