@@ -40,6 +40,8 @@ const (
 	SignalEngineMismatch     = "engine_mismatch"
 	SignalRoboticInput       = "robotic_input"
 	SignalWebRTCMismatch     = "webrtc_mismatch"
+	// SignalPossibleSameMachine is not an anomaly, see Engine.LinkMachine.
+	SignalPossibleSameMachine = "possible_same_machine"
 )
 
 // Shared network classification reasons.

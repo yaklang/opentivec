@@ -712,34 +712,7 @@ func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fin
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	candidates := append([]string(nil), accountDevices...)
-	if network != "" {
-		if ns := s.networks[netKey(owner, network)]; ns != nil && now.Before(ns.expiresAt) {
-			sinceMs := now.Add(-networkTTL).UnixMilli()
-			type scored struct {
-				device string
-				ts     int64
-			}
-			recent := make([]scored, 0, len(ns.devices))
-			for dev, ts := range ns.devices {
-				if ts >= sinceMs {
-					recent = append(recent, scored{device: dev, ts: ts})
-				}
-			}
-			slices.SortFunc(recent, func(a, b scored) int {
-				if c := cmp.Compare(b.ts, a.ts); c != 0 {
-					return c
-				}
-				return cmp.Compare(a.device, b.device)
-			})
-			if len(recent) > maxCandidates {
-				recent = recent[:maxCandidates]
-			}
-			for _, item := range recent {
-				candidates = append(candidates, item.device)
-			}
-		}
-	}
+	candidates := append(slices.Clone(accountDevices), s.recentDevicesLocked(owner, network, now)...)
 
 	unique := make([]string, 0, min(len(candidates), maxCandidates))
 	seen := make(map[string]bool, len(candidates))
@@ -771,6 +744,38 @@ func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fin
 		}
 	}
 	return match, nil
+}
+
+// recentDevicesLocked returns up to maxCandidates devices seen on network, latest first.
+func (s *Store) recentDevicesLocked(owner, network string, now time.Time) []string {
+	ns := s.networks[netKey(owner, network)]
+	if network == "" || ns == nil || !now.Before(ns.expiresAt) {
+		return nil
+	}
+	since := now.Add(-networkTTL).UnixMilli()
+	var recent []string
+	for dev, ts := range ns.devices {
+		if ts >= since {
+			recent = append(recent, dev)
+		}
+	}
+	slices.SortFunc(recent, func(a, b string) int {
+		return cmp.Or(cmp.Compare(ns.devices[b], ns.devices[a]), cmp.Compare(a, b))
+	})
+	return recent[:min(len(recent), maxCandidates)]
+}
+
+// NetworkFingerprints returns the devices recently stored under network, latest first.
+func (s *Store) NetworkFingerprints(_ context.Context, owner, network string, now time.Time) ([]opentivec.DeviceFingerprint, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []opentivec.DeviceFingerprint
+	for _, dev := range s.recentDevicesLocked(owner, network, now) {
+		if fp, ok := s.fingerprints[fpKey(owner, dev)]; ok && now.Before(fp.expiresAt) && fp.deviceID != "" {
+			out = append(out, opentivec.DeviceFingerprint{DeviceID: fp.deviceID, Features: maps.Clone(fp.features)})
+		}
+	}
+	return out, nil
 }
 
 // sweepLocked drops all expired state at most once per sweepInterval so visitors that never

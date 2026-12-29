@@ -65,6 +65,7 @@ type visit struct {
 	signals  []string
 	details  []string // what the browser added to each signal
 	stun     []string // public addresses that the STUN server saw
+	linked   bool     // another device identity may be a different browser on this machine
 	decision opentivec.Decision
 	probe    probe
 }
@@ -74,6 +75,7 @@ type server struct {
 	direct string // "host:port" that visitors reach without the gateway, or ""
 	geo    func(ip string) string
 	html   string
+	exits  exits
 
 	mu      sync.Mutex
 	visits  []*visit // oldest first
@@ -146,7 +148,8 @@ func main() {
 	if pc, err := net.ListenPacket("udp", stunAddr); err != nil {
 		log.Printf("STUN disabled: %v", err)
 	} else {
-		go func() { log.Printf("STUN stopped: %v", collect.ServeSTUN(pc)) }()
+		s.exits.PacketConn = pc
+		go func() { log.Printf("STUN stopped: %v", collect.ServeSTUN(&s.exits)) }()
 	}
 	log.Fatal(serve(ln, certificate, s.routes()))
 }
@@ -315,7 +318,14 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 		} else if engine.ReportWebRTCAddress(r.Context(), r, rep.Address) {
 			signal = opentivec.SignalWebRTCMismatch
 		}
+		linked := ""
+		if rep.Type == collect.ReportTypeWebRTC && s.exits.has(rep.Address, time.Now()) {
+			if linked, err = engine.LinkMachine(r.Context(), r, rep.Address, rep.Features); err != nil {
+				log.Printf("link machine: %v", err)
+			}
+		}
 		s.mu.Lock()
+		v.linked = v.linked || linked != ""
 		if rep.Address != "" && len(v.stun) < maxAddresses && !slices.Contains(v.stun, rep.Address) {
 			v.stun = append(v.stun, rep.Address)
 		}

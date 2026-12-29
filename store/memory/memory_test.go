@@ -1663,3 +1663,28 @@ func TestMovedIdentifierShortensEntityItLeft(t *testing.T) {
 		})
 	}
 }
+
+func TestNetworkFingerprints(t *testing.T) {
+	s := memory.New()
+	ctx, now := context.Background(), time.Now()
+	save := func(owner, dev, network string, at time.Time) {
+		t.Helper()
+		if _, err := s.StoreFingerprint(ctx, owner, "digest-"+dev, dev, "token-"+dev, fingerprint.Features{"pf": dev}, network, nil, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("a.com", "old", "net", now.Add(-8*24*time.Hour))
+	save("a.com", "first", "net", now.Add(-time.Hour))
+	save("a.com", "second", "net", now)
+	save("a.com", "elsewhere", "other", now)
+	save("b.com", "tenant", "net", now)
+	got, err := s.NetworkFingerprints(ctx, "a.com", "net", now)
+	if err != nil || len(got) != 2 || got[0].DeviceID != "second" || got[1].DeviceID != "first" || len(got[0].Features) != 1 || got[0].Features["pf"] != "second" {
+		t.Fatalf("got %+v, err %v", got, err)
+	}
+	for _, network := range []string{"", "empty"} {
+		if got, err := s.NetworkFingerprints(ctx, "a.com", network, now); err != nil || len(got) != 0 {
+			t.Errorf("network %q: got %+v, err %v", network, got, err)
+		}
+	}
+}

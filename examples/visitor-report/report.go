@@ -154,7 +154,7 @@ func buildReport(v visit, past []visit) report {
 	prediction := classifier.Predict(vector)
 
 	r := report{
-		Headline: headline(seen, best),
+		Headline: headline(v, seen, best),
 		Identity: identityBlocks(v, seen, last, best),
 		Sections: []section{connectionSection(v, mismatch), browserSection(v), behaviorSection(v), verdictSection(v, prediction)},
 		Features: features(v, compared),
@@ -178,7 +178,7 @@ func buildReport(v visit, past []visit) report {
 	return r
 }
 
-func headline(seen int, best *match) string {
+func headline(v visit, seen int, best *match) string {
 	switch {
 	case seen > 0:
 		return fmt.Sprintf("第 %d 次见到你", seen+1)
@@ -186,6 +186,8 @@ func headline(seen int, best *match) string {
 		return "编号换了，但好像见过你"
 	case best != nil:
 		return "你很像一位旧访客"
+	case v.linked:
+		return "换了个浏览器？这台机器好像来过"
 	}
 	return "初次见面，记住了"
 }
@@ -301,6 +303,10 @@ func identityBlocks(v visit, seen int, last *visit, best *match) []block {
 		blocks = append(blocks, block{Rows: []row{{Label: "换过编号的旧访客", Value: fmt.Sprintf("%d 项可比，%d 项相同，加权相似度 %.0f%%",
 			best.common, best.equal, best.share*100)}}, Note: note})
 	}
+	if v.linked {
+		blocks = append(blocks, block{Rows: []row{{Label: "同一台机器", Value: "可能还用另一个浏览器来过"}},
+			Note: "UDP 出口、系统平台、时区和屏幕都和另一个编号一致；同一网络里配置相同的两台机器也会这样"})
+	}
 	return blocks
 }
 
@@ -407,8 +413,10 @@ func conclusion(v visit, p vec.Prediction, mismatch bool, seen int, best *match)
 		b.WriteString("设备编号是新的，但指纹几乎一样的机器之前来过。")
 	case best != nil:
 		b.WriteString("设备编号是新的，但和之前来过的一台机器很像。")
+	case v.linked:
+		b.WriteString("这个浏览器是第一次来，但这台机器可能用别的浏览器来过。")
 	default:
-		b.WriteString("这台机器看起来是第一次来。")
+		b.WriteString("这个浏览器看起来是第一次来。")
 	}
 	fmt.Fprintf(&b, "综合来看，最像%s（%.0f%%）", entityNames[p.Label], p.Confidence*100)
 	if n := len(v.signals); n > 0 {

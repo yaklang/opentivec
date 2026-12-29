@@ -931,15 +931,83 @@ func (e *Engine) ReportWebRTCAddress(ctx context.Context, r *http.Request, addre
 		return false
 	}
 	stun, web = stun.Unmap(), web.Unmap()
-	public := func(ip netip.Addr) bool {
-		return ip.IsGlobalUnicast() && ClassifySharedIP(ip.String(), e.sharedPrefixes, false) == ""
-	}
-	if stun.Is4() != web.Is4() || !public(stun) || !public(web) ||
+	if stun.Is4() != web.Is4() || !e.isIndividualPublic(stun) || !e.isIndividualPublic(web) ||
 		RecoveryNetwork(stun.String()) == RecoveryNetwork(web.String()) {
 		return false
 	}
 	e.recordBrowserSignal(ctx, r, SignalWebRTCMismatch, map[string]string{"webrtc_ip": stun.String()})
 	return true
+}
+
+func (e *Engine) isIndividualPublic(ip netip.Addr) bool {
+	return ip.IsGlobalUnicast() && ClassifySharedIP(ip.String(), e.sharedPrefixes, false) == ""
+}
+
+// LinkMachine looks for another device identity that may belong to a different browser on the
+// visitor's machine, and returns its device ID or "". Within the last seven days it has to have
+// reported the same address, the public one that a STUN server saw for the browser, and
+// fingerprint.SameMachine has to accept both. A web-only proxy does not change that address.
+//
+// It is a hint: two equal computers behind one router look the same, and the browser supplies both
+// address and features. It never merges identities and never spreads bans. A match goes to
+// SignalHandler as possible_same_machine with the other identity in Detail["device_id"]. When the
+// candidates cannot all be one machine, there is no match.
+//
+// r needs the visitor's device cookie. The Store has to implement NetworkFingerprintStore.
+func (e *Engine) LinkMachine(ctx context.Context, r *http.Request, address string, features fingerprint.Features) (string, error) {
+	store, ok := e.store.(NetworkFingerprintStore)
+	if !ok || r == nil || len(features) == 0 {
+		return "", nil
+	}
+	ip, err := netip.ParseAddr(address)
+	if err != nil {
+		return "", nil
+	}
+	ip = ip.Unmap()
+	now := e.now()
+	_, claims, _ := e.requestDeviceClaims(r, now)
+	owner := Owner(r.Host, e.tenant(r))
+	if claims.DeviceID == "" || claims.TokenID == "" || !e.isIndividualPublic(ip) || e.sharedNetworkReason(ctx, r, owner, ip.String(), now) != "" {
+		return "", nil
+	}
+	bits := 32
+	if ip.Is6() {
+		bits = 64 // browsers use different temporary addresses of one network
+	}
+	prefix, err := ip.Prefix(bits)
+	if err != nil {
+		return "", err
+	}
+	network := IdentityDigest(e.secret, "machine_address", prefix.String())
+	matcher := e.fpProfileMatcher(e.loadModels(ctx))
+	if _, err := e.store.StoreFingerprint(ctx, owner, IdentityDigest(e.secret, KindDevice, claims.DeviceID), claims.DeviceID,
+		e.tokenDigest(claims.TokenID), features, network, matcher, now); err != nil {
+		return "", err
+	}
+	devices, err := store.NetworkFingerprints(ctx, owner, network, now)
+	if err != nil {
+		return "", err
+	}
+	devices = slices.DeleteFunc(devices, func(d DeviceFingerprint) bool {
+		return d.DeviceID == claims.DeviceID || !fingerprint.SameMachine(d.Features, features, matcher)
+	})
+	for i, a := range devices {
+		for _, b := range devices[i+1:] {
+			if !fingerprint.SameMachine(a.Features, b.Features, matcher) {
+				return "", nil
+			}
+		}
+	}
+	if len(devices) == 0 {
+		return "", nil
+	}
+	if e.signalHandler != nil {
+		e.signalHandler(ctx, r, Signal{
+			Name: SignalPossibleSameMachine, Host: r.Host, Tenant: e.tenant(r), DeviceID: claims.DeviceID, Subject: e.subject(r),
+			IP: e.clientIP(r), Count: len(devices), Detail: map[string]string{"device_id": devices[0].DeviceID}, ObservedAt: now,
+		})
+	}
+	return devices[0].DeviceID, nil
 }
 
 func (e *Engine) recordBrowserSignal(ctx context.Context, r *http.Request, action string, detail map[string]string) {

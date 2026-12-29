@@ -122,7 +122,8 @@ func (h *Handler) ScriptHandler() http.HandlerFunc {
 //   - type "finger": ensures device identity, records fingerprint features, returns {"d": token},
 //     {"d": ""} when local copies are disabled, or {} when no token was issued
 //   - type "abnormal": validates and dispatches anti-fingerprint signal, returns 204
-//   - type "webrtc": compares the browser's STUN address with its web address, returns 204
+//   - type "webrtc": compares the browser's STUN address with its web address and links identities
+//     that may be one machine, returns 204
 func (h *Handler) ReportHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		rep, status, err := collect.ParseReport(
@@ -165,6 +166,7 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 
 		case collect.ReportTypeWebRTC:
 			h.Engine.ReportWebRTCAddress(r.Context(), r, rep.Address)
+			_, _ = h.Engine.LinkMachine(r.Context(), r, rep.Address, rep.Features)
 			w.WriteHeader(http.StatusNoContent)
 
 		default:

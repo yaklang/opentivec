@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
@@ -84,5 +85,25 @@ func TestVoiceCount(t *testing.T) {
 	v := visit{values: map[string]string{"vo": "Huihui - Chinese (Simplified, PRC),Kangkang - Chinese (Simplified, PRC)"}}
 	if got := explain("vo", v); !strings.Contains(got, " 2 ") {
 		t.Error(got)
+	}
+}
+
+func TestReportOnLinkedBrowser(t *testing.T) {
+	v := visit{device: "new", linked: true}
+	if r := buildReport(v, nil); !strings.Contains(r.Headline, "换了个浏览器") || !strings.Contains(r.Prompt, "同一台机器") || !strings.Contains(r.Conclusion, "别的浏览器") {
+		t.Errorf("headline %q, conclusion %q", r.Headline, r.Conclusion)
+	}
+	v.linked = false
+	if r := buildReport(v, nil); strings.Contains(r.Prompt, "同一台机器") {
+		t.Error("linked a visit without a match")
+	}
+}
+
+func TestExitsExpire(t *testing.T) {
+	var e exits
+	now := time.Now()
+	e.add(netip.MustParseAddr("203.0.113.9"), now)
+	if !e.has("203.0.113.9", now) || e.has("203.0.113.8", now) || e.has("203.0.113.9", now.Add(exitTTL)) || e.has("x", now) {
+		t.Error("wrong addresses accepted")
 	}
 }

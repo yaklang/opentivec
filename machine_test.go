@@ -1,0 +1,122 @@
+package opentivec_test
+
+import (
+	"context"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/fingerprint"
+	"github.com/yaklang/opentivec/store/memory"
+)
+
+// Two browsers on one laptop share only what does not depend on the browser.
+var (
+	laptopChrome = fingerprint.Features{
+		"pf": "mac", "tz": "zone", "to": "offsets", "it": "intl", "sc": "1680x1050", "sa": "1680x932", "pr": "2", "tp": "0", "pt": "fine", "gx": "precision", "hc": "8",
+		"gl": "gl-c", "gp": "gp-c", "ft": "ft-c", "mp": "mp-c", "mc": "mc-c", "cv": "cv-c", "au": "au-c", "vo": "vo-c", "sr": "google", "cd": "30", "lg": "lg-c", "sq": "sq-c", "dm": "dm", "sv": "sv",
+	}
+	laptopSafari = with(laptopChrome, fingerprint.Features{
+		"gl": "gl-s", "gp": "gp-s", "ft": "ft-s", "mp": "mp-s", "mc": "mc-s", "cv": "cv-s", "au": "au-s", "vo": "vo-s", "sr": "apple", "cd": "24", "lg": "lg-s", "sq": "sq-s", "dm": "", "sv": "", "wg": "wg",
+	})
+)
+
+func with(base, changes fingerprint.Features) fingerprint.Features {
+	out := maps.Clone(base)
+	maps.Copy(out, changes)
+	return out
+}
+
+func TestLinkMachine(t *testing.T) {
+	const exit = "203.0.113.10"
+	otherMac := fingerprint.Features{"gl": "gl-x", "gp": "gp-x", "gx": "gx-x", "ft": "ft-x", "mp": "mp-x", "mc": "mc-x", "hc": "10"}
+	type visitor struct {
+		address  string
+		features fingerprint.Features
+	}
+	for _, tt := range []struct {
+		name    string
+		earlier []visitor
+		now     visitor
+		want    int // 1-based index of the linked earlier visitor, 0 for none
+	}{
+		{"other browser", []visitor{{exit, laptopChrome}}, visitor{exit, laptopSafari}, 1},
+		{"nobody else", nil, visitor{exit, laptopSafari}, 0},
+		{"other address of one egress pool", []visitor{{"203.0.113.11", laptopChrome}}, visitor{exit, laptopSafari}, 0},
+		{"temporary IPv6 addresses", []visitor{{"2001:db8:1:2::a", laptopChrome}}, visitor{"2001:db8:1:2::b", laptopSafari}, 1},
+		{"other IPv6 network", []visitor{{"2001:db8:1:3::a", laptopChrome}}, visitor{"2001:db8:1:2::b", laptopSafari}, 0},
+		{"other screen", []visitor{{exit, with(laptopChrome, fingerprint.Features{"sc": "1920x1080"})}}, visitor{exit, laptopSafari}, 0},
+		{"unreadable screen", []visitor{{exit, with(laptopChrome, fingerprint.Features{"sc": ""})}}, visitor{exit, with(laptopSafari, fingerprint.Features{"sc": ""})}, 0},
+		{"same browser on another machine", []visitor{{exit, with(laptopChrome, otherMac)}}, visitor{exit, laptopChrome}, 0},
+		{"same browser without its cookies", []visitor{{exit, laptopChrome}}, visitor{exit, laptopChrome}, 1},
+		{"unrelated neighbour", []visitor{{exit, laptopChrome}, {exit, with(laptopChrome, fingerprint.Features{"sc": "1920x1080"})}}, visitor{exit, laptopSafari}, 1},
+		{"two machines fit", []visitor{{exit, laptopChrome}, {exit, with(laptopChrome, otherMac)}}, visitor{exit, laptopSafari}, 0},
+		{"shared egress", []visitor{{"192.0.2.10", laptopChrome}}, visitor{"192.0.2.10", laptopSafari}, 0},
+		{"carrier-grade NAT", []visitor{{"100.64.0.2", laptopChrome}}, visitor{"100.64.0.2", laptopSafari}, 0},
+		{"private network", []visitor{{"192.168.1.5", laptopChrome}}, visitor{"192.168.1.5", laptopSafari}, 0},
+		{"not an address", []visitor{{"x", laptopChrome}}, visitor{"x", laptopSafari}, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var signals []opentivec.Signal
+			now := time.Now()
+			eng, err := opentivec.NewEngine(opentivec.Config{
+				Secret: "secret", Store: memory.New(), SharedCIDRs: []string{"192.0.2.0/24"},
+				ClientIPResolver: func(*http.Request) string { return "198.51.100.7" }, // the web exit does not matter
+				Now:              func() time.Time { return now },
+				SignalHandler:    func(_ context.Context, _ *http.Request, s opentivec.Signal) { signals = append(signals, s) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			link := func(id string, v visitor) string {
+				r := httptest.NewRequest(http.MethodPost, "https://example.com/", nil)
+				r.AddCookie(&http.Cookie{Name: opentivec.DefaultDeviceCookieName, Value: opentivec.SealDeviceToken("secret", "example.com", id, now.Add(opentivec.DefaultDeviceLifetime))})
+				got, err := eng.LinkMachine(t.Context(), r, v.address, v.features)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			ids := []string{""}
+			for _, v := range tt.earlier {
+				ids = append(ids, opentivec.NewDeviceID())
+				link(ids[len(ids)-1], v)
+				now = now.Add(time.Minute)
+			}
+			signals = nil
+			self := opentivec.NewDeviceID()
+			for range 2 { // the visitor's own record must not get in the way
+				if got := link(self, tt.now); got != ids[tt.want] {
+					t.Fatalf("linked %q, want %q", got, ids[tt.want])
+				}
+			}
+			if tt.want == 0 {
+				if len(signals) != 0 {
+					t.Fatalf("signals %+v", signals)
+				}
+				return
+			}
+			if len(signals) != 2 || signals[0].Name != opentivec.SignalPossibleSameMachine || signals[0].DeviceID != self || signals[0].Detail["device_id"] != ids[tt.want] {
+				t.Fatalf("signals %+v", signals)
+			}
+			now = now.Add(8 * 24 * time.Hour)
+			if got := link(self, tt.now); got != "" {
+				t.Errorf("linked %q after the retention", got)
+			}
+		})
+	}
+}
+
+func TestLinkMachineNeedsDeviceCookie(t *testing.T) {
+	eng, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "https://example.com/", nil)
+	if got, err := eng.LinkMachine(t.Context(), r, "203.0.113.10", laptopChrome); got != "" || err != nil {
+		t.Errorf("got %q, %v", got, err)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/yaklang/opentivec"
 	"github.com/yaklang/opentivec/collect/web"
 	"github.com/yaklang/opentivec/fingerprint"
+	"github.com/yaklang/opentivec/store/memory"
 )
 
 type testStore struct {
@@ -494,5 +495,35 @@ func TestSTUNServerAndWebRTCReport(t *testing.T) {
 	h.ReportHandler()(w, r)
 	if w.Code != http.StatusNoContent || len(signals) != 1 || signals[0] != opentivec.SignalWebRTCMismatch {
 		t.Errorf("code %d, signals %v", w.Code, signals)
+	}
+}
+
+func TestReportHandlerLinksBrowsersOnOneMachine(t *testing.T) {
+	var linked []string
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret", Store: memory.New(),
+		SignalHandler: func(_ context.Context, _ *http.Request, s opentivec.Signal) {
+			if s.Name == opentivec.SignalPossibleSameMachine {
+				linked = append(linked, s.DeviceID, s.Detail["device_id"])
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const machine = "pf:00000001,tz:00000002,sc:00000003,sa:00000004,pr:00000005,tp:00000006"
+	ids := []string{opentivec.NewDeviceID(), opentivec.NewDeviceID()}
+	for i, vendor := range []string{"sr:0000000a", "sr:0000000b"} {
+		r := httptest.NewRequest(http.MethodPost, DefaultReportPath, strings.NewReader(`{"type":"webrtc","data":{"address":"203.0.113.10","f":"`+machine+","+vendor+`"}}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.AddCookie(&http.Cookie{Name: opentivec.DefaultDeviceCookieName, Value: opentivec.SealDeviceToken("secret", "example.com", ids[i], time.Now().Add(opentivec.DefaultDeviceLifetime))})
+		w := httptest.NewRecorder()
+		New(eng).ReportHandler()(w, r)
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("code %d", w.Code)
+		}
+	}
+	if len(linked) != 2 || linked[0] != ids[1] || linked[1] != ids[0] {
+		t.Errorf("linked %v, ids %v", linked, ids)
 	}
 }

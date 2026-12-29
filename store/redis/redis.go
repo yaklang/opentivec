@@ -2027,19 +2027,11 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 
-	candidates := append([]string(nil), accountDevices...)
-	if network != "" {
-		since := strconv.FormatInt(now.Add(-networkTTL).UnixMilli(), 10)
-		netCandidates, err := s.client.ZRevRangeByScore(ctx, s.netKey(owner, network), &goredis.ZRangeBy{
-			Min:   since,
-			Max:   "+inf",
-			Count: maxCandidates,
-		}).Result()
-		if err != nil {
-			return opentivec.RecoverMatch{}, err
-		}
-		candidates = append(candidates, netCandidates...)
+	recent, err := s.recentDevices(ctx, owner, network, now)
+	if err != nil {
+		return opentivec.RecoverMatch{}, err
 	}
+	candidates := append(slices.Clone(accountDevices), recent...)
 
 	unique := make([]string, 0, min(len(candidates), maxCandidates))
 	seen := make(map[string]bool, len(candidates))
@@ -2054,27 +2046,14 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 		return opentivec.RecoverMatch{}, nil
 	}
 
-	pipe := s.client.Pipeline()
-	cmds := make([]*goredis.MapStringStringCmd, len(unique))
-	for i, dev := range unique {
-		cmds[i] = pipe.HGetAll(ctx, s.fpKey(owner, dev))
-	}
-	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+	stored, err := s.loadFingerprints(ctx, owner, unique)
+	if err != nil {
 		return opentivec.RecoverMatch{}, err
 	}
 
 	var match opentivec.RecoverMatch
-	for i, cmd := range cmds {
-		fields, err := cmd.Result()
-		if err != nil {
-			return opentivec.RecoverMatch{}, err
-		}
-		if len(fields) == 0 {
-			continue
-		}
-		id := fields["_id"]
-		delete(fields, "_id")
-		candidateFeats := fingerprint.Features(fields)
+	for i, fp := range stored {
+		id, candidateFeats := fp.DeviceID, fp.Features
 		if id == "" || id == match.ID || !matcher.Same(candidateFeats, features) {
 			continue
 		}
@@ -2089,6 +2068,59 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 		}
 	}
 	return match, nil
+}
+
+// recentDevices returns up to maxCandidates devices seen on network, latest first.
+func (s *Store) recentDevices(ctx context.Context, owner, network string, now time.Time) ([]string, error) {
+	if network == "" {
+		return nil, nil
+	}
+	return s.client.ZRevRangeByScore(ctx, s.netKey(owner, network), &goredis.ZRangeBy{
+		Min:   strconv.FormatInt(now.Add(-networkTTL).UnixMilli(), 10),
+		Max:   "+inf",
+		Count: maxCandidates,
+	}).Result()
+}
+
+// loadFingerprints returns one entry per device, empty for those without a stored fingerprint.
+func (s *Store) loadFingerprints(ctx context.Context, owner string, devices []string) ([]opentivec.DeviceFingerprint, error) {
+	pipe := s.client.Pipeline()
+	cmds := make([]*goredis.MapStringStringCmd, len(devices))
+	for i, dev := range devices {
+		cmds[i] = pipe.HGetAll(ctx, s.fpKey(owner, dev))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return nil, err
+	}
+	out := make([]opentivec.DeviceFingerprint, len(devices))
+	for i, cmd := range cmds {
+		fields, err := cmd.Result()
+		if err != nil {
+			return nil, err
+		}
+		id := fields["_id"]
+		delete(fields, "_id")
+		out[i] = opentivec.DeviceFingerprint{DeviceID: id, Features: fields}
+	}
+	return out, nil
+}
+
+// NetworkFingerprints returns the devices recently stored under network, latest first.
+func (s *Store) NetworkFingerprints(ctx context.Context, owner, network string, now time.Time) ([]opentivec.DeviceFingerprint, error) {
+	if s.client == nil {
+		return nil, opentivec.ErrStoreUnavailable
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	devices, err := s.recentDevices(ctx, owner, network, now)
+	if err != nil || len(devices) == 0 {
+		return nil, err
+	}
+	stored, err := s.loadFingerprints(ctx, owner, devices)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(stored, func(fp opentivec.DeviceFingerprint) bool { return fp.DeviceID == "" }), nil
 }
 
 // Each device has a bounded hash of token -> sequence|issued|expires|conflict.

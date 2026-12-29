@@ -100,6 +100,20 @@ type ProbationFingerprintStore interface {
 	) (churn int, probation bool, err error)
 }
 
+// DeviceFingerprint is the stored fingerprint of one device identity.
+type DeviceFingerprint struct {
+	DeviceID string
+	Features fingerprint.Features
+}
+
+// NetworkFingerprintStore is an optional extension implemented by Stores that can list the devices
+// of a network. Engine.LinkMachine needs it. Both store/memory and store/redis implement it.
+type NetworkFingerprintStore interface {
+	// NetworkFingerprints returns the devices that StoreFingerprint saw on network within the last
+	// seven days, latest first. Stores may limit their number.
+	NetworkFingerprints(ctx context.Context, owner, network string, now time.Time) ([]DeviceFingerprint, error)
+}
+
 // DeviceRisk is the recent risk state a Store remembers for one credential instance.
 type DeviceRisk struct {
 	Signals  []string // browser signals the credential reported within the last 24 hours, sorted
