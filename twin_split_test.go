@@ -11,6 +11,7 @@ import (
 
 	"github.com/yaklang/opentivec"
 	"github.com/yaklang/opentivec/store/memory"
+	"github.com/yaklang/opentivec/telemetry"
 )
 
 func deviceRef(deviceID string) opentivec.Identifier {
@@ -282,5 +283,100 @@ func TestBansHoldWhenTwinCheckFails(t *testing.T) {
 				t.Fatalf("ban not applied: allowed=%v hits=%d trust=%+v err=%v", dec.Allowed, len(dec.Hits), dec.Trust, err)
 			}
 		})
+	}
+}
+
+func TestBanVisitorAfterTwinSplitBansReplacement(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	var decisionEv *telemetry.DecisionEvent
+	sink := telemetry.SinkFunc(func(_ context.Context, ev telemetry.Event) {
+		if ev.Decision != nil {
+			decisionEv = ev.Decision
+		}
+	})
+	eng := newHardeningEngine(t, memory.New(), &now, sink)
+	original, twin, originalID := twinCredentials(t, eng, &now)
+	ctx := context.Background()
+
+	// Use a private address so IP bans are omitted and device identity is exercised directly.
+	req := hardeningRequest("", twin)
+	req.RemoteAddr = "10.0.0.9:1234"
+	rec := httptest.NewRecorder()
+	dec, err := eng.Evaluate(rec, req)
+	if err != nil || !dec.Allowed || !dec.TwinSplit {
+		t.Fatalf("split Evaluate: dec=%+v err=%v", dec, err)
+	}
+	replCookie := deviceCookie(rec)
+	if replCookie == nil {
+		t.Fatal("expected replacement cookie")
+	}
+
+	origDigest := deviceRef(originalID).Digest
+	replDigest := deviceRef(dec.DeviceID).Digest
+	var gotDevDigest string
+	for _, id := range dec.Identifiers {
+		if id.Kind == opentivec.KindDevice {
+			gotDevDigest = id.Digest
+		}
+	}
+	if gotDevDigest != replDigest {
+		t.Fatalf("Decision.Identifiers device digest = %q, want replacement %q (original %q)", gotDevDigest, replDigest, origDigest)
+	}
+	// Telemetry for the splitting request still attributes incoming identifiers to the old credential.
+	if decisionEv == nil || decisionEv.DeviceDigest != origDigest {
+		t.Fatalf("decision telemetry device digest = %+v, want %q", decisionEv, origDigest)
+	}
+	var telDevDigest string
+	for _, ref := range decisionEv.Identifiers {
+		if ref.Kind == opentivec.KindDevice {
+			telDevDigest = ref.Digest
+		}
+	}
+	if telDevDigest != origDigest {
+		t.Fatalf("decision telemetry identifier digest = %q, want %q", telDevDigest, origDigest)
+	}
+
+	// BanVisitor on the same request carrying the old twin cookie must ban the replacement, not the original.
+	if _, err := eng.BanVisitor(ctx, req, "app", "abuse", time.Hour); err != nil {
+		t.Fatalf("BanVisitor: %v", err)
+	}
+
+	nextRepl := hardeningRequest("", replCookie)
+	nextRepl.RemoteAddr = "10.0.0.9:1234"
+	if next, err := eng.Evaluate(httptest.NewRecorder(), nextRepl); err != nil || next.Allowed || len(next.Hits) != 1 {
+		t.Fatalf("replacement after BanVisitor: allowed=%v hits=%d err=%v", next.Allowed, len(next.Hits), err)
+	}
+
+	nextTwin := hardeningRequest("", twin)
+	nextTwin.RemoteAddr = "10.0.0.9:1234"
+	if next, err := eng.Evaluate(httptest.NewRecorder(), nextTwin); err != nil || next.Allowed || len(next.Hits) != 1 {
+		t.Fatalf("replayed twin after BanVisitor: allowed=%v hits=%d err=%v", next.Allowed, len(next.Hits), err)
+	}
+
+	nextOrig := hardeningRequest("", original)
+	nextOrig.RemoteAddr = "10.0.0.9:1234"
+	if next, err := eng.Evaluate(httptest.NewRecorder(), nextOrig); err != nil || !next.Allowed || len(next.Hits) != 0 {
+		t.Fatalf("original device should stay allowed: allowed=%v hits=%d err=%v", next.Allowed, len(next.Hits), err)
+	}
+}
+
+func TestBanVisitorFailsClosedWhenTwinCheckFails(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	st := &twinCheckStore{Store: memory.New()}
+	eng := newHardeningEngine(t, st, &now, nil)
+	original, twin, _ := twinCredentials(t, eng, &now)
+
+	st.failing = true
+	req := hardeningRequest("", twin)
+	req.RemoteAddr = "10.0.0.9:1234"
+	if _, err := eng.BanVisitor(context.Background(), req, "app", "abuse", time.Hour); !errors.Is(err, errTwinCheck) {
+		t.Fatalf("BanVisitor err = %v, want %v", err, errTwinCheck)
+	}
+
+	st.failing = false
+	origReq := hardeningRequest("", original)
+	origReq.RemoteAddr = "10.0.0.9:1234"
+	if dec, err := eng.Evaluate(httptest.NewRecorder(), origReq); err != nil || !dec.Allowed {
+		t.Fatalf("original device affected by failed BanVisitor: allowed=%v err=%v", dec.Allowed, err)
 	}
 }
