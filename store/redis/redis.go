@@ -1455,6 +1455,14 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 			return err
 		}
 		if ban.leftMs <= 0 {
+			// An entity is dropped once its last identifier has moved to another one.
+			moved, err := s.client.Get(ctx, fromKey).Result()
+			if err != nil && !errors.Is(err, goredis.Nil) {
+				return err
+			}
+			if moved != "" && moved != entity {
+				return goredis.TxFailedErr
+			}
 			continue
 		}
 		fields := ban.fields

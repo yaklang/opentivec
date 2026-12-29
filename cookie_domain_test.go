@@ -141,3 +141,295 @@ func TestCookieDomainMigrationKeepsEveryDeviceBan(t *testing.T) {
 		}
 	}
 }
+
+// A device shared through the parent domain is new to a site until it reports there, so the site
+// first looks for a flagged device of its own.
+func TestSharedDeviceRecoversFlaggedDeviceOfSite(t *testing.T) {
+	const secret, siteB = "hardening-secret", "b.example.com"
+	for _, siteA := range []string{"a.example.com", "example.com"} {
+		for _, tc := range []struct {
+			name    string
+			seed    string // machine that visits with the shared credential
+			known   bool   // the shared device reported on site A before the ban
+			restore bool   // the credential arrives as a local copy
+			unban   bool
+			recover bool
+		}{
+			{name: "cookie", seed: "machine", recover: true},
+			{name: "local copy", seed: "machine", restore: true, recover: true},
+			{name: "other machine", seed: "other"},
+			{name: "known device", seed: "machine", known: true},
+			{name: "no ban", seed: "machine", unban: true},
+		} {
+			t.Run(siteA+"/"+tc.name, func(t *testing.T) {
+				now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+				eng, err := opentivec.NewEngine(opentivec.Config{
+					Secret: secret, Store: memory.New(), CookieDomains: []string{"example.com"},
+					Now: func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				report := func(b *deviceBrowser, host, seed, restore string) (string, string, string) {
+					t.Helper()
+					now = now.Add(time.Second)
+					req := b.request(host)
+					rec := httptest.NewRecorder()
+					tok, claims, source, _, err := eng.ProcessFingerReport(rec, req, restore, reportFeatures(t, eng, req, seed, nil))
+					if err != nil {
+						t.Fatal(err)
+					}
+					b.store(host, rec.Result().Cookies())
+					return tok, claims.DeviceID, source
+				}
+				evaluate := func(b *deviceBrowser, host string) opentivec.Decision {
+					t.Helper()
+					now = now.Add(time.Second)
+					dec, err := eng.Evaluate(httptest.NewRecorder(), b.request(host))
+					if err != nil {
+						t.Fatal(err)
+					}
+					return dec
+				}
+
+				var first, second deviceBrowser
+				_, deviceA, _ := report(&first, siteA, "machine", "")
+				tokB, deviceB, source := report(&second, siteB, tc.seed, "")
+				if source != opentivec.SourceFresh || deviceB == deviceA {
+					t.Fatalf("report on %s: source=%q device=%q", siteB, source, deviceB)
+				}
+				if tc.known {
+					report(&second, siteA, tc.seed, "")
+				}
+				if !tc.unban {
+					dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: opentivec.IdentityDigest(secret, opentivec.KindDevice, deviceA)}
+					if _, err := eng.BanIdentifiers(t.Context(), opentivec.Ban{Host: siteA}, []opentivec.Identifier{dev}, false, false, time.Hour); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				restore := ""
+				if tc.restore {
+					second, restore = deviceBrowser{}, tokB
+				}
+				want := deviceB
+				if tc.recover {
+					want = deviceA
+				}
+				_, got, source := report(&second, siteA, tc.seed, restore)
+				if got != want || (source == opentivec.SourceRecover) != tc.recover {
+					t.Fatalf("report on %s: source=%q device=%q, want %q", siteA, source, got, want)
+				}
+				// Later reports keep the identity.
+				if _, got, source := report(&second, siteA, tc.seed, ""); got != want || source != opentivec.SourceCookie {
+					t.Fatalf("next report on %s: source=%q device=%q, want %q", siteA, source, got, want)
+				}
+				if dec := evaluate(&second, siteA); dec.DeviceID != want || dec.Allowed == tc.recover {
+					t.Fatalf("%s: device=%q allowed=%t", siteA, dec.DeviceID, dec.Allowed)
+				}
+				if tc.restore {
+					return
+				}
+				// The other subdomain still sees the shared device.
+				if dec := evaluate(&second, siteB); dec.DeviceID != deviceB || !dec.Allowed {
+					t.Fatalf("%s: device=%q allowed=%t, want %q", siteB, dec.DeviceID, dec.Allowed, deviceB)
+				}
+			})
+		}
+	}
+}
+
+// Without the lookups, a shared device that is new to a site cannot be told from a flagged one.
+func TestSharedDeviceLookupErrorIssuesNoIdentity(t *testing.T) {
+	for _, failing := range []string{"RecoverFingerprint", "Flagged"} {
+		t.Run(failing, func(t *testing.T) {
+			const secret, siteA = "hardening-secret", "a.example.com"
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			st := &recoveryFailStore{Store: memory.New()}
+			eng, err := opentivec.NewEngine(opentivec.Config{
+				Secret: secret, Store: st, CookieDomains: []string{"example.com"},
+				Now: func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var first, second deviceBrowser
+			req := first.request(siteA)
+			feats := reportFeatures(t, eng, req, "machine", nil)
+			if _, _, _, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), req, "", feats); err != nil {
+				t.Fatal(err)
+			}
+			tok := opentivec.SealDeviceToken(secret, "example.com", opentivec.NewDeviceID(), now.Add(time.Hour))
+			second.store(siteA, []*http.Cookie{{Name: opentivec.DefaultDeviceCookieName, Value: tok, Domain: "example.com"}})
+
+			st.failing = failing
+			rec := httptest.NewRecorder()
+			got, claims, source, _, err := eng.ProcessFingerReport(rec, second.request(siteA), "", feats)
+			if err != nil || source != opentivec.SourceRecoverDenied || got != "" || claims.DeviceID != "" || len(rec.Result().Cookies()) != 0 {
+				t.Fatalf("source=%q device=%q err=%v, want %q and no credential", source, claims.DeviceID, err, opentivec.SourceRecoverDenied)
+			}
+		})
+	}
+}
+
+// sharedDeviceSite is a site with a flagged device and a browser of the same machine that holds
+// a credential from another subdomain, issued a day earlier.
+type sharedDeviceSite struct {
+	t       *testing.T
+	eng     *opentivec.Engine
+	st      *recoveryFailStore
+	now     time.Time
+	browser deviceBrowser
+	flagged string
+	shared  string
+}
+
+const sharedSiteSecret, sharedSiteHost = "hardening-secret", "a.example.com"
+
+func newSharedDeviceSite(t *testing.T) *sharedDeviceSite {
+	t.Helper()
+	s := &sharedDeviceSite{t: t, st: &recoveryFailStore{Store: memory.New()}, now: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: sharedSiteSecret, Store: s.st, CookieDomains: []string{"example.com"},
+		Now: func() time.Time { return s.now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.eng = eng
+	s.shared, _ = s.report(&s.browser, "b.example.com")
+	s.now = s.now.Add(25 * time.Hour)
+	s.flagged, _ = s.report(&deviceBrowser{}, sharedSiteHost)
+	return s
+}
+
+func (s *sharedDeviceSite) report(b *deviceBrowser, host string) (device, source string) {
+	s.t.Helper()
+	s.now = s.now.Add(time.Second)
+	req := b.request(host)
+	rec := httptest.NewRecorder()
+	_, claims, source, _, err := s.eng.ProcessFingerReport(rec, req, "", reportFeatures(s.t, s.eng, req, "machine", nil))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	b.store(host, rec.Result().Cookies())
+	return claims.DeviceID, source
+}
+
+func (s *sharedDeviceSite) ban(device string, ttl time.Duration) {
+	s.t.Helper()
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: opentivec.IdentityDigest(sharedSiteSecret, opentivec.KindDevice, device)}
+	if _, err := s.eng.BanIdentifiers(s.t.Context(), opentivec.Ban{Host: sharedSiteHost}, []opentivec.Identifier{dev}, false, false, ttl); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+func (s *sharedDeviceSite) evaluate(host string) opentivec.Decision {
+	s.t.Helper()
+	dec, err := s.eng.Evaluate(httptest.NewRecorder(), s.browser.request(host))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return dec
+}
+
+// The age of a shared credential says nothing about a site that has not seen the device.
+func TestSharedDeviceEarnsNoTrustBeforeFirstReport(t *testing.T) {
+	s := newSharedDeviceSite(t)
+	if dec := s.evaluate("b.example.com"); dec.Trust.Level != opentivec.TrustLow {
+		t.Fatalf("issuing site: trust=%+v, want %q", dec.Trust, opentivec.TrustLow)
+	}
+	if dec := s.evaluate(sharedSiteHost); !dec.Allowed || dec.DeviceID != s.shared || dec.Trust.Level != opentivec.TrustNone {
+		t.Fatalf("new site: allowed=%t device=%q trust=%+v, want %q without trust", dec.Allowed, dec.DeviceID, dec.Trust, s.shared)
+	} else if in := opentivec.EgressInputFromDecision(dec, opentivec.RiskSnapshot{}, opentivec.EvidenceAmbiguous, s.now, nil); in.DeviceAge != 0 {
+		t.Fatalf("new site: egress policy sees device age %s", in.DeviceAge)
+	}
+	// Nothing is flagged, so the report makes the shared device known to the site.
+	if got, source := s.report(&s.browser, sharedSiteHost); got != s.shared || source != opentivec.SourceCookie {
+		t.Fatalf("report: source=%q device=%q, want %q", source, got, s.shared)
+	}
+	if dec := s.evaluate(sharedSiteHost); dec.Trust.Level != opentivec.TrustLow {
+		t.Fatalf("known site: trust=%+v, want %q", dec.Trust, opentivec.TrustLow)
+	}
+}
+
+func TestSharedDeviceTakesOverBansWhenRecoveryIsFull(t *testing.T) {
+	s := newSharedDeviceSite(t)
+	s.ban(s.flagged, time.Hour)
+	denied := false
+	for range 20 {
+		if _, source := s.report(&deviceBrowser{}, sharedSiteHost); source == opentivec.SourceRecoverDenied {
+			denied = true
+			break
+		}
+	}
+	if !denied {
+		t.Fatal("recovery slots never filled up")
+	}
+	if got, source := s.report(&s.browser, sharedSiteHost); got != "" || source != opentivec.SourceRecoverDenied {
+		t.Fatalf("report: source=%q device=%q, want %q", source, got, opentivec.SourceRecoverDenied)
+	}
+	if dec := s.evaluate(sharedSiteHost); dec.Allowed || dec.DeviceID != s.shared {
+		t.Fatalf("allowed=%t device=%q, want %q banned", dec.Allowed, dec.DeviceID, s.shared)
+	}
+	if dec := s.evaluate("b.example.com"); !dec.Allowed {
+		t.Fatal("the ban reached another subdomain")
+	}
+	s.now = s.now.Add(time.Hour)
+	if dec := s.evaluate(sharedSiteHost); !dec.Allowed {
+		t.Fatal("the ban outlived the one of the flagged device")
+	}
+}
+
+func TestSharedDeviceRecoversAfterLookupError(t *testing.T) {
+	s := newSharedDeviceSite(t)
+	s.ban(s.flagged, time.Hour)
+	s.st.failing = "RecoverFingerprint"
+	if _, source := s.report(&s.browser, sharedSiteHost); source != opentivec.SourceRecoverDenied {
+		t.Fatalf("report during the outage: source=%q", source)
+	}
+	if dec := s.evaluate(sharedSiteHost); dec.Trust.Level != opentivec.TrustNone {
+		t.Fatalf("trust=%+v, want none", dec.Trust)
+	}
+	s.st.failing = ""
+	if got, source := s.report(&s.browser, sharedSiteHost); got != s.flagged || source != opentivec.SourceRecover {
+		t.Fatalf("report after the outage: source=%q device=%q, want %q", source, got, s.flagged)
+	}
+	if dec := s.evaluate(sharedSiteHost); dec.Allowed {
+		t.Fatal("the flagged device is allowed")
+	}
+}
+
+// Bans of the shared device on the site neither stop the recovery nor get lost through it.
+func TestSharedDeviceWithOwnBanRecoversFlaggedDevice(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		flagged, shared time.Duration
+		wait            time.Duration // before the report
+	}{
+		{"expired shared ban", 2 * time.Hour, time.Minute, 2 * time.Minute},
+		{"shorter shared ban", 2 * time.Hour, 10 * time.Minute, 0},
+		{"longer shared ban", 10 * time.Minute, 2 * time.Hour, 0},
+		{"expired flagged ban", time.Minute, 2 * time.Hour, 2 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSharedDeviceSite(t)
+			s.ban(s.flagged, tc.flagged)
+			s.ban(s.shared, tc.shared)
+			start := s.now
+			s.now = s.now.Add(tc.wait)
+			if got, source := s.report(&s.browser, sharedSiteHost); got != s.flagged || source != opentivec.SourceRecover {
+				t.Fatalf("report: source=%q device=%q, want %q", source, got, s.flagged)
+			}
+			for _, step := range []struct {
+				after   time.Duration
+				allowed bool
+			}{{tc.wait + time.Minute, false}, {time.Hour, false}, {2*time.Hour + time.Minute, true}} {
+				s.now = start.Add(step.after)
+				if dec := s.evaluate(sharedSiteHost); dec.Allowed != step.allowed || dec.DeviceID != s.flagged {
+					t.Fatalf("after %s: allowed=%t device=%q, want allowed=%t device=%q", step.after, dec.Allowed, dec.DeviceID, step.allowed, s.flagged)
+				}
+			}
+		})
+	}
+}

@@ -140,6 +140,8 @@ Use `Engine.ProcessFingerReport` to issue or restore a credential and record the
 
 An uncontested recovery can update the confirmed fingerprint after seven days. A confirmed conflict stays isolated until the signed credential expires. If registration fails or all 16 credential slots for that device are occupied, the client receives a fresh identity. The engine emits a recovery event only after the store accepts registration.
 
+With `CookieDomains`, subdomains share a device token while each host keeps its own bans and fingerprints, unless `TenantResolver` returns a common tenant. When a shared device reports its fingerprint to a host that has none for it, the engine first runs the same recovery as for a visitor without a token. If that finds a flagged device of the host, the host uses the recovered identity in a host-only cookie and the parent domain cookie stays unchanged. The recovered identity also takes over active bans of the shared device on that host. If the recovery cannot be registered, the shared device takes over the active bans of the flagged device there instead. Until a shared device has a fingerprint on a host, `Decision.DeviceIssued` is zero there and its age earns no trust, so call `ProcessFingerReport` on each host that relies on device trust. This needs a store that implements `DeviceRiskStore`, as both built-in stores do.
+
 ## Extensibility
 
 OpenTIVec exposes extension hooks for custom identifiers, ban-spreading rules, non-browser fingerprint profiles, exemptions, and browser probes:
