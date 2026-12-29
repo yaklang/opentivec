@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1848,5 +1849,358 @@ func TestQuotaLateWritePreservesNewerTimestamp(t *testing.T) {
 	}
 	if got := res86400.Quotas[dev.Kind+":"+dev.Digest].Shapes24h; got != 0 {
 		t.Fatalf("Shapes24h at +86400s = %d, want 0", got)
+	}
+}
+
+func TestRepeatedRejectedQuotaWritesPreserveSubsecondExpiry(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
+	base := time.Unix(1800000000, 0).UTC()
+	host, tenant := "app.example.com", "acme"
+	owner := opentivec.Owner(host, tenant)
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-repeat-reject"}
+
+	q24Key := s.QuotaKey24h(owner, dev.Kind, dev.Digest)
+	q10Key := s.QuotaKey10m(owner, dev.Kind, dev.Digest)
+	if _, err := mr.SAdd(q24Key, "legacyA"); err != nil {
+		t.Fatal(err)
+	}
+	mr.SetTTL(q24Key, 400*time.Millisecond)
+	mr.HSet(q10Key, "shapeA|old", "1")
+	mr.SetTTL(q10Key, 400*time.Millisecond)
+
+	params := ledger.DefaultPolicyParams()
+	params.MaxQuotaMembers = 1
+
+	for i, suffix := range []string{"rej1", "rej2"} {
+		if i > 0 {
+			mr.FastForward(50 * time.Millisecond)
+		}
+		if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+			Owner:  owner,
+			Now:    base,
+			Params: params,
+			Targets: []redis.LedgerCommitTarget{{
+				ID: dev,
+				Signal: ledger.EvidenceSignal{
+					ShapeKeys:          []string{"shape_" + suffix},
+					ScopedValueDigests: []ledger.ShapeValueDigest{{Shape: "shapeA", Digest: suffix}},
+				},
+			}},
+		}); err != nil {
+			t.Fatalf("rejected commit %d: %v", i+1, err)
+		}
+	}
+
+	if ttl := mr.TTL(q24Key); ttl <= 0 || ttl >= 500*time.Millisecond {
+		t.Fatalf("q24 TTL after repeated rejected commits = %v, want (0, 500ms)", ttl)
+	}
+	if ttl := mr.TTL(q10Key); ttl <= 0 || ttl >= 500*time.Millisecond {
+		t.Fatalf("q10 TTL after repeated rejected commits = %v, want (0, 500ms)", ttl)
+	}
+
+	// At 600ms total elapsed (50ms + 550ms), both legacy keys must have expired.
+	mr.FastForward(550 * time.Millisecond)
+	res, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
+		ReadQuotas: true, Params: params, Now: base,
+	})
+	if err != nil {
+		t.Fatalf("EvalLookupLedgerPipeline at +600ms: %v", err)
+	}
+	snap := res.Quotas[dev.Kind+":"+dev.Digest]
+	if snap.Shapes24h != 0 || len(snap.ScopedValues10m) != 0 {
+		t.Fatalf("legacy quotas still active at +600ms: %+v", snap)
+	}
+
+	// A subsequent write now admits the fresh member instead of keeping the expired legacy entry.
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:  owner,
+		Now:    base,
+		Params: params,
+		Targets: []redis.LedgerCommitTarget{{
+			ID: dev,
+			Signal: ledger.EvidenceSignal{
+				ShapeKeys:          []string{"freshShape"},
+				ScopedValueDigests: []ledger.ShapeValueDigest{{Shape: "shapeA", Digest: "freshVal"}},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("commit fresh after expiry: %v", err)
+	}
+	freshRes, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
+		ReadQuotas: true, Params: params, Now: base,
+	})
+	if err != nil {
+		t.Fatalf("EvalLookupLedgerPipeline after fresh commit: %v", err)
+	}
+	freshSnap := freshRes.Quotas[dev.Kind+":"+dev.Digest]
+	if freshSnap.Shapes24h != 1 {
+		t.Fatalf("Shapes24h after fresh commit = %d, want 1", freshSnap.Shapes24h)
+	}
+	if vals := freshSnap.ScopedValues10m["shapeA"]; len(vals) != 1 {
+		t.Fatalf("ScopedValues10m after fresh commit = %v, want only freshVal", vals)
+	} else if _, ok := vals["freshVal"]; !ok {
+		t.Fatalf("ScopedValues10m missing freshVal: %v", vals)
+	}
+
+	// Already-migrated (non-legacy) keys with sub-second remaining TTL must also not be extended
+	// by repeated rejected writes within the same second.
+	devNative := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-repeat-reject-native"}
+	q24Native := s.QuotaKey24h(owner, devNative.Kind, devNative.Digest)
+	q10Native := s.QuotaKey10m(owner, devNative.Kind, devNative.Digest)
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner:  owner,
+		Now:    base,
+		Params: params,
+		Targets: []redis.LedgerCommitTarget{{
+			ID: devNative,
+			Signal: ledger.EvidenceSignal{
+				ShapeKeys:          []string{"origShape"},
+				ScopedValueDigests: []ledger.ShapeValueDigest{{Shape: "shapeA", Digest: "origVal"}},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("seed native quota: %v", err)
+	}
+	mr.FastForward(10*time.Minute - 400*time.Millisecond)
+	nearExpQ10Now := base.Add(10*time.Minute - time.Second)
+	mr.SetTTL(q24Native, 400*time.Millisecond)
+	mr.SetTTL(q10Native, 400*time.Millisecond)
+	for i, suffix := range []string{"nrej1", "nrej2"} {
+		if i > 0 {
+			mr.FastForward(50 * time.Millisecond)
+		}
+		if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+			Owner:  owner,
+			Now:    nearExpQ10Now,
+			Params: params,
+			Targets: []redis.LedgerCommitTarget{{
+				ID: devNative,
+				Signal: ledger.EvidenceSignal{
+					ShapeKeys:          []string{"shape_" + suffix},
+					ScopedValueDigests: []ledger.ShapeValueDigest{{Shape: "shapeA", Digest: suffix}},
+				},
+			}},
+		}); err != nil {
+			t.Fatalf("native rejected commit %d: %v", i+1, err)
+		}
+	}
+	if ttl := mr.TTL(q24Native); ttl <= 0 || ttl >= 500*time.Millisecond {
+		t.Fatalf("native q24 TTL after repeated rejected commits = %v, want (0, 500ms)", ttl)
+	}
+	if ttl := mr.TTL(q10Native); ttl <= 0 || ttl >= 500*time.Millisecond {
+		t.Fatalf("native q10 TTL after repeated rejected commits = %v, want (0, 500ms)", ttl)
+	}
+}
+
+func TestQuota24hPreservesSetTypeForMixedAndRollback(t *testing.T) {
+	ctx := t.Context()
+	mr := miniredis.RunT(t)
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	s := redis.New(client, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
+
+	base := time.Unix(1800000000, 0).UTC()
+	host, tenant := "app.example.com", "acme"
+	owner := opentivec.Owner(host, tenant)
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-mixed-q24"}
+	q24Key := s.QuotaKey24h(owner, dev.Kind, dev.Digest)
+
+	// Old instance writes a legacy SET member with 10h TTL.
+	if _, err := mr.SAdd(q24Key, "legacyA"); err != nil {
+		t.Fatal(err)
+	}
+	mr.SetTTL(q24Key, 10*time.Hour)
+
+	// New instance reads and writes another member.
+	beforeRes, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
+		ReadQuotas: true, Now: base,
+	})
+	if err != nil || beforeRes.Quotas[dev.Kind+":"+dev.Digest].Shapes24h != 1 {
+		t.Fatalf("read before commit: res=%+v err=%v", beforeRes, err)
+	}
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner: owner,
+		Now:   base,
+		Targets: []redis.LedgerCommitTarget{{
+			ID:     dev,
+			Signal: ledger.EvidenceSignal{ShapeKeys: []string{"newB"}},
+		}},
+	}); err != nil {
+		t.Fatalf("new commit newB: %v", err)
+	}
+
+	// q24 must remain a Redis SET so older instances and rollbacks never hit WRONGTYPE.
+	if gotType := mr.Type(q24Key); gotType != "set" {
+		t.Fatalf("q24 Redis type = %q, want %q", gotType, "set")
+	}
+	if card, err := client.SCard(ctx, q24Key).Result(); err != nil || card != 2 {
+		t.Fatalf("legacy SCARD on q24 = %d err=%v, want 2", card, err)
+	}
+
+	// Simulate an older instance adding a member via SET commands while running alongside new instances.
+	if err := client.SAdd(ctx, q24Key, "oldC").Err(); err != nil {
+		t.Fatalf("legacy SADD on q24 failed: %v", err)
+	}
+	if err := client.Expire(ctx, q24Key, 24*time.Hour).Err(); err != nil {
+		t.Fatalf("legacy EXPIRE on q24 failed: %v", err)
+	}
+
+	// New instance sees the member added by the older instance and accepts CAS against that count.
+	mixedRes, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
+		ReadQuotas: true, Now: base,
+	})
+	if err != nil || mixedRes.Quotas[dev.Kind+":"+dev.Digest].Shapes24h != 3 {
+		t.Fatalf("read after legacy SADD: res=%+v err=%v, want Shapes24h=3", mixedRes, err)
+	}
+	casRes, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner: owner,
+		Now:   base,
+		Targets: []redis.LedgerCommitTarget{{
+			ID:                  dev,
+			ExpectedQuotaCounts: &redis.ExpectedQuotaCounts{Shapes24h: 3},
+			Signal:              ledger.EvidenceSignal{ShapeKeys: []string{"newD"}},
+		}},
+	})
+	if err != nil || casRes.Conflict {
+		t.Fatalf("CAS commit after legacy SADD: res=%+v err=%v", casRes, err)
+	}
+
+	// After 11h, legacyA (10h TTL) expires; new reads filter it out and next write prunes it from SET too.
+	mr.FastForward(11 * time.Hour)
+	at11h := base.Add(11 * time.Hour)
+	res11h, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
+		ReadQuotas: true, Now: at11h,
+	})
+	if err != nil || res11h.Quotas[dev.Kind+":"+dev.Digest].Shapes24h != 3 {
+		t.Fatalf("read at +11h: res=%+v err=%v, want Shapes24h=3", res11h, err)
+	}
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner: owner,
+		Now:   at11h,
+		Targets: []redis.LedgerCommitTarget{{
+			ID:     dev,
+			Signal: ledger.EvidenceSignal{ShapeKeys: []string{"newE"}},
+		}},
+	}); err != nil {
+		t.Fatalf("commit at +11h: %v", err)
+	}
+	members, err := client.SMembers(ctx, q24Key).Result()
+	if err != nil {
+		t.Fatalf("SMembers q24 at +11h: %v", err)
+	}
+	if slices.Contains(members, "legacyA") {
+		t.Fatalf("expired legacyA still in q24 SET after prune: %v", members)
+	}
+	if len(members) != 4 {
+		t.Fatalf("q24 SET members at +11h = %v, want 4", members)
+	}
+
+	// Strict cluster slot mode without hash tags still reads quotas cleanly via single-key commands.
+	untaggedStrict := redis.New(client, redis.WithPrefix("dd:"), redis.WithStrictClusterSlots(true))
+	devUntagged := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-untagged-strict"}
+	uQ24 := untaggedStrict.QuotaKey24h(owner, devUntagged.Kind, devUntagged.Digest)
+	if _, err := mr.SAdd(uQ24, "u1", "u2"); err != nil {
+		t.Fatal(err)
+	}
+	uRes, err := untaggedStrict.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{devUntagged},
+		ReadQuotas: true, Now: at11h,
+	})
+	if err != nil || uRes.Quotas[devUntagged.Kind+":"+devUntagged.Digest].Shapes24h != 2 {
+		t.Fatalf("strict untagged quota read: res=%+v err=%v, want Shapes24h=2", uRes, err)
+	}
+
+	// Concurrent new reads/commits racing with legacy SET readers/writers must never hit WRONGTYPE.
+	devRace := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-mixed-race"}
+	raceQ24 := s.QuotaKey24h(owner, devRace.Kind, devRace.Digest)
+	if _, err := mr.SAdd(raceQ24, "seed0"); err != nil {
+		t.Fatal(err)
+	}
+	mr.SetTTL(raceQ24, 10*time.Hour)
+
+	const workers = 4
+	start := make(chan struct{})
+	errCh := make(chan error, workers*3)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			out, rerr := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+				Host: host, Tenant: tenant, IDs: []opentivec.Identifier{devRace},
+				ReadQuotas: true, Now: at11h,
+			})
+			if rerr != nil {
+				errCh <- fmt.Errorf("new reader: %w", rerr)
+				return
+			}
+			if out.Quotas[devRace.Kind+":"+devRace.Digest].Shapes24h < 1 {
+				errCh <- fmt.Errorf("new reader got Shapes24h=%d, want >= 1", out.Quotas[devRace.Kind+":"+devRace.Digest].Shapes24h)
+			}
+		}()
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			if _, werr := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+				Owner: owner,
+				Now:   at11h,
+				Targets: []redis.LedgerCommitTarget{{
+					ID:     devRace,
+					Signal: ledger.EvidenceSignal{ShapeKeys: []string{fmt.Sprintf("new_%d", idx)}},
+				}},
+			}); werr != nil {
+				errCh <- fmt.Errorf("new writer %d: %w", idx, werr)
+			}
+		}(i)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			if _, serr := client.SCard(ctx, raceQ24).Result(); serr != nil {
+				errCh <- fmt.Errorf("legacy SCARD %d: %w", idx, serr)
+				return
+			}
+			if aerr := client.SAdd(ctx, raceQ24, fmt.Sprintf("old_%d", idx)).Err(); aerr != nil {
+				errCh <- fmt.Errorf("legacy SADD %d: %w", idx, aerr)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+
+	// Corrupt sidecar q24z key surfaces ErrScoringRead on read and aborts commits atomically.
+	devBadZ := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-bad-q24z"}
+	devCleanZ := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-clean-q24z"}
+	badZKey := strings.Replace(s.QuotaKey24h(owner, devBadZ.Kind, devBadZ.Digest), ":q24:", ":q24z:", 1)
+	mr.Set(badZKey, "corrupt-string")
+	badZRead, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
+		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{devBadZ},
+		ReadQuotas: true, Now: at11h,
+	})
+	if !errors.Is(err, redis.ErrScoringRead) || badZRead.Quotas != nil {
+		t.Fatalf("corrupt q24z read: res=%+v err=%v, want ErrScoringRead", badZRead, err)
+	}
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner: owner,
+		Now:   at11h,
+		Targets: []redis.LedgerCommitTarget{
+			{ID: devCleanZ, Signal: ledger.EvidenceSignal{RiskScore: 50, AccumulateRisk: true}},
+			{ID: devBadZ, Signal: ledger.EvidenceSignal{ShapeKeys: []string{"s1"}}},
+		},
+	}); err == nil {
+		t.Fatal("corrupt q24z commit: expected error, got nil")
+	}
+	if mr.Exists(s.ProfileKey(owner, devCleanZ.Kind, devCleanZ.Digest)) {
+		t.Fatal("corrupt q24z on target 2 must abort writes on target 1")
 	}
 }

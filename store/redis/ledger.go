@@ -30,15 +30,30 @@ var (
 )
 
 const quota24hCountLua = `
-local t = redis.call('TYPE', KEYS[1]).ok
-if t == 'none' then
+local tSet = redis.call('TYPE', KEYS[1]).ok
+if tSet ~= 'none' and tSet ~= 'set' then
+  return redis.error_reply('WRONGTYPE Operation against a key holding the wrong kind of value')
+end
+local tZ = redis.call('TYPE', KEYS[2]).ok
+if tZ ~= 'none' and tZ ~= 'zset' then
+  return redis.error_reply('WRONGTYPE Operation against a key holding the wrong kind of value')
+end
+if tSet == 'none' then
   return 0
-elseif t == 'zset' then
-  return redis.call('ZCOUNT', KEYS[1], ARGV[1], '+inf')
-elseif t == 'set' then
+end
+if tZ == 'none' then
   return redis.call('SCARD', KEYS[1])
 end
-return redis.error_reply('WRONGTYPE Operation against a key holding the wrong kind of value')
+local cutoff = tonumber(ARGV[1])
+local members = redis.call('SMEMBERS', KEYS[1])
+local count = 0
+for _, m in ipairs(members) do
+  local sc = redis.call('ZSCORE', KEYS[2], m)
+  if sc == false or tonumber(sc) > cutoff then
+    count = count + 1
+  end
+end
+return count
 `
 
 const (
@@ -74,6 +89,10 @@ func (s *Store) ProfileKey(owner, kind, digest string) string {
 // QuotaKey24h returns the Redis key for an entity's 24-hour distinct shape set.
 func (s *Store) QuotaKey24h(owner, kind, digest string) string {
 	return s.prefix + "entity:q24:" + s.tag(owner) + ":" + kind + ":" + digest
+}
+
+func (s *Store) quotaKey24hIndex(owner, kind, digest string) string {
+	return s.prefix + "entity:q24z:" + s.tag(owner) + ":" + kind + ":" + digest
 }
 
 // QuotaKey10m returns the Redis key for an entity's 10-minute scoped value hash.
@@ -244,7 +263,7 @@ func validateCommitInputs(req LedgerCommitRequest) error {
 }
 
 func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cfg ledger.PolicyParams) ([]string, []any) {
-	keys := make([]string, 0, len(req.PreCheckKeys)+len(req.Targets)*5)
+	keys := make([]string, 0, len(req.PreCheckKeys)+len(req.Targets)*6)
 	args := make([]any, 0, 36+len(req.PreCheckKeys)*3+len(req.Targets)*14)
 
 	args = append(args, len(req.PreCheckKeys))
@@ -294,6 +313,7 @@ func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cf
 		keys = append(keys,
 			pKey,
 			s.QuotaKey24h(req.Owner, t.ID.Kind, t.ID.Digest),
+			s.quotaKey24hIndex(req.Owner, t.ID.Kind, t.ID.Digest),
 			s.QuotaKey10m(req.Owner, t.ID.Kind, t.ID.Digest),
 			s.SlowLedgerKey(req.Owner, t.ID.Kind, t.ID.Digest),
 			holdKey,
@@ -738,10 +758,12 @@ type LedgerPipelineResult struct {
 }
 
 type pipelineQuotaCmds struct {
-	q24    *goredis.Cmd
-	q10    *goredis.MapStringStringCmd
-	slow24 *goredis.IntCmd
-	slow7d *goredis.IntCmd
+	q24      *goredis.Cmd
+	q24Set   *goredis.StringSliceCmd
+	q24Index *goredis.ZSliceCmd
+	q10      *goredis.MapStringStringCmd
+	slow24   *goredis.IntCmd
+	slow7d   *goredis.IntCmd
 }
 
 type ledgerPipelineCmds struct {
@@ -861,19 +883,26 @@ func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner,
 	}
 	if req.ReadQuotas && owner != "" && len(targets) > 0 {
 		nowSec := now.Unix()
-		min24Exclusive := "(" + strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.ShapeQuota24hTTL), 10)
-		min24 := strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.ShapeQuota24hTTL), 10)
+		cutoff24 := nowSec - ledger.CeilSeconds(cfg.ShapeQuota24hTTL)
+		min24 := strconv.FormatInt(cutoff24, 10)
 		min7d := strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.SlowLedger7dTTL), 10)
 		c.quotas = make(map[string]pipelineQuotaCmds, len(targets))
 		for _, t := range targets {
 			q24Key := s.QuotaKey24h(owner, t.Kind, t.Digest)
+			q24zKey := s.quotaKey24hIndex(owner, t.Kind, t.Digest)
 			qsKey := s.SlowLedgerKey(owner, t.Kind, t.Digest)
-			c.quotas[t.Kind+":"+t.Digest] = pipelineQuotaCmds{
-				q24:    pipe.Eval(ctx, quota24hCountLua, []string{q24Key}, min24Exclusive),
+			grp := pipelineQuotaCmds{
 				q10:    pipe.HGetAll(ctx, s.QuotaKey10m(owner, t.Kind, t.Digest)),
 				slow24: pipe.ZCount(ctx, qsKey, min24, "+inf"),
 				slow7d: pipe.ZCount(ctx, qsKey, min7d, "+inf"),
 			}
+			if s.checkSingleSlot([]string{q24Key, q24zKey}) == nil {
+				grp.q24 = pipe.Eval(ctx, quota24hCountLua, []string{q24Key, q24zKey}, cutoff24)
+			} else {
+				grp.q24Set = pipe.SMembers(ctx, q24Key)
+				grp.q24Index = pipe.ZRangeWithScores(ctx, q24zKey, 0, -1)
+			}
+			c.quotas[t.Kind+":"+t.Digest] = grp
 		}
 	}
 	return c
@@ -928,7 +957,10 @@ func hasScoringPipelineErr(c ledgerPipelineCmds) bool {
 		}
 	}
 	for _, grp := range c.quotas {
-		if isNonNilErr(grp.q24.Err()) || isNonNilErr(grp.q10.Err()) || isNonNilErr(grp.slow24.Err()) || isNonNilErr(grp.slow7d.Err()) {
+		if (grp.q24 != nil && isNonNilErr(grp.q24.Err())) ||
+			(grp.q24Set != nil && isNonNilErr(grp.q24Set.Err())) ||
+			(grp.q24Index != nil && isNonNilErr(grp.q24Index.Err())) ||
+			isNonNilErr(grp.q10.Err()) || isNonNilErr(grp.slow24.Err()) || isNonNilErr(grp.slow7d.Err()) {
 			return true
 		}
 	}
@@ -1039,12 +1071,19 @@ func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuo
 	if len(cmds) == 0 {
 		return true
 	}
+	q24Cutoff := now.Unix() - ledger.CeilSeconds(cfg.ShapeQuota24hTTL)
 	q10Cutoff := now.Unix() - ledger.CeilSeconds(cfg.ScopedValueQuota10mTTL)
 	quotas := make(map[string]ledger.QuotaSnapshot, len(cmds))
 	for k, grp := range cmds {
-		q24, err := grp.q24.Int()
-		if err != nil {
-			return false
+		var q24 int
+		if grp.q24 != nil {
+			var err error
+			q24, err = grp.q24.Int()
+			if err != nil {
+				return false
+			}
+		} else {
+			q24 = countActiveQ24Go(grp.q24Set.Val(), grp.q24Index.Val(), q24Cutoff)
 		}
 		q10Active, ok := filterScopedValues10m(grp.q10.Val(), q10Cutoff)
 		if !ok {
@@ -1067,6 +1106,30 @@ func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuo
 		res.Quotas = quotas
 	}
 	return true
+}
+
+func countActiveQ24Go(members []string, indexed []goredis.Z, cutoff int64) int {
+	if len(members) == 0 {
+		return 0
+	}
+	if len(indexed) == 0 {
+		return len(members)
+	}
+	scores := make(map[string]float64, len(indexed))
+	for _, z := range indexed {
+		if m, ok := z.Member.(string); ok {
+			scores[m] = z.Score
+		}
+	}
+	cutoffF := float64(cutoff)
+	count := 0
+	for _, m := range members {
+		sc, ok := scores[m]
+		if !ok || sc > cutoffF {
+			count++
+		}
+	}
+	return count
 }
 
 func validProbationEntry(raw string) bool {
