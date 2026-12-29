@@ -109,8 +109,11 @@ func (s *server) addCarrier(v *visit, marker string) bool {
 // networkOf returns the address, or the /64 of an IPv6 address, which one machine changes at will.
 func networkOf(ip string) string {
 	addr, err := netip.ParseAddr(ip)
-	if err != nil || addr.Unmap().Is4() {
+	if err != nil {
 		return ip
+	}
+	if addr = addr.Unmap(); addr.Is4() {
+		return addr.String()
 	}
 	prefix, _ := addr.Prefix(64)
 	return prefix.String()
@@ -205,7 +208,11 @@ func related(v visit, r dossier.Related, carriers map[string]visit, best *match)
 		out.Level = "可能"
 	}
 	var texts []string
-	for _, reason := range r.Reasons {
+	for i, reason := range r.Reasons {
+		// Two markers can give the same reason at different levels. The higher one comes first.
+		if slices.ContainsFunc(r.Reasons[:i], func(x dossier.Reason) bool { return x.Kind == reason.Kind }) {
+			continue
+		}
 		title, text := "", ""
 		switch reason.Kind {
 		case kindMarker:

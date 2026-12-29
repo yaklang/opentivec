@@ -58,6 +58,19 @@ func TestFloodsDoNotPushOutOthers(t *testing.T) {
 	}
 }
 
+func TestTwoMarkersGiveOneReason(t *testing.T) {
+	page := visit{id: "1", credential: "p", marker: "M"}
+	spread := visit{id: "2", credential: "p", marker: "N", carriedFrom: []string{"a", "b", "c", "d"}}
+	first, second := visit{id: "3", credential: "c", uri: "/with/M"}, visit{id: "4", credential: "c", uri: "/with/N"}
+	got := buildDossier(page, []visit{page, spread, first, second})
+	if len(got) != 3 || got[1].Level != "可能" || strings.Count(got[1].Text, "带回了") != 1 || strings.Contains(got[1].Text, "传开") {
+		t.Errorf("got %+v", got)
+	}
+	if networkOf("::ffff:203.0.113.1") != networkOf("203.0.113.1") || networkOf("2001:db8::1") != networkOf("2001:db8::2") {
+		t.Error("one network has two names")
+	}
+}
+
 func BenchmarkDossier(b *testing.B) {
 	s := &server{}
 	for i := range maxVisits {
