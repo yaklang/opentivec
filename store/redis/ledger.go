@@ -726,10 +726,12 @@ type LedgerPipelineResult struct {
 }
 
 type pipelineQuotaCmds struct {
-	q24    *goredis.IntCmd
-	q10    *goredis.MapStringStringCmd
-	slow24 *goredis.IntCmd
-	slow7d *goredis.IntCmd
+	q24Key    string
+	q24       *goredis.IntCmd
+	q24Legacy *goredis.IntCmd
+	q10       *goredis.MapStringStringCmd
+	slow24    *goredis.IntCmd
+	slow7d    *goredis.IntCmd
 }
 
 type ledgerPipelineCmds struct {
@@ -778,15 +780,16 @@ func (s *Store) EvalLookupLedgerPipeline(ctx context.Context, req LedgerPipeline
 	entities, matched, releasedMs := decodeBanPointers(cmds)
 	res.ReleasedMs = releasedMs
 
+	resolvedLegacyQ24 := s.resolveLegacyQuota24h(ctx, &cmds)
 	if hasScoringPipelineErr(cmds) {
 		res.ScoringErr = ErrScoringRead
 	} else {
-		populateLedgerResults(&res, cmds, cfg)
+		populateLedgerResults(&res, cmds, now, cfg)
 	}
 	if extraStart < len(allCmds) {
 		res.ExtraHookErr = firstNonNilCmdErr(allCmds[extraStart:])
 	}
-	if res.ScoringErr == nil && res.ExtraHookErr == nil && isNonNilErr(execErr) {
+	if res.ScoringErr == nil && res.ExtraHookErr == nil && isNonNilErr(execErr) && !(resolvedLegacyQ24 && isWrongTypeErr(execErr)) {
 		return LedgerPipelineResult{}, execErr
 	}
 	if len(entities) > 0 {
@@ -849,13 +852,16 @@ func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner,
 	}
 	if req.ReadQuotas && owner != "" && len(targets) > 0 {
 		nowSec := now.Unix()
+		min24Exclusive := "(" + strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.ShapeQuota24hTTL), 10)
 		min24 := strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.ShapeQuota24hTTL), 10)
 		min7d := strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.SlowLedger7dTTL), 10)
 		c.quotas = make(map[string]pipelineQuotaCmds, len(targets))
 		for _, t := range targets {
+			q24Key := s.QuotaKey24h(owner, t.Kind, t.Digest)
 			qsKey := s.SlowLedgerKey(owner, t.Kind, t.Digest)
 			c.quotas[t.Kind+":"+t.Digest] = pipelineQuotaCmds{
-				q24:    pipe.SCard(ctx, s.QuotaKey24h(owner, t.Kind, t.Digest)),
+				q24Key: q24Key,
+				q24:    pipe.ZCount(ctx, q24Key, min24Exclusive, "+inf"),
 				q10:    pipe.HGetAll(ctx, s.QuotaKey10m(owner, t.Kind, t.Digest)),
 				slow24: pipe.ZCount(ctx, qsKey, min24, "+inf"),
 				slow7d: pipe.ZCount(ctx, qsKey, min7d, "+inf"),
@@ -897,6 +903,38 @@ func firstNonNilCmdErr(cmds []goredis.Cmder) error {
 	return nil
 }
 
+func (s *Store) resolveLegacyQuota24h(ctx context.Context, c *ledgerPipelineCmds) bool {
+	var keys []string
+	for k, grp := range c.quotas {
+		if isWrongTypeErr(grp.q24.Err()) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return false
+	}
+	pipe := s.client.Pipeline()
+	cmds := make(map[string]*goredis.IntCmd, len(keys))
+	for _, k := range keys {
+		cmds[k] = pipe.SCard(ctx, c.quotas[k].q24Key)
+	}
+	_, _ = pipe.Exec(ctx)
+	resolved := false
+	for k, cmd := range cmds {
+		grp := c.quotas[k]
+		grp.q24Legacy = cmd
+		c.quotas[k] = grp
+		if !isNonNilErr(cmd.Err()) {
+			resolved = true
+		}
+	}
+	return resolved
+}
+
+func isWrongTypeErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "WRONGTYPE")
+}
+
 func hasScoringPipelineErr(c ledgerPipelineCmds) bool {
 	for _, cmd := range c.profiles {
 		if isNonNilErr(cmd.Err()) {
@@ -914,7 +952,11 @@ func hasScoringPipelineErr(c ledgerPipelineCmds) bool {
 		}
 	}
 	for _, grp := range c.quotas {
-		if isNonNilErr(grp.q24.Err()) || isNonNilErr(grp.q10.Err()) || isNonNilErr(grp.slow24.Err()) || isNonNilErr(grp.slow7d.Err()) {
+		q24Err := grp.q24.Err()
+		if grp.q24Legacy != nil {
+			q24Err = grp.q24Legacy.Err()
+		}
+		if isNonNilErr(q24Err) || isNonNilErr(grp.q10.Err()) || isNonNilErr(grp.slow24.Err()) || isNonNilErr(grp.slow7d.Err()) {
 			return true
 		}
 	}
@@ -941,11 +983,11 @@ func decodeBanPointers(c ledgerPipelineCmds) ([]string, map[string][]opentivec.I
 	return entities, matched, releasedMs
 }
 
-func populateLedgerResults(res *LedgerPipelineResult, c ledgerPipelineCmds, cfg ledger.PolicyParams) {
+func populateLedgerResults(res *LedgerPipelineResult, c ledgerPipelineCmds, now time.Time, cfg ledger.PolicyParams) {
 	if !decodePipelineProfiles(res, c.profiles, cfg) ||
 		!decodePipelineProbations(res, c.probations) ||
 		!decodePipelineHolds(res, c.holds) ||
-		!decodePipelineQuotas(res, c.quotas) {
+		!decodePipelineQuotas(res, c.quotas, now, cfg) {
 		markIncompleteLedger(res)
 	}
 }
@@ -1021,26 +1063,30 @@ func decodePipelineHolds(res *LedgerPipelineResult, cmds map[string]*goredis.Map
 	return true
 }
 
-func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuotaCmds) bool {
+func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuotaCmds, now time.Time, cfg ledger.PolicyParams) bool {
 	if len(cmds) == 0 {
 		return true
 	}
+	q10Cutoff := now.Unix() - ledger.CeilSeconds(cfg.ScopedValueQuota10mTTL)
 	quotas := make(map[string]ledger.QuotaSnapshot, len(cmds))
 	for k, grp := range cmds {
 		q24 := int(grp.q24.Val())
-		q10Raw := grp.q10.Val()
-		s24 := int(grp.slow24.Val())
-		s7d := int(grp.slow7d.Val())
-		if !validScopedValues10m(q10Raw) {
+		if grp.q24Legacy != nil {
+			q24 = int(grp.q24Legacy.Val())
+		}
+		q10Active, ok := filterScopedValues10m(grp.q10.Val(), q10Cutoff)
+		if !ok {
 			return false
 		}
-		if q24 <= 0 && len(q10Raw) == 0 && s24 <= 0 && s7d <= 0 {
+		s24 := int(grp.slow24.Val())
+		s7d := int(grp.slow7d.Val())
+		if q24 <= 0 && len(q10Active) == 0 && s24 <= 0 && s7d <= 0 {
 			continue
 		}
 		quotas[k] = ledger.QuotaSnapshot{
-			ShapeFields:     q10Raw,
+			ShapeFields:     q10Active,
 			Shapes24h:       q24,
-			ScopedValues10m: ledger.ParseScopedValues10m(q10Raw),
+			ScopedValues10m: ledger.ParseScopedValues10m(q10Active),
 			Slow24h:         s24,
 			Slow7d:          s7d,
 		}
@@ -1062,14 +1108,27 @@ func validProbationEntry(raw string) bool {
 	return err1 == nil && err2 == nil && err3 == nil && seq >= 0
 }
 
-func validScopedValues10m(raw map[string]string) bool {
-	for k := range raw {
+const maxSafeUnixSec = (1 << 53) - 1
+
+func filterScopedValues10m(raw map[string]string, cutoff int64) (map[string]string, bool) {
+	active := make(map[string]string, len(raw))
+	for k, v := range raw {
 		idx := strings.LastIndexByte(k, '|')
 		if idx <= 0 || idx >= len(k)-1 {
-			return false
+			return nil, false
 		}
+		if v != "1" {
+			ts, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || ts <= 0 || ts > maxSafeUnixSec || strconv.FormatInt(ts, 10) != v {
+				return nil, false
+			}
+			if ts <= cutoff {
+				continue
+			}
+		}
+		active[k] = v
 	}
-	return true
+	return active, true
 }
 
 func markIncompleteLedger(res *LedgerPipelineResult) {
