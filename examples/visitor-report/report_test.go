@@ -354,3 +354,60 @@ func TestHardwareAnchorEvadesSoftSettingSpoofing(t *testing.T) {
 		t.Fatalf("hardware-only match without STUN should keep conservative headline, got %q", r2.Headline)
 	}
 }
+
+func TestSimilaritySummaryAndPrivacy(t *testing.T) {
+	now := time.Now()
+	const exit = "198.51.100.55"
+	pc := fingerprint.Features{
+		"gl": "g1", "gp": "p1", "gx": "x1", "ft": "f1", "hc": "h1", "dm": "d1",
+		"pf": "pf1", "mp": "m1", "mc": "c1", "cv": "cv1", "au": "au1", "sr": "sr1",
+		"tz": "tz1", "to": "to1", "it": "it1", "vo": "vo1", "sc": "sc1", "sa": "sa1",
+		"cd": "cd1", "pr": "pr1", "tp": "tp1", "pt": "pt1", "lg": "lg1", "sq": "sq1",
+	}
+	phone := fingerprint.Features{
+		"gl": "g2", "gp": "p2", "gx": "x2", "ft": "f2", "hc": "h2", "dm": "d2",
+		"pf": "pf2", "mp": "m2", "mc": "c2", "cv": "cv2", "au": "au2", "sr": "sr2",
+		"tz": "tz1", "to": "to1", "it": "it2", "vo": "vo2", "sc": "sc2", "sa": "sa2",
+		"cd": "cd1", "pr": "pr2", "tp": "tp2", "pt": "pt2", "lg": "lg1", "sq": "sq2",
+	}
+
+	// 1. First visitor ever: no similarity card.
+	v1 := visit{id: "v1", at: now, ip: exit, device: "d1", credential: "c1", stun: []string{exit}, features: pc}
+	if r := buildReport(v1, []visit{v1}); r.Similarity != nil {
+		t.Fatalf("first visit should have nil similarity, got %+v", r.Similarity)
+	}
+
+	// 2. Same browser revisit: exact self similarity with full tier breakdown.
+	pcMinor := maps.Clone(pc)
+	pcMinor["sq"] = "sq2"
+	v2 := visit{id: "v2", at: now.Add(time.Minute), ip: exit, device: "d1", credential: "c1", stun: []string{exit}, features: pcMinor}
+	rSelf := buildReport(v2, []visit{v1, v2})
+	if rSelf.Similarity == nil || rSelf.Similarity.Target != "self" || rSelf.Similarity.Coarse ||
+		rSelf.Similarity.Equal != 23 || rSelf.Similarity.Common != 24 ||
+		rSelf.Similarity.WeightEqual != 48 || rSelf.Similarity.WeightTotal != 49 ||
+		rSelf.Similarity.Tiers[0] != [2]int{9, 9} || rSelf.Similarity.Tiers[2] != [2]int{7, 8} {
+		t.Fatalf("self similarity mismatch: %+v", rSelf.Similarity)
+	}
+
+	// 3. Cross-browser same machine: detailed machine similarity without exposing raw values.
+	ff := maps.Clone(phone)
+	ff["pf"], ff["tz"], ff["sc"], ff["pr"] = "pf1", "tz1", "sc1", "pr1"
+	vFF := visit{id: "vff", at: now.Add(2 * time.Minute), ip: exit, device: "dff", credential: "cff", stun: []string{exit}, peers: []string{"d1"}, features: ff}
+	rMach := buildReport(vFF, []visit{v1, vFF})
+	if rMach.Similarity == nil || rMach.Similarity.Target != "machine" || rMach.Similarity.Coarse || rMach.Similarity.Common != 24 {
+		t.Fatalf("machine similarity mismatch: %+v", rMach.Similarity)
+	}
+
+	// 4. Unrelated device (phone on same Wi-Fi): coarse 5%-stepped score only, no per-feature counts or tiers in JSON.
+	vPhone := visit{id: "vp", at: now.Add(3 * time.Minute), ip: exit, device: "dp", credential: "cp", features: phone}
+	rPhone := buildReport(vPhone, []visit{v1, vPhone})
+	if rPhone.Similarity == nil || rPhone.Similarity.Target != "nearest" || !rPhone.Similarity.Coarse {
+		t.Fatalf("nearest coarse similarity mismatch: %+v", rPhone.Similarity)
+	}
+	raw, _ := json.Marshal(rPhone.Similarity)
+	for _, forbidden := range []string{`"equal"`, `"common"`, `"weightEqual"`, `"weightTotal"`, `"tiers"`} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Errorf("coarse similarity leaked %s: %s", forbidden, raw)
+		}
+	}
+}
