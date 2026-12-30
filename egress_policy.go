@@ -164,7 +164,7 @@ func EgressInputFromDecision(dec Decision, risk RiskSnapshot, certainty Evidence
 		Certainty:          certainty,
 		Signals:            dec.Signals,
 		SignalsUnknown:     dec.SignalsUnknown,
-		TwinSplit:          dec.TwinSplit,
+		TwinSplit:          dec.TwinSplit || dec.Trust.VetoReason == "twin_split",
 		EntityFlagged:      dec.Trust.VetoReason == "recent_ban_history",
 		EntityBanHit:       len(dec.Hits) > 0 && !ipHitOnly,
 		EgressIPHitOnly:    ipHitOnly,

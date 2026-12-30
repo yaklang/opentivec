@@ -720,6 +720,35 @@
     const IDB_NAME = "_otv_s";
     const IDB_STORE = "k";
     const IDB_RECORD_KEY = "d";
+    const IDB_META_KEY = "m";
+    const WRITE_STATE_KEY = typeof Symbol === "function" ? Symbol.for("_otv_w") : "__otv_w";
+
+    function writeState() {
+      try {
+        const host = typeof window !== "undefined" && window ? window : globalThis;
+        if (!host[WRITE_STATE_KEY]) {
+          host[WRITE_STATE_KEY] = { id: Math.random().toString(36).slice(2), seq: 0 };
+        }
+        return host[WRITE_STATE_KEY];
+      } catch (_) {
+        return { id: Math.random().toString(36).slice(2), seq: 0 };
+      }
+    }
+
+    function writeTime() {
+      try {
+        if (
+          typeof performance !== "undefined" &&
+          performance &&
+          typeof performance.timeOrigin === "number" &&
+          typeof performance.now === "function"
+        ) {
+          const t = performance.timeOrigin + performance.now();
+          if (Number.isFinite(t)) return t;
+        }
+      } catch (_) {}
+      return Date.now();
+    }
 
     function idb(mode, work) {
       return new Promise((resolve) => {
@@ -745,6 +774,13 @@
             const db = open.result;
             const tx = db.transaction(IDB_STORE, mode);
             const request = work(tx.objectStore(IDB_STORE), settled);
+            if (!request) {
+              try {
+                db.close();
+              } catch (_) {}
+              done("");
+              return;
+            }
             tx.oncomplete = () => {
               try {
                 db.close();
@@ -777,15 +813,17 @@
       return readLocal() || idb("readonly", (store) => store.get(IDB_RECORD_KEY));
     }
 
-    async function storeCopy(token) {
-      try {
-        if (token) localStorage.setItem(COPY_KEY, token);
-        else localStorage.removeItem(COPY_KEY);
-      } catch (_) {
-        // An older token left here would be read before the new IndexedDB copy.
+    async function storeCopy(token, state, write, locked) {
+      if (locked || state.seq === write.s) {
         try {
-          if (readLocal() !== token) localStorage.removeItem(COPY_KEY);
-        } catch (_) {}
+          if (token) localStorage.setItem(COPY_KEY, token);
+          else localStorage.removeItem(COPY_KEY);
+        } catch (_) {
+          // An older token left here would be read before the new IndexedDB copy.
+          try {
+            if (readLocal() !== token) localStorage.removeItem(COPY_KEY);
+          } catch (_) {}
+        }
       }
       const stored = readLocal() === token;
       await idb("readwrite", (store, late) => {
@@ -793,19 +831,52 @@
         const latest = stored ? readLocal() : token;
         // After the timeout the lock is released, so only a token still in localStorage is current.
         if (late && !(stored && latest)) return undefined;
-        return latest ? store.put(latest, IDB_RECORD_KEY) : store.delete(IDB_RECORD_KEY);
+        const apply = () => {
+          if (latest) store.put(latest, IDB_RECORD_KEY);
+          else store.delete(IDB_RECORD_KEY);
+          return store.put(write, IDB_META_KEY);
+        };
+        if (locked && !late) {
+          return apply();
+        }
+        if (state.seq !== write.s) return undefined;
+        if (stored && latest) {
+          return apply();
+        }
+        const last = store.get(IDB_META_KEY);
+        last.onsuccess = guard(() => {
+          if (state.seq !== write.s) return;
+          const prev = last.result;
+          if (prev && typeof prev === "object") {
+            if (prev.w === write.w && prev.s > write.s) return;
+            if (prev.w !== write.w && typeof prev.t === "number" && prev.t > write.t && prev.t <= writeTime()) {
+              return;
+            }
+          }
+          apply();
+        });
+        return last;
       });
     }
 
     async function writeCopy(token) {
+      const state = writeState();
+      const write = { t: writeTime(), w: state.id, s: ++state.seq };
       try {
         // Overlapping runs, in this tab or another, update both copies one at a time.
         const wait = new AbortController();
-        setTimeout(() => wait.abort(), 2000);
-        await navigator.locks.request(COPY_KEY, { signal: wait.signal }, () => storeCopy(token));
+        const timer = setTimeout(() => wait.abort(), 2000);
+        try {
+          await navigator.locks.request(COPY_KEY, { signal: wait.signal }, () => {
+            clearTimeout(timer);
+            return storeCopy(token, state, write, true);
+          });
+        } finally {
+          clearTimeout(timer);
+        }
       } catch (_) {
         // Web Locks are unavailable, or the lock was not granted in time.
-        await storeCopy(token);
+        await storeCopy(token, state, write, false);
       }
     }
 

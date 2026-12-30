@@ -630,15 +630,15 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 		return dec, twinErr
 	}
 	if twin {
-		if _, next := e.splitTwin(w, r, claims, now); next.DeviceID != "" {
+		if _, next, err := e.splitTwin(w, r, claims, now); err == nil && next.DeviceID != "" {
 			dec.TwinSplit = true
 			dec.DeviceID = next.DeviceID
 			dec.DeviceIssued = next.IssuedAt
 			dec.Identifiers = replaceDeviceIdentifier(ids, e.deviceIdentifier(next.DeviceID))
 		}
 	}
-	if len(hits) > 0 || dec.TwinSplit {
-		dec.Trust = AssessTrust(TrustInput{ActiveBan: len(hits) > 0, TwinSplit: dec.TwinSplit, Signals: dec.Signals, SignalsUnknown: dec.SignalsUnknown}, e.trustCfg)
+	if len(hits) > 0 || twin {
+		dec.Trust = AssessTrust(TrustInput{ActiveBan: len(hits) > 0, TwinSplit: twin, Signals: dec.Signals, SignalsUnknown: dec.SignalsUnknown}, e.trustCfg)
 		e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, ids, snap, risk, now, &dec)
 		return dec, nil
 	}
@@ -866,7 +866,7 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 			return "", DeviceTokenClaims{}, SourceRecoverDenied
 		}
 		if twin {
-			newTok, newClaims := e.splitTwin(w, r, c, now)
+			newTok, newClaims, _ := e.splitTwin(w, r, c, now)
 			return newTok, newClaims, SourceTwinSplit
 		}
 		if newTok, newClaims, src := e.recoverSharedDevice(w, r, owner, tok, c, features, snap, now); src != "" {
@@ -886,7 +886,7 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 			return "", DeviceTokenClaims{}, SourceRecoverDenied
 		}
 		if twin {
-			newTok, newClaims := e.splitTwin(w, r, c, now)
+			newTok, newClaims, _ := e.splitTwin(w, r, c, now)
 			return newTok, newClaims, SourceTwinSplit
 		}
 		if newTok, newClaims, src := e.recoverSharedDevice(w, r, owner, restoreToken, c, features, snap, now); src != "" {
@@ -1704,7 +1704,7 @@ func (e *Engine) twinDeviceID(claims DeviceTokenClaims) string {
 	return hex.EncodeToString(signTokenPayload(e.secret, "twin-split", claims.DeviceID+"|"+claims.TokenID))
 }
 
-func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldClaims DeviceTokenClaims, now time.Time) (string, DeviceTokenClaims) {
+func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldClaims DeviceTokenClaims, now time.Time) (string, DeviceTokenClaims, error) {
 	ctx := r.Context()
 	owner := Owner(r.Host, e.tenant(r))
 	nextID := e.twinDeviceID(oldClaims)
@@ -1712,7 +1712,7 @@ func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldClaims Dev
 	to := e.deviceIdentifier(nextID)
 	if err := e.store.InheritBan(ctx, r.Host, e.tenant(r), from, to, now); err != nil {
 		// An unbanned replacement would let a banned twin escape; keep the old credential.
-		return "", DeviceTokenClaims{}
+		return "", DeviceTokenClaims{}, err
 	}
 	tok, newClaims := e.issueDeviceClaims(w, r, DeviceTokenClaims{
 		DeviceID:  nextID,
@@ -1730,7 +1730,7 @@ func (e *Engine) splitTwin(w http.ResponseWriter, r *http.Request, oldClaims Dev
 	if e.onTwinSplit != nil {
 		e.onTwinSplit(ctx, owner, from.Digest, to.Digest)
 	}
-	return tok, newClaims
+	return tok, newClaims, nil
 }
 
 func (e *Engine) finalizeDecisionRiskAndTelemetry(ctx context.Context, owner string, claims DeviceTokenClaims, requestIDs []Identifier, snap *ModelSnapshot, risk DeviceRisk, now time.Time, dec *Decision) {
