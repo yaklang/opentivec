@@ -14,12 +14,16 @@ type Request struct {
 	// Source is whatever the caller already treats as one visitor, such as a
 	// device ID or an IP address. Traits of everybody behind it are combined.
 	Source string `json:"source"`
+	// Method is the HTTP request method (for example "GET" or "HEAD"), if logged.
+	Method string `json:"method,omitempty"`
 	// URI is the request target exactly as received, including the query.
 	URI string `json:"uri"`
 	// Status is the response status, or 0 when it was not logged.
 	Status int `json:"status,omitempty"`
 	// Blocked reports that a security product refused the request.
 	Blocked bool `json:"blocked,omitempty"`
+	// Referer is the Referer header value, if logged. A "Referer" entry in Header is also used.
+	Referer string `json:"referer,omitempty"`
 	// Header holds request headers, and Body the request body. Both are optional.
 	Header map[string]string `json:"header,omitempty"`
 	Body   string            `json:"body,omitempty"`
@@ -43,15 +47,17 @@ type Kind string
 const (
 	Marker         Kind = "marker"
 	Callback       Kind = "callback"
+	Referer        Kind = "referer"
 	Payload        Kind = "payload"
 	Parameter      Kind = "parameter"
 	ParameterOrder Kind = "parameter_order"
 	HeaderName     Kind = "header_name"
 	MissingPath    Kind = "missing_path"
+	RarePath       Kind = "rare_path"
 )
 
 // kindOrder lists kinds from most to least telling; it fixes the output order.
-var kindOrder = []Kind{Marker, Callback, Payload, Parameter, ParameterOrder, HeaderName, MissingPath}
+var kindOrder = []Kind{Marker, Callback, Referer, Payload, Parameter, ParameterOrder, HeaderName, MissingPath, RarePath}
 
 // Evidence is one kind of thing two sources have in common. However many values
 // match, a kind is reported once: a single script can carry all of them.
@@ -115,6 +121,13 @@ const (
 	// minMissingPaths is how many missing paths two sources must share. A few are
 	// dead links and names every scanner tries; a wordlist shows in numbers.
 	minMissingPaths = 5
+	// minRarePaths and minRareDirs bound shared rare served paths so that a short
+	// tutorial or a single-directory mirror does not connect unrelated visitors.
+	minRarePaths = 4
+	minRareDirs  = 2
+	// maxFocusedPaths excludes broad crawlers (more than 50 distinct non-asset
+	// content paths) from RarePath matching.
+	maxFocusedPaths = 50
 )
 
 type trait struct {
@@ -128,6 +141,8 @@ type source struct {
 	traits map[trait]bool
 	// paths holds every requested path, and whether the site ever served it.
 	paths map[string]bool
+	// contentPaths counts distinct non-subresource served paths (for RarePath focus checks).
+	contentPaths int
 }
 
 type pairKey struct{ a, b string }
@@ -245,6 +260,12 @@ func linkRare(sources map[string]*source, maxSources int, add func(a, b string, 
 		if t.kind == MissingPath && (served[t.value] || visitors[t.value] > maxSources) {
 			continue
 		}
+		if t.kind == RarePath && visitors[t.value] > maxSources {
+			continue
+		}
+		if t.kind == Referer && len(holders[trait{refererDomain, refererBaseDomain(t.value)}]) > maxSources {
+			continue
+		}
 		if t.kind == Parameter || t.kind == ParameterOrder {
 			// On a page hardly anybody opens, its normal parameters are rare too.
 			path, rest, _ := strings.Cut(t.value, "?")
@@ -259,7 +280,7 @@ func linkRare(sources map[string]*source, maxSources int, add func(a, b string, 
 				continue
 			}
 		}
-		if t.kind == parameterName || t.kind == parameterSet {
+		if t.kind == parameterName || t.kind == parameterSet || t.kind == refererDomain {
 			continue
 		}
 		slices.Sort(names)
@@ -279,6 +300,9 @@ func linkRare(sources map[string]*source, maxSources int, add func(a, b string, 
 			if kind == MissingPath && len(values) < minMissingPaths {
 				continue
 			}
+			if kind == RarePath && !qualifiesRarePaths(values, sources[key.a], sources[key.b]) {
+				continue
+			}
 			if kind == Callback {
 				values = longestHosts(values)
 			}
@@ -290,6 +314,9 @@ func linkRare(sources map[string]*source, maxSources int, add func(a, b string, 
 			})
 			e := Evidence{Kind: kind, Count: len(values), Sources: len(holders[trait{kind, values[0]}])}
 			for _, v := range values[:min(len(values), maxExamples)] {
+				if kind == RarePath || kind == MissingPath {
+					v = redactPathTokens(v)
+				}
 				e.Examples = append(e.Examples, clip(v))
 			}
 			e.Text = fmt.Sprintf("%s %q; %d of %d sources on this site did", phrase[kind], e.Examples[0], e.Sources, len(sources))
@@ -318,11 +345,41 @@ func interleaved(a, b []time.Time) bool {
 
 var phrase = map[Kind]string{
 	Callback:       "both pointed requests at the outside host",
+	Referer:        "both arrived from the outside site",
 	Payload:        "both sent the payload",
 	Parameter:      "both used the parameter",
 	ParameterOrder: "both wrote the parameters in the order",
 	HeaderName:     "both sent the header",
 	MissingPath:    "both asked for the missing path",
+	RarePath:       "both fetched the rare path",
+}
+
+func qualifiesRarePaths(values []string, a, b *source) bool {
+	if len(values) < minRarePaths {
+		return false
+	}
+	if a.contentPaths > maxFocusedPaths || b.contentPaths > maxFocusedPaths {
+		return false
+	}
+	dirs := map[string]bool{}
+	for _, p := range values {
+		dirs[topDir(p)] = true
+		if len(dirs) >= minRareDirs {
+			return true
+		}
+	}
+	return false
+}
+
+// topDir returns the top-level directory segment of a URL path (for example "/dns" for
+// "/dns/a.gz", or "/" for "/index.html") so recursive mirrors of one subtree count as one area.
+func topDir(path string) string {
+	trimmed := strings.TrimLeft(path, "/")
+	head, _, hasSlash := strings.Cut(trimmed, "/")
+	if !hasSlash || head == "" {
+		return "/"
+	}
+	return "/" + head
 }
 
 func clip(s string) string {

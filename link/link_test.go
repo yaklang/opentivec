@@ -296,3 +296,193 @@ func TestBodyParametersKeepOrder(t *testing.T) {
 		bodyParameters(body) // must not panic
 	}
 }
+
+func TestRefererEvidenceAndNoiseSuppression(t *testing.T) {
+	// 1. Rare private external referer connects as Common and strips path/query secrets.
+	logs := crowd()
+	a := get("a", "/", 200, 0)
+	a.Referer = "https://lab-portal.cs-north.example/private?token=supersecret"
+	b := get("b", "/data", 200, 24*time.Hour)
+	b.Referer = "https://lab-portal.cs-north.example/other"
+	p := pair(Analyze(append(logs, a, b), Options{}), "a", "b")
+	if got := kinds(p); !slices.Equal(got, []Kind{Referer}) || p.Relation != Common {
+		t.Fatalf("private referer: got %+v", p)
+	}
+	if strings.Contains(fmt.Sprint(p.Evidence), "supersecret") || p.Evidence[0].Examples[0] != "lab-portal.cs-north.example" {
+		t.Fatalf("referer evidence leaked query or wrong host: %+v", p.Evidence)
+	}
+
+	// 2. Public platforms (search engines, regional Google/Yahoo, AI chat, HN, GitHub, shorteners) never connect.
+	for _, ref := range []string{
+		"https://www.google.com/",
+		"https://www.google.co.in/search?q=x",
+		"https://www.google.com.br/",
+		"https://m.baidu.com/s?wd=test",
+		"https://search.yahoo.co.jp/search",
+		"https://search.naver.com/search.naver",
+		"https://chatgpt.com/",
+		"https://news.ycombinator.com/item?id=1",
+		"https://github.com/org/repo",
+		"https://t.co/abc",
+		"http://192.168.1.5/internal",
+	} {
+		x, y := get("x", "/", 200, 0), get("y", "/", 200, time.Hour)
+		x.Referer, y.Referer = ref, ref
+		if p := pair(Analyze(append(crowd(), x, y), Options{}), "x", "y"); p != nil {
+			t.Errorf("public/private-ip referer %q connected: %+v", ref, p)
+		}
+	}
+
+	// 3. Site's own referer across subdomains is suppressed automatically when its base domain is common,
+	// even if SiteHosts was omitted.
+	ownLogs := crowd()
+	for i := range 5 {
+		r := get(fmt.Sprintf("visitor-%d", i), "/", 200, time.Duration(i)*time.Second)
+		r.Referer = "https://www.my-site.example/"
+		ownLogs = append(ownLogs, r)
+	}
+	u1, u2 := get("u1", "/a", 200, 0), get("u2", "/b", 200, time.Hour)
+	u1.Referer, u2.Referer = "https://docs.my-site.example/page", "https://docs.my-site.example/other"
+	if p := pair(Analyze(append(ownLogs, u1, u2), Options{}), "u1", "u2"); p != nil {
+		t.Errorf("own-site subdomain referer connected: %+v", p)
+	}
+
+	// 4. Shared hosting tenant host (github.io) links same tenant, not different tenants.
+	t1, t2, t3 := get("t1", "/", 200, 0), get("t2", "/", 200, time.Hour), get("t3", "/", 200, 2*time.Hour)
+	t1.Referer = "https://alice.github.io/notes"
+	t2.Referer = "https://alice.github.io/other"
+	t3.Referer = "https://bob.github.io/notes"
+	r := Analyze(append(crowd(), t1, t2, t3), Options{})
+	if pair(r, "t1", "t2") == nil || pair(r, "t1", "t3") != nil {
+		t.Fatalf("shared hosting referers: pairs=%+v", r.Pairs)
+	}
+
+	// 5. Marker hidden in Referer still links as Likely.
+	const marker = "AKIAKEI4QZ7PLMN2XW9T"
+	m := get("b", "/", 200, time.Hour)
+	m.Referer = "https://notes.example/?k=" + marker
+	if p := pair(Analyze([]Request{get("a", "/", 200, 0), m}, Options{Markers: map[string]string{marker: "a"}}), "a", "b"); p == nil || p.Relation != Likely {
+		t.Fatalf("marker in referer missed: %+v", p)
+	}
+}
+
+func TestRareServedPathsHabits(t *testing.T) {
+	// 1. Cross-directory rare served watchlist (4+ paths across >=2 top-level dirs) connects as Common.
+	watch := []string{"/dns/2017.csv.gz", "/honeypot/kippo.log.gz", "/malware/index.txt", "/bgp/rib.bz2"}
+	logs := crowd()
+	for _, who := range []string{"a", "b"} {
+		for i, path := range watch {
+			logs = append(logs, get(who, path, 200, time.Duration(i)*time.Second))
+		}
+	}
+	p := pair(Analyze(logs, Options{}), "a", "b")
+	if got := kinds(p); !slices.Equal(got, []Kind{RarePath}) || p.Relation != Common || p.Evidence[0].Count != 4 {
+		t.Fatalf("cross-dir watchlist: got %+v", p)
+	}
+
+	// 2. Single-directory mirror (even many files under one top-level dir, nested subdirs included) does not connect.
+	mirror := []string{"/logs/2016/a.gz", "/logs/2017/b.gz", "/logs/2018/c.gz", "/logs/2019/d.gz", "/logs/2020/e.gz"}
+	mirrorLogs := crowd()
+	for _, who := range []string{"a", "b"} {
+		for i, path := range mirror {
+			mirrorLogs = append(mirrorLogs, get(who, path, 200, time.Duration(i)*time.Second))
+		}
+	}
+	if p := pair(Analyze(mirrorLogs, Options{}), "a", "b"); p != nil {
+		t.Fatalf("single-dir mirror connected: %+v", p)
+	}
+
+	// 3. Short tutorial (only 3 files across 3 dirs) stays below threshold.
+	tutLogs := crowd()
+	for _, who := range []string{"a", "b"} {
+		for i, path := range watch[:3] {
+			tutLogs = append(tutLogs, get(who, path, 200, time.Duration(i)*time.Second))
+		}
+	}
+	if p := pair(Analyze(tutLogs, Options{}), "a", "b"); p != nil {
+		t.Fatalf("short 3-file tutorial connected: %+v", p)
+	}
+
+	// 4. Site-wide crawlers (crawler vs visitor, and crawler vs crawler) do not connect.
+	crawlLogs := slices.Clone(logs)
+	for i := range 80 {
+		crawlLogs = append(crawlLogs, get("a", fmt.Sprintf("/catalog/item-%d", i), 200, time.Duration(i)*time.Second))
+	}
+	if p := pair(Analyze(crawlLogs, Options{}), "a", "b"); p != nil {
+		t.Fatalf("site-wide crawler connected with visitor: %+v", p)
+	}
+	twoCrawlers := crowd()
+	for _, who := range []string{"c1", "c2"} {
+		for i := range 80 {
+			twoCrawlers = append(twoCrawlers, get(who, fmt.Sprintf("/dir%d/longtail-%d", i%5, i), 200, time.Duration(i)*time.Second))
+		}
+	}
+	if p := pair(Analyze(twoCrawlers, Options{}), "c1", "c2"); p != nil {
+		t.Fatalf("two site-wide crawlers connected: %+v", p)
+	}
+
+	// 5. One rare article plus its static subresources (.css, .png) must not connect two readers.
+	article := []string{"/post/rare-article", "/static/rare-article.css", "/img/rare-1.png", "/img/rare-2.png"}
+	artLogs := crowd()
+	for _, who := range []string{"r1", "r2"} {
+		for i, path := range article {
+			artLogs = append(artLogs, get(who, path, 200, time.Duration(i)*time.Second))
+		}
+	}
+	if p := pair(Analyze(artLogs, Options{}), "r1", "r2"); p != nil {
+		t.Fatalf("article subresources connected unrelated readers: %+v", p)
+	}
+
+	// 6. High-entropy tokens (hex, JWT, UUID, base64url with '-', Django prefix-<hex32>, nanoid) are masked in Examples.
+	const (
+		hexTok    = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+		jwtTok    = "eyJhbGciOiJIUzI1NiJ9.eyJ1IjoxfQ.aB3dE6gH9jK2mN5p"
+		uuidTok   = "3f2b8c1e-9d4a-4b12-8a7c-1234567890ab"
+		b64urlTok = "Ab9Cd3Ef7Gh1-Ij5Kl8Mn2_Op4Qr6St0"
+		djangoTok = "c5x2k9-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+		nanoTok   = "V1StGXR8_Z5jdHi6B-myT"
+	)
+	tokPaths := []string{
+		"/reset/" + hexTok,
+		"/invite/" + jwtTok,
+		"/share/" + uuidTok,
+		"/magic/" + b64urlTok,
+		"/pw/" + djangoTok,
+		"/doc/" + nanoTok,
+	}
+	tokLogs := crowd()
+	for _, who := range []string{"ta", "tb"} {
+		for i, path := range tokPaths {
+			tokLogs = append(tokLogs, get(who, path, 200, time.Duration(i)*time.Second))
+		}
+	}
+	pt := pair(Analyze(tokLogs, Options{}), "ta", "tb")
+	if pt == nil {
+		t.Fatal("expected rare token paths to connect")
+	}
+	rendered := fmt.Sprint(pt.Evidence)
+	for _, secret := range []string{hexTok, jwtTok, uuidTok, b64urlTok, djangoTok, nanoTok} {
+		if strings.Contains(rendered, secret) {
+			t.Errorf("token %q leaked into report examples: %s", secret, rendered)
+		}
+		if got := redactPathTokens("/p/" + secret); got != "/p/[redacted]" {
+			t.Errorf("redactPathTokens(%q) = %q, want /p/[redacted]", secret, got)
+		}
+	}
+	for _, plain := range []string{"/posts/my-2026-annual-security-report-v2", "/self.logs/access.log.2026-12-08.gz"} {
+		if got := redactPathTokens(plain); got != plain {
+			t.Errorf("plain path masked: %q -> %q", plain, got)
+		}
+	}
+
+	// 7. Loading many static JS/CSS assets must not push an ordinary browser over maxFocusedPaths.
+	assetLogs := slices.Clone(logs)
+	for _, who := range []string{"a", "b"} {
+		for i := range 60 {
+			assetLogs = append(assetLogs, get(who, fmt.Sprintf("/assets/chunk-%d.js", i), 200, time.Duration(i)*time.Millisecond))
+		}
+	}
+	if p := pair(Analyze(assetLogs, Options{}), "a", "b"); p == nil {
+		t.Fatal("static assets pushed focused visitors over maxFocusedPaths")
+	}
+}

@@ -197,7 +197,16 @@ function createMockEnv(opts = {}) {
 
   const fetch = async (url, init) => {
     if (opts.throwFetch) throw new Error("network down");
-    posts.push({ url, method: init.method, body: JSON.parse(init.body) });
+    const body = JSON.parse(init.body);
+    posts.push({ url, method: init.method, body });
+    if (body.type === "finger" && opts.fingerResponse !== undefined) {
+      return {
+        ok: true,
+        async json() {
+          return opts.fingerResponse;
+        },
+      };
+    }
     if (opts.responseToken !== undefined) {
       return {
         ok: true,
@@ -1214,4 +1223,27 @@ test("collector.js reports the STUN address only when a STUN server is configure
   assert.ok(f);
   assert.deepEqual(webrtc(configured), [{ address: "198.51.100.7", f }]);
   assert.deepEqual(servers, ["stun:example.com:3478"]);
+
+  const turnConfigs = [];
+  class TurnPeer {
+    constructor(config) {
+      const s = config.iceServers[0];
+      turnConfigs.push({ urls: s.urls, username: s.username, credential: s.credential });
+    }
+    createDataChannel() {}
+    async createOffer() {
+      return {};
+    }
+    async setLocalDescription() {
+      this.onicecandidate({ candidate: null });
+    }
+    close() {}
+  }
+  const verified = await runCollector(source.replace("__OTV_STUN_SERVER__", "example.com:3478"), {
+    globals: { RTCPeerConnection: TurnPeer },
+    fingerResponse: { d: "tok-1", su: "u-proof-1", sp: "p-secret-1" },
+  });
+  const { f: vf } = verified.posts.find((p) => p.body.type === "finger").body.data;
+  assert.deepEqual(turnConfigs, [{ urls: "turn:example.com:3478?transport=udp", username: "u-proof-1", credential: "p-secret-1" }]);
+  assert.deepEqual(webrtc(verified), [{ proof: "u-proof-1", f: vf }]);
 });

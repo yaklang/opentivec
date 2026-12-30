@@ -44,7 +44,8 @@ const (
 	maxVisits     = 500
 	maxUses       = 20000 // requests per engine
 	maxProbeBytes = 128 << 10
-	maxAddresses  = 8 // STUN addresses per visit
+	maxAddresses  = 8  // STUN addresses per visit
+	maxPeers      = 64 // linked peer device IDs per visit (matches opentivec.MaxMachineSightings)
 )
 
 // visit is everything one page load revealed. The server's mutex guards it.
@@ -74,6 +75,7 @@ type visit struct {
 	signals     []string
 	details     []string // what the browser added to each signal
 	stun        []string // public addresses that the STUN server saw
+	stunIssued  bool     // at most one STUN challenge per visit
 	decision    opentivec.Decision
 	probe       probe
 }
@@ -84,7 +86,7 @@ type server struct {
 	geo    func(ip string) string
 	html   string
 	curl   string // the command that accepts this server's certificate
-	exits  exits
+	stun   *collect.STUNVerifier
 
 	mu      sync.Mutex
 	visits  []*visit // oldest first
@@ -158,8 +160,8 @@ func main() {
 	if pc, err := net.ListenPacket("udp", stunAddr); err != nil {
 		log.Printf("STUN disabled: %v", err)
 	} else {
-		s.exits.PacketConn = pc
-		go func() { log.Printf("STUN stopped: %v", collect.ServeSTUN(&s.exits)) }()
+		s.stun = collect.NewSTUNVerifier(s.secret)
+		go func() { log.Printf("STUN stopped: %v", s.stun.Serve(pc)) }()
 	}
 	log.Fatal(serve(ln, certificate, s.routes()))
 }
@@ -293,9 +295,17 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	s.remember(v)
+	current, all := *v, s.snapshot()
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = strings.NewReplacer("{{visit}}", v.id, "{{marker}}", v.marker, "{{curl}}", s.curl, "{{direct}}", s.direct, "{{stun}}", html.EscapeString(cmp.Or(s.direct, r.Host))).WriteString(w, s.html)
+	_, _ = strings.NewReplacer(
+		"{{visit}}", v.id,
+		"{{marker}}", v.marker,
+		"{{curl}}", s.curl,
+		"{{direct}}", s.direct,
+		"{{stun}}", html.EscapeString(cmp.Or(s.direct, r.Host)),
+		"{{noscript}}", renderNoscript(current, all),
+	).WriteString(w, s.html)
 }
 
 // keepBelow forgets the oldest visit that matches when there are n already.
@@ -311,6 +321,54 @@ func (s *server) keepBelow(n int, match func(*visit) bool) {
 	if count >= n {
 		s.visits = slices.Delete(s.visits, oldest, oldest+1)
 	}
+}
+
+func renderNoscript(v visit, all []visit) string {
+	var b strings.Builder
+	b.WriteString(`<p class="soft">当前未启用 JavaScript，以下仅展示服务端在这次连接中直接看到的信息。</p>`)
+	b.WriteString(`<section class="dossier"><h2>你的档案</h2>`)
+	for _, e := range buildDossier(v, all) {
+		cls := ""
+		switch e.Level {
+		case "确定":
+			cls = ` class="sure"`
+		case "可能":
+			cls = ` class="maybe"`
+		}
+		b.WriteString(`<div class="row"><div`)
+		b.WriteString(cls)
+		b.WriteString(`>`)
+		b.WriteString(html.EscapeString(e.Level))
+		b.WriteString(`</div><div><b>`)
+		b.WriteString(html.EscapeString(e.Title))
+		b.WriteString(`</b><div class="soft">`)
+		b.WriteString(html.EscapeString(e.Text))
+		b.WriteString(`</div></div></div>`)
+	}
+	b.WriteString(`</section><section><h2>服务端看到的连接</h2>`)
+	writeRow := func(label, val string, mono bool) {
+		if val == "" {
+			return
+		}
+		b.WriteString(`<div class="row"><div>`)
+		b.WriteString(html.EscapeString(label))
+		b.WriteString(`</div><div`)
+		if mono {
+			b.WriteString(` class="mono"`)
+		}
+		b.WriteString(`>`)
+		b.WriteString(html.EscapeString(val))
+		b.WriteString(`</div></div>`)
+	}
+	place := cmp.Or(v.place, addressKind(v.ip))
+	writeRow("客户端 IP", v.ip+"（"+place+"）", true)
+	writeRow("协议", strings.TrimSpace(v.obs.HTTP.Proto+" / "+v.tls), true)
+	writeRow("TLS 指纹 (JA4)", v.obs.JA4, true)
+	writeRow("HTTP 指纹 (JA4H)", collect.ComputeJA4HFromMeta(v.obs.HTTP), true)
+	writeRow("HTTP/2 指纹", v.obs.H2, true)
+	writeRow("User-Agent", v.obs.HTTP.UserAgent, false)
+	b.WriteString(`</section>`)
+	return b.String()
 }
 
 func newID() string { return rand.Text() }
@@ -357,29 +415,53 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
-	if rep.Type != collect.ReportTypeFinger {
-		signal := rep.Action
-		if rep.Type == collect.ReportTypeAbnormal {
-			engine.ReportSignal(r.Context(), r, rep.Action, rep.Detail)
-		} else if engine.ReportWebRTCAddress(r.Context(), r, rep.Address) {
-			signal = opentivec.SignalWebRTCMismatch
+	if rep.Type == collect.ReportTypeAbnormal {
+		engine.ReportSignal(r.Context(), r, rep.Action, rep.Detail)
+		s.mu.Lock()
+		if rep.Action != "" && !slices.Contains(v.signals, rep.Action) {
+			v.signals = append(slices.Clone(v.signals), rep.Action)
+			v.details = append(slices.Clone(v.details), detailText(rep.Detail))
 		}
-		linked := ""
-		if rep.Type == collect.ReportTypeWebRTC && s.exits.has(rep.Address, time.Now()) {
-			if linked, err = engine.LinkMachine(r.Context(), r, rep.Address, rep.Features); err != nil {
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if rep.Type == collect.ReportTypeWebRTC {
+		if s.stun == nil || rep.Proof == "" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		addrs := s.stun.Consume(rep.Proof, v.id)
+		var mismatch bool
+		var peers []string
+		for _, addr := range addrs {
+			if engine.ReportWebRTCAddress(r.Context(), r, addr) {
+				mismatch = true
+			}
+			if linked, err := engine.LinkMachines(r.Context(), r, addr, rep.Features); err != nil {
 				log.Printf("link machine: %v", err)
+			} else {
+				for _, id := range linked {
+					if !slices.Contains(peers, id) {
+						peers = append(peers, id)
+					}
+				}
 			}
 		}
 		s.mu.Lock()
-		if linked != "" && !slices.Contains(v.peers, linked) && len(v.peers) < maxAddresses {
-			v.peers = append(slices.Clone(v.peers), linked) // copies of the visit share the slice
+		for _, linked := range peers {
+			if !slices.Contains(v.peers, linked) && len(v.peers) < maxPeers {
+				v.peers = append(slices.Clone(v.peers), linked) // copies of the visit share the slice
+			}
 		}
-		if rep.Address != "" && len(v.stun) < maxAddresses && !slices.Contains(v.stun, rep.Address) {
-			v.stun = append(v.stun, rep.Address)
+		for _, addr := range addrs {
+			if len(v.stun) < maxAddresses && !slices.Contains(v.stun, addr) {
+				v.stun = append(slices.Clone(v.stun), addr)
+			}
 		}
-		if signal != "" && !slices.Contains(v.signals, signal) {
-			v.signals = append(v.signals, signal)
-			v.details = append(v.details, detailText(rep.Detail))
+		if mismatch && !slices.Contains(v.signals, opentivec.SignalWebRTCMismatch) {
+			v.signals = append(slices.Clone(v.signals), opentivec.SignalWebRTCMismatch)
+			v.details = append(slices.Clone(v.details), "")
 		}
 		s.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
@@ -393,8 +475,18 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	v.credential = claims.TokenID
 	v.device, v.issued, v.source, v.churn, v.features, v.sent = claims.DeviceID, claims.IssuedAt, source, churn, rep.Features, sentDigests(rep.RawFeatures)
+	issueSTUN := s.stun != nil && !v.stunIssued
+	if issueSTUN {
+		v.stunIssued = true
+	}
 	s.mu.Unlock()
-	writeJSON(w, map[string]string{"d": token})
+	resp := map[string]string{"d": token}
+	if issueSTUN {
+		if su, sp := s.stun.Issue(v.id); su != "" {
+			resp["su"], resp["sp"] = su, sp
+		}
+	}
+	writeJSON(w, resp)
 }
 
 func detailText(detail map[string]string) string {

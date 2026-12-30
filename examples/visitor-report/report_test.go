@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"net/netip"
+	"fmt"
+	"io"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -107,7 +109,7 @@ func TestReportOnLinkedBrowser(t *testing.T) {
 		t.Error(got)
 	}
 	before := visit{id: "b", device: "new", credential: "new"}
-	if r := buildReport(v, []visit{old, before, v}); !strings.Contains(r.Headline, "第 2 次") || !strings.Contains(r.Headline, "别的编号") || !strings.Contains(r.Conclusion, "别的浏览器") {
+	if r := buildReport(v, []visit{old, before, v}); !strings.Contains(r.Headline, "可能是第 3 次") || !strings.Contains(r.Headline, "别的编号") || !strings.Contains(r.Conclusion, "别的浏览器") {
 		t.Errorf("returning visitor: headline %q, conclusion %q", r.Headline, r.Conclusion)
 	}
 	same := fingerprint.Features{}
@@ -170,18 +172,117 @@ func TestRecoveredIdentityIsNotCertain(t *testing.T) {
 	}
 }
 
-func TestExitsExpire(t *testing.T) {
-	var e exits
+func TestWebRTCReportRequiresVerifiedProof(t *testing.T) {
+	s, err := newServer("a-secret-that-is-long-enough-for-tests", func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.stun = collect.NewSTUNVerifier(s.secret)
+
+	client, url := start(t, "", s.routes(), "")
+	openPage := func() string {
+		t.Helper()
+		resp, err := client.Get(url + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return regexp.MustCompile(`data-visit="([^"]+)"`).FindStringSubmatch(string(b))[1]
+	}
+	postJSON := func(path, body string, cookies []*http.Cookie) (*http.Response, string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, url+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
+	}
+
+	visitID := openPage()
+	const feat = "pf:00000001,tz:00000002,sc:00000003,pr:00000005,sr:0000000a"
+	fResp, fBody := postJSON("/collect/"+visitID, `{"type":"finger","data":{"f":"`+feat+`"}}`, nil)
+	var issued map[string]string
+	if err := json.Unmarshal([]byte(fBody), &issued); err != nil || issued["su"] == "" || issued["sp"] == "" {
+		t.Fatalf("finger resp = %s err=%v", fBody, err)
+	}
+
+	// Repeating finger for the same visit must not issue a second STUN challenge.
+	_, fBody2 := postJSON("/collect/"+visitID, `{"type":"finger","data":{"f":"`+feat+`"}}`, fResp.Cookies())
+	var issued2 map[string]string
+	if err := json.Unmarshal([]byte(fBody2), &issued2); err != nil || issued2["su"] != "" || issued2["sp"] != "" {
+		t.Fatalf("second finger issued another STUN challenge: %s", fBody2)
+	}
+
+	// Self-reported external address without a UDP-verified proof must not enter v.stun or link peers.
+	wResp, _ := postJSON("/collect/"+visitID, `{"type":"webrtc","data":{"address":"198.51.100.77","f":"`+feat+`"}}`, fResp.Cookies())
+	if wResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d", wResp.StatusCode)
+	}
+	v := s.find(visitID)
+	s.mu.Lock()
+	gotStun, gotPeers := len(v.stun), len(v.peers)
+	s.mu.Unlock()
+	if gotStun != 0 || gotPeers != 0 {
+		t.Fatalf("unverified address recorded: stun=%d peers=%d", gotStun, gotPeers)
+	}
+}
+
+func TestLinkedVisitCountIncrementsAcrossBrowsers(t *testing.T) {
 	now := time.Now()
-	e.add(netip.MustParseAddr("203.0.113.9"), now)
-	if !e.has("203.0.113.9", now) || e.has("203.0.113.8", now) || e.has("203.0.113.9", now.Add(exitTTL)) || e.has("x", now) {
-		t.Error("wrong addresses accepted")
+	const exit = "198.51.100.42"
+	chrome1 := visit{id: "c1", at: now, ip: exit, device: "dev-chrome", credential: "cred-chrome", stun: []string{exit}}
+	chrome2 := visit{id: "c2", at: now.Add(time.Minute), ip: "203.0.113.99", device: "dev-chrome", credential: "cred-chrome", stun: []string{exit}}
+	firefox1 := visit{id: "f1", at: now.Add(2 * time.Minute), ip: exit, device: "dev-ff", credential: "cred-ff", stun: []string{exit}, peers: []string{"dev-chrome"}}
+	firefox2 := visit{id: "f2", at: now.Add(3 * time.Minute), ip: "203.0.113.88", device: "dev-ff", credential: "cred-ff", stun: []string{exit}, peers: []string{"dev-chrome"}}
+	chrome3 := visit{id: "c3", at: now.Add(4 * time.Minute), ip: "203.0.113.77", device: "dev-chrome", credential: "cred-chrome", stun: []string{exit}, peers: []string{"dev-ff"}}
+	cleared1 := visit{id: "x1", at: now.Add(5 * time.Minute), ip: exit, device: "dev-new", credential: "cred-new", stun: []string{exit}, peers: []string{"dev-chrome", "dev-ff"}}
+	// Unrelated stranger with only similar fingerprint (Common, not Possible) must not inflate the count.
+	stranger := visit{id: "s1", at: now.Add(-time.Hour), ip: "192.0.2.5", device: "dev-stranger", credential: "cred-stranger", features: fingerprint.Features{"gl": "a", "tz": "b"}}
+	cleared1.features = stranger.features
+
+	timeline := []visit{stranger, chrome1, chrome2, firefox1, firefox2, chrome3, cleared1}
+	wantHeadlines := []struct {
+		v    visit
+		want string
+	}{
+		{chrome1, "初次见面，记住了"},
+		{chrome2, "第 2 次见到你"},
+		{firefox1, "可能是第 3 次见到你"},
+		{firefox2, "可能是第 4 次见到你"},
+		{chrome3, "可能是第 5 次见到你"},
+		{cleared1, "可能是第 6 次见到你"},
 	}
-	first := netip.MustParseAddr("198.18.0.0")
-	for i, ip := 0, first; i <= maxExits; i, ip = i+1, ip.Next() {
-		e.add(ip, now)
+	for i, tc := range wantHeadlines {
+		r := buildReport(tc.v, timeline[:i+2])
+		if !strings.Contains(r.Headline, tc.want) {
+			t.Errorf("step %d (%s): headline=%q, want substring %q (conclusion=%q)", i+1, tc.v.id, r.Headline, tc.want, r.Conclusion)
+		}
 	}
-	if !e.has(first.String(), now) || len(e.seen)+len(e.old) > 2*maxExits {
-		t.Error("a full table forgot a recent address or grew too large")
+
+	// Marker-only links (and repeated curl hits) must never disclose the carrier's visit count or inflate totals.
+	alice1 := visit{id: "a1", at: now, ip: "198.51.100.1", credential: "cred-alice", marker: "MARKERALICE"}
+	var bobVisits []visit
+	for i := range 6 {
+		bobVisits = append(bobVisits, visit{id: fmt.Sprintf("b%d", i), at: now.Add(time.Duration(i+1) * time.Second), ip: "203.0.113.2", credential: "cred-bob"})
+	}
+	bobClick := visit{id: "bclick", at: now.Add(10 * time.Second), ip: "203.0.113.2", credential: "cred-bob", uri: "/with/MARKERALICE"}
+	var curls []visit
+	for i := range 5 {
+		curls = append(curls, visit{id: fmt.Sprintf("curl%d", i), at: now.Add(time.Duration(20+i) * time.Second), ip: "203.0.113.3", uri: "/with/MARKERALICE"})
+	}
+	alice2 := visit{id: "a2", at: now.Add(time.Minute), ip: "198.51.100.1", credential: "cred-alice"}
+	markerTimeline := append(append([]visit{alice1}, bobVisits...), bobClick)
+	markerTimeline = append(append(markerTimeline, curls...), alice2)
+	rAlice := buildReport(alice2, markerTimeline)
+	if rAlice.Headline != "第 2 次见到你" {
+		t.Fatalf("marker link inflated Alice's count: headline=%q conclusion=%q", rAlice.Headline, rAlice.Conclusion)
 	}
 }

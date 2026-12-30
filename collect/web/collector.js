@@ -565,6 +565,35 @@
       });
     }
 
+    // Proves this browser's UDP exit to the server's STUNVerifier via a TURN 401 challenge.
+    async function webrtcProof(username, password) {
+      if (!stunServer || !username || !password || typeof RTCPeerConnection !== "function") return false;
+      const peer = new RTCPeerConnection({
+        iceServers: [{ urls: `turn:${stunServer}?transport=udp`, username, credential: password }],
+      });
+      try {
+        peer.createDataChannel("");
+        await settle(
+          new Promise((resolve, reject) => {
+            peer.onicecandidate = guard(({ candidate }) => {
+              if (!candidate) resolve();
+            });
+            peer.onicegatheringstatechange = guard(() => {
+              if (peer.iceGatheringState === "complete") resolve();
+            });
+            peer.onicecandidateerror = guard(() => {});
+            peer
+              .createOffer()
+              .then((offer) => peer.setLocalDescription(offer))
+              .catch(reject);
+          })
+        );
+      } finally {
+        peer.close();
+      }
+      return true;
+    }
+
     // Asks the STUN server for the public addresses of this browser's UDP traffic.
     async function webrtcAddresses() {
       if (!stunServer || typeof RTCPeerConnection !== "function") return [];
@@ -790,6 +819,8 @@
 
       const answer = await post({ type: "finger", data });
       let mayStore = false; // the server allows data in this browser's storage
+      let stunUser = "";
+      let stunPass = "";
       try {
         const body = answer && answer.ok ? await answer.json() : null;
         if (body && typeof body.d === "string") {
@@ -801,14 +832,24 @@
           }
           await writeCopy(body.d);
         }
+        if (body && typeof body.su === "string" && typeof body.sp === "string") {
+          stunUser = body.su;
+          stunPass = body.sp;
+        }
       } catch (_) {}
 
       // From here on the browser has a device credential that signals can be tied to.
       ready();
 
       try {
-        for (const address of await webrtcAddresses()) {
-          await post({ type: "webrtc", data: features ? { address, f: features } : { address } });
+        if (stunUser && stunPass && stunServer) {
+          if (await webrtcProof(stunUser, stunPass)) {
+            await post({ type: "webrtc", data: features ? { proof: stunUser, f: features } : { proof: stunUser } });
+          }
+        } else {
+          for (const address of await webrtcAddresses()) {
+            await post({ type: "webrtc", data: features ? { address, f: features } : { address } });
+          }
         }
       } catch (_) {}
 

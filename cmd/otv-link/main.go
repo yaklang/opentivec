@@ -177,12 +177,22 @@ func parseJSON(line string) (link.Request, error) {
 }
 
 var (
-	combined = regexp.MustCompile(`^(\S+) \S+ .*?\[([^\]]+)\] "[A-Z-]+ (\S.*?)(?: HTTP/[0-9.]+)?" (\d{3}) `)
+	combined = regexp.MustCompile(`^(\S+) \S+ .*?\[([^\]]+)\] "([A-Z-]+) ((?:\\.|[^"\\])*?)(?: HTTP/[0-9.]+)?" (\d{3})(?:$| \S+(?: "((?:\\.|[^"\\])*)")?)`)
 	escaped  = regexp.MustCompile(`\\x[0-9A-Fa-f]{2}|\\["\\]`)
 )
 
+func unescapeLog(s string) string {
+	return escaped.ReplaceAllStringFunc(s, func(m string) string {
+		if m[1] != 'x' {
+			return m[1:]
+		}
+		b, _ := strconv.ParseUint(m[2:], 16, 8)
+		return string([]byte{byte(b)})
+	})
+}
+
 func parseCombined(line string) (link.Request, error) {
-	m := combined.FindStringSubmatch(line + " ")
+	m := combined.FindStringSubmatch(line)
 	if m == nil {
 		return link.Request{}, errors.New("not a combined log line")
 	}
@@ -190,16 +200,17 @@ func parseCombined(line string) (link.Request, error) {
 	if err != nil {
 		return link.Request{}, err
 	}
-	status, err := strconv.Atoi(m[4])
+	status, err := strconv.Atoi(m[5])
 	if err != nil {
 		return link.Request{}, err
 	}
-	uri := escaped.ReplaceAllStringFunc(m[3], func(s string) string {
-		if s[1] != 'x' {
-			return s[1:]
-		}
-		b, _ := strconv.ParseUint(s[2:], 16, 8)
-		return string([]byte{byte(b)})
-	})
-	return link.Request{Time: at, Source: m[1], URI: uri, Status: status}, nil
+	uri := unescapeLog(m[4])
+	if strings.TrimSpace(uri) == "" {
+		return link.Request{}, errors.New("empty uri")
+	}
+	referer := ""
+	if m[6] != "" && m[6] != "-" {
+		referer = unescapeLog(m[6])
+	}
+	return link.Request{Time: at, Source: m[1], Method: m[3], URI: uri, Status: status, Referer: referer}, nil
 }

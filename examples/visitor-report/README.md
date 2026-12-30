@@ -9,7 +9,7 @@ go run . -addr 0.0.0.0:18443   # reachable from other machines
 ```
 
 The certificate is self-signed and new on every start, so the browser warns once. Open UDP on the same port as well: the
-server answers STUN there (`collect.ServeSTUN`) so that OpenTIVec can compare the web and UDP exits.
+server answers STUN and verified TURN 401 exit challenges there (`collect.STUNVerifier`, no relay) so that OpenTIVec can compare the web and UDP exits safely.
 
 | Shown | Source |
 |---|---|
@@ -31,7 +31,7 @@ The drawn fingerprint has one ridge per feature, with gaps set by its digest, so
 Visits stay in memory (at most 500, and 50 per network) and nothing is sent to third parties. Raw feature values reach this demo server for
 display only; OpenTIVec itself receives and stores digests. Key presses are counted and timed, never identified. A
 visitor who resembles an earlier one learns which features match, but nothing else about that visit. The same goes for
-the same machine (`Engine.LinkMachine`), which needs an address that the STUN server saw within the last minute. The engine starts
+the same machine (`Engine.LinkMachines`), which requires a one-time UDP 401 challenge proof bound to the visit (`collect.STUNVerifier`), verifying that a browser holding the credential sent UDP packets from that exit. When a visit is linked as the same machine or a recovered identity, the page headline and conclusion show the combined count as a probable total ("可能是第 N 次见到你"), which does disclose the linked identity's page-visit count; marker-only links are excluded from that count. When JavaScript or `collector.js` is blocked on a non-shared public network, the dossier falls back to server-observed transport and HTTP fingerprints (`common`), and `<noscript>` renders the server-side dossier directly. The engine starts
 afresh every 20000 requests, which bounds its memory.
 
 ## On a public domain

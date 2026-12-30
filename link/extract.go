@@ -12,10 +12,11 @@ import (
 	"strings"
 )
 
-// These kinds only support the rarity checks of Parameter and ParameterOrder.
+// These kinds only support the rarity checks of Parameter, ParameterOrder and Referer.
 const (
 	parameterName Kind = "parameter_name"
 	parameterSet  Kind = "parameter_set"
+	refererDomain Kind = "referer_domain"
 )
 
 const (
@@ -49,6 +50,30 @@ var wholeHosts = []string{".amazonaws.com", ".aliyuncs.com", ".myqcloud.com", ".
 // registries are second-level labels under country domains that anybody can
 // register names under.
 var registries = []string{"com", "net", "org", "gov", "edu", "mil", "ac", "co", "or", "ne", "go"}
+
+// commonReferers are public search engines, social networks, link shorteners and
+// large developer/news sites that send unrelated visitors to the same pages.
+var commonReferers = []string{
+	"bing.com", "baidu.com", "duckduckgo.com", "yahoo.com", "yandex.ru", "yandex.com",
+	"sogou.com", "so.com", "ecosia.org", "search.brave.com", "kagi.com", "naver.com", "daum.net",
+	"chatgpt.com", "openai.com", "claude.ai", "perplexity.ai",
+	"t.co", "twitter.com", "x.com", "facebook.com", "instagram.com", "linkedin.com",
+	"reddit.com", "news.ycombinator.com", "youtube.com", "youtu.be", "wikipedia.org",
+	"github.com", "gitlab.com", "bitbucket.org", "stackoverflow.com", "medium.com",
+	"substack.com", "dev.to", "lobste.rs", "producthunt.com", "discord.com", "t.me",
+	"quora.com", "pinterest.com", "tiktok.com", "threads.net", "bsky.app", "mastodon.social",
+	"zhihu.com", "weibo.com", "bilibili.com", "csdn.net", "juejin.cn", "cnblogs.com",
+	"v2ex.com", "jianshu.com", "qq.com", "douban.com",
+	"bit.ly", "tinyurl.com", "ow.ly", "buff.ly", "linktr.ee",
+}
+
+// subresourceExtensions are page assets fetched automatically by browsers when loading a page.
+var subresourceExtensions = []string{
+	".css", ".js", ".mjs", ".map",
+	".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif", ".bmp",
+	".woff", ".woff2", ".ttf", ".otf", ".eot",
+	".mp4", ".webm", ".mp3", ".ogg", ".wav", ".vtt", ".wasm", ".webmanifest", ".m3u8",
+}
 
 var (
 	secretName = regexp.MustCompile(`(?i)pass|pwd|secret|token|sess|cookie|cred|authoriz|api_?key|(?:^|[_-])(?:pw|key|auth|sid|pin|otp)$`)
@@ -100,19 +125,36 @@ func (x *extractor) add(s *source, r Request) {
 	missing := r.Blocked || r.Status == 404 || r.Status == 403
 	if missing {
 		x.keep(s, MissingPath, path)
+	} else if (r.Status == 200 || r.Status == 206) && isReadMethod(r.Method) && !isSubresource(path) {
+		before := s.traits[trait{RarePath, path}]
+		x.keep(s, RarePath, path)
+		if !before && s.traits[trait{RarePath, path}] {
+			s.contentPaths++
+		}
 	}
 
 	x.parameters(s, path, formParameters(query))
 	x.parameters(s, path, bodyParameters(r.Body))
 
 	texts := []string{r.URI, r.Body}
+	referer := r.Referer
 	for name, value := range r.Header {
-		x.keep(s, HeaderName, strings.ToLower(name))
+		lower := strings.ToLower(name)
+		x.keep(s, HeaderName, lower)
 		texts = append(texts, value)
+		if lower == "referer" && referer == "" {
+			referer = value
+		}
 		// Browsers put the addresses of ordinary pages in these.
-		if !slices.Contains([]string{"referer", "origin", "user-agent", "host"}, strings.ToLower(name)) {
+		if !slices.Contains([]string{"referer", "origin", "user-agent", "host"}, lower) {
 			x.callbacks(s, value)
 		}
+	}
+	if referer != "" {
+		if r.Referer != "" {
+			texts = append(texts, referer)
+		}
+		x.referer(s, referer)
 	}
 	if len(x.markers) == 0 {
 		return
@@ -247,6 +289,163 @@ func (x *extractor) ownHost(host string) bool {
 	return slices.ContainsFunc(x.siteHosts, func(own string) bool {
 		return host == own || strings.HasSuffix(host, "."+own)
 	})
+}
+
+func (x *extractor) referer(s *source, raw string) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return
+	}
+	host := strings.Trim(strings.ToLower(u.Hostname()), ".")
+	if host == "" || len(host) > maxHostLength || x.ownHost(host) {
+		return
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.IsGlobalUnicast() && !ip.IsPrivate() && !x.public[host] {
+			s.traits[trait{Referer, host}] = true
+			s.traits[trait{refererDomain, host}] = true
+		}
+		return
+	}
+	if !strings.Contains(host, ".") || isCommonReferer(host) {
+		return
+	}
+	base := refererBaseDomain(host)
+	if x.public[host] || x.public[base] {
+		return
+	}
+	s.traits[trait{Referer, host}] = true
+	s.traits[trait{refererDomain, base}] = true
+}
+
+func isCommonReferer(host string) bool {
+	if slices.ContainsFunc(commonReferers, func(pub string) bool {
+		return host == pub || strings.HasSuffix(host, "."+pub)
+	}) {
+		return true
+	}
+	// Match regional search/portal domains such as google.co.in, google.com.br, search.yahoo.co.jp.
+	base := refererBaseDomain(host)
+	brand, _, ok := strings.Cut(base, ".")
+	return ok && slices.Contains([]string{"google", "yahoo", "bing", "yandex", "amazon"}, brand)
+}
+
+func isReadMethod(method string) bool {
+	if method == "" {
+		return true
+	}
+	m := strings.ToUpper(method)
+	return m == "GET" || m == "HEAD"
+}
+
+func isSubresource(path string) bool {
+	lower := strings.ToLower(path)
+	return slices.ContainsFunc(subresourceExtensions, func(ext string) bool {
+		return strings.HasSuffix(lower, ext)
+	})
+}
+
+// redactPathTokens masks path segments that look like JWTs or high-entropy bearer/reset tokens so
+// live URLs are not printed verbatim in reports.
+func redactPathTokens(path string) string {
+	parts := strings.Split(path, "/")
+	changed := false
+	for i, seg := range parts {
+		if looksLikeTokenSegment(seg) {
+			parts[i] = "[redacted]"
+			changed = true
+		}
+	}
+	if !changed {
+		return path
+	}
+	return strings.Join(parts, "/")
+}
+
+var uuidSegment = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func looksLikeTokenSegment(seg string) bool {
+	if len(seg) < 20 {
+		return false
+	}
+	if strings.HasPrefix(seg, "eyJ") && strings.Count(seg, ".") == 2 {
+		return true
+	}
+	if uuidSegment.MatchString(seg) {
+		return true
+	}
+	// Ordinary filenames with extensions (e.g. access.log.2026-12-08.gz) are not bearer tokens.
+	if strings.Contains(seg, ".") {
+		return false
+	}
+	// Check individual '-'/'_' sub-segments (catches Django-style prefix-<hex32> tokens).
+	for _, part := range strings.FieldsFunc(seg, func(r rune) bool { return r == '-' || r == '_' }) {
+		if len(part) >= 20 && isDenseToken(part, false) {
+			return true
+		}
+	}
+	// Check whole segment stripped of '-'/'_' (catches base64url and 21-char nanoid without matching lowercase slugs).
+	stripped := strings.NewReplacer("-", "", "_", "").Replace(seg)
+	return len(stripped) >= 16 && isDenseToken(stripped, true)
+}
+
+func isDenseToken(s string, requireMixedCase bool) bool {
+	var digits, upper, lower, hexChars, other int
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+			hexChars++
+		case c >= 'a' && c <= 'f':
+			lower++
+			hexChars++
+		case c >= 'A' && c <= 'F':
+			upper++
+			hexChars++
+		case c >= 'a' && c <= 'z':
+			lower++
+		case c >= 'A' && c <= 'Z':
+			upper++
+		default:
+			other++
+		}
+	}
+	if other > 0 || digits == 0 || (upper+lower) == 0 {
+		return false
+	}
+	if hexChars == len(s) && len(s) >= 24 {
+		return true
+	}
+	if requireMixedCase {
+		return upper > 0 && lower > 0 && digits > 0
+	}
+	return digits >= 4
+}
+
+// refererBaseDomain collapses ordinary subdomains (such as www.site.example and m.site.example)
+// onto their registrable domain so a site's own referers or a popular external site are judged
+// together, while shared hosting suffixes keep the tenant host intact.
+func refererBaseDomain(host string) string {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return host
+	}
+	if slices.ContainsFunc(wholeHosts, func(h string) bool { return strings.HasSuffix(host, h) }) {
+		return host
+	}
+	if slices.ContainsFunc(callbackServices, func(svc string) bool {
+		return host == svc || strings.HasSuffix(host, "."+svc)
+	}) {
+		return host
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) <= 2 {
+		return host
+	}
+	if len(labels) >= 3 && len(labels[len(labels)-1]) == 2 && slices.Contains(registries, labels[len(labels)-2]) {
+		return strings.Join(labels[len(labels)-3:], ".")
+	}
+	return strings.Join(labels[len(labels)-2:], ".")
 }
 
 // linkMarkers connects everybody who holds the same marker. Only a marker that

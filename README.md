@@ -199,9 +199,11 @@ pc, err := net.ListenPacket("udp", ":3478")
 if err != nil {
 	log.Fatal(err)
 }
-go func() { log.Printf("STUN stopped: %v", collect.ServeSTUN(pc)) }()
+stun := collect.NewSTUNVerifier(secret)
+go func() { log.Printf("STUN stopped: %v", stun.Serve(pc)) }()
 
 otv.STUNServer = "example.com:3478"
+otv.STUNVerifier = stun // optional: proves the UDP exit belongs to this session via a TURN 401 challenge (no relay)
 ```
 
 The engine compares networks (/24 for IPv4, /48 for IPv6), and only global unicast addresses of the same IP version that are not private, carrier-grade NAT or in `Config.SharedCIDRs`. Behind a reverse proxy or CDN, set `Config.ClientIPResolver`, or its own address is compared and visitors seem to use a proxy. Set `STUNServer` before `Mount`. Split-tunnel VPNs and carriers with several egress networks cause a mismatch too, so this signal does not veto trust. The address comes from the browser, which can send any value: treat it as a hint and never ban the `webrtc_ip` in the signal detail, or a visitor can get someone else banned. It reveals the visitor's address behind such a proxy to you; check your privacy obligations before enabling it.
@@ -218,9 +220,9 @@ SignalHandler: func(ctx context.Context, r *http.Request, s opentivec.Signal) {
 }
 ```
 
-It never merges identities, spreads bans, changes trust or risk, or appears in `Decision.Signals`. Two equal computers behind one router look the same, and a visitor can forge both address and features. Do not ban on it, and do not show visitors the result unless you check that your STUN server really saw their address: others could use it to find out who visited. Shared, private, busy and carrier-grade NAT addresses are skipped, and so are addresses with 64 or more identities. An account that signs in from both browsers is the reliable link.
+It never merges identities, spreads bans, changes trust or risk, or appears in `Decision.Signals`. Two equal computers behind one router look the same, and without `STUNVerifier` a visitor can self-report any address. Setting `STUNVerifier` verifies that a browser holding the one-time credential sent UDP traffic from that address (without allocating relay ports), blocking blind address claims from other networks, though a third-party site that induces a victim's browser to use its credential could still obtain a match. Do not ban on it, and be careful before showing the result to visitors. `STUNVerifier` keeps challenge state in process memory, so multi-instance deployments must route a session's HTTP report and UDP STUN traffic to the same instance. Shared, private, busy and carrier-grade NAT addresses are skipped, and so are addresses with 64 or more identities. An account that signs in from both browsers is the reliable link.
 
-`ListenPacket("udp", ":3478")` listens on every interface, and `ServeSTUN` answers anyone. Like every UDP service it can be made to answer a forged sender, but it sends one packet of at most 44 bytes per request of at least 20, so it hardly amplifies. Rate-limit the port in your firewall if that matters to you.
+`ListenPacket("udp", ":3478")` listens on every interface, and `ServeSTUN` answers anyone. Like every UDP service it can be made to answer a forged sender: plain `ServeSTUN` sends at most 44 bytes per request of at least 20, while `STUNVerifier.Serve` requires a valid `REQUESTED-TRANSPORT` attribute (at least 28 bytes) and replies with an 80-byte 401 challenge. Rate-limit the port in your firewall if that matters to you.
 
 To register custom browser probes before loading `/otv/collector.js`, assign sync or async functions to `window.__otv_probes` (each return value is SHA-256 hashed to 8 hex chars and isolated in `try/catch`):
 
@@ -303,7 +305,7 @@ go run ./cmd/otv-link --log requests.jsonl --format jsonl --markers m.json # lin
 | Result | Basis |
 | --- | --- |
 | likely linked (`likely_linked`) | One source sent an unguessable marker this site had issued to the other (needs `--markers`). |
-| something in common (`common`) | Both have something few sources on this site have: a callback host, payload, odd parameter name or order, header name, or at least five paths the site never served. |
+| something in common (`common`) | Both have something few sources on this site have: a callback host, rare external referer site, payload, odd parameter name or order, header name, at least five missing paths, or at least four rare served paths across multiple top-level directories. |
 
 Every result states its reasons, and for rare values how many sources have them. There are no probabilities, because no labelled data exists to calibrate them. Neither result means "one person": a crew, or a class with the same script, looks alike. Do not ban or merge identities on it. Rarity needs logs with at least 200 sources, and paths and payloads of public tools should be listed with `--public`. Values that look like passwords or tokens are left out where they can be recognised, but reports quote the logs, so protect them like the logs.
 

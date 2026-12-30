@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/yaklang/opentivec"
+	"github.com/yaklang/opentivec/collect"
 	"github.com/yaklang/opentivec/collect/web"
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/store/memory"
@@ -525,5 +526,59 @@ func TestReportHandlerLinksBrowsersOnOneMachine(t *testing.T) {
 	}
 	if len(linked) != 2 || linked[0] != ids[1] || linked[1] != ids[0] {
 		t.Errorf("linked %v, ids %v", linked, ids)
+	}
+}
+
+func TestReportHandlerSTUNVerifierRejectsUnverifiedAddresses(t *testing.T) {
+	var signals []string
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret", Store: memory.New(),
+		ClientIPResolver: func(*http.Request) string { return "203.0.113.10" },
+		SignalHandler: func(_ context.Context, _ *http.Request, s opentivec.Signal) {
+			signals = append(signals, s.Name)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(eng)
+	h.STUNServer = "example.com:3478"
+	h.STUNVerifier = collect.NewSTUNVerifier("secret")
+
+	// Finger response issues a one-time STUN challenge.
+	fingerReq := httptest.NewRequest(http.MethodPost, "http://example.com"+DefaultReportPath,
+		strings.NewReader(`{"type":"finger","data":{"f":"pf:00000001,tz:00000002,sc:00000003,pr:00000005,sr:0000000a"}}`))
+	fingerReq.Header.Set("Content-Type", "application/json")
+	fingerRec := httptest.NewRecorder()
+	h.ReportHandler()(fingerRec, fingerReq)
+	var fingerResp map[string]string
+	if err := json.Unmarshal(fingerRec.Body.Bytes(), &fingerResp); err != nil || fingerResp["su"] == "" || fingerResp["sp"] == "" {
+		t.Fatalf("finger resp = %v err=%v", fingerResp, err)
+	}
+	cookies := fingerRec.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatal("missing device cookie")
+	}
+
+	// Self-reported address without a verified UDP proof must be ignored.
+	spoofReq := httptest.NewRequest(http.MethodPost, "http://example.com"+DefaultReportPath,
+		strings.NewReader(`{"type":"webrtc","data":{"address":"198.51.100.7","f":"pf:00000001,tz:00000002,sc:00000003,pr:00000005,sr:0000000a"}}`))
+	spoofReq.Header.Set("Content-Type", "application/json")
+	spoofReq.AddCookie(cookies[0])
+	spoofRec := httptest.NewRecorder()
+	h.ReportHandler()(spoofRec, spoofReq)
+	if spoofRec.Code != http.StatusNoContent || len(signals) != 0 {
+		t.Fatalf("unverified address accepted: code=%d signals=%v", spoofRec.Code, signals)
+	}
+
+	// Proof without completing UDP challenge also yields nothing.
+	unprovenReq := httptest.NewRequest(http.MethodPost, "http://example.com"+DefaultReportPath,
+		strings.NewReader(`{"type":"webrtc","data":{"proof":"`+fingerResp["su"]+`","address":"198.51.100.7"}}`))
+	unprovenReq.Header.Set("Content-Type", "application/json")
+	unprovenReq.AddCookie(cookies[0])
+	unprovenRec := httptest.NewRecorder()
+	h.ReportHandler()(unprovenRec, unprovenReq)
+	if unprovenRec.Code != http.StatusNoContent || len(signals) != 0 {
+		t.Fatalf("unproven challenge accepted: code=%d signals=%v", unprovenRec.Code, signals)
 	}
 }
