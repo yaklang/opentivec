@@ -1,14 +1,19 @@
 -- Shared by ledger_commit.lua and the quota read in ledger.go.
 --
 -- q24 is a SET of shapes, as older instances expect. index is a HASH of
--- shape -> last seen in unix ms, and expires together with the set. Older
--- instances only refresh the set, so a set outliving its index was last written
--- by one of them. Which member they touched is unknown: until the next write
--- here, every member then counts for as long as the set lives, as it does there.
+-- shape -> last seen in unix ms, and expires together with the set, always less
+-- than a full window after the write. Older instances refresh only the set, to a
+-- full window, so even in the same millisecond a set they wrote last outlives its
+-- index. Which member they touched is unknown: until the next write here, every
+-- member then counts for as long as the set lives, as it does there.
 local function inspectQ24(q24, index, cutoff)
-  -- Index first: with equal expiry, the later read can only be lower.
-  local indexPTTL = redis.call('PTTL', index)
-  local pttl = redis.call('PTTL', q24)
+  -- Before Redis 7 the clock advances inside a script: read both lifetimes in
+  -- the same millisecond, since they may differ by only one.
+  local indexPTTL, pttl
+  repeat
+    indexPTTL = redis.call('PTTL', index)
+    pttl = redis.call('PTTL', q24)
+  until redis.call('PTTL', index) == indexPTTL
   local info = {
     pttl = pttl,
     olderWrite = pttl == -1 or pttl > indexPTTL,

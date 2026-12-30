@@ -497,8 +497,12 @@ func TestCommitRiskAndHoldPreChecksQuotasCASAndSafety(t *testing.T) {
 		s.SlowLedgerKey(owner, idShortTTL.Kind, idShortTTL.Digest),
 		s.HoldKey(owner, site, idShortTTL.Kind, idShortTTL.Digest),
 	} {
-		if !mr.Exists(k) || mr.TTL(k) < time.Second {
-			t.Fatalf("key %s vanished or TTL < 1s: exists=%v ttl=%v", k, mr.Exists(k), mr.TTL(k))
+		want := time.Second
+		if k == s.QuotaKey24h(owner, idShortTTL.Kind, idShortTTL.Digest) {
+			want -= time.Millisecond // one short of the window: see inspectQ24
+		}
+		if !mr.Exists(k) || mr.TTL(k) < want {
+			t.Fatalf("key %s vanished or TTL < %v: exists=%v ttl=%v", k, want, mr.Exists(k), mr.TTL(k))
 		}
 	}
 }
@@ -2091,15 +2095,15 @@ func TestQuota24hPreservesSetTypeForMixedAndRollback(t *testing.T) {
 		t.Fatalf("CAS commit after legacy SADD: res=%+v err=%v", casRes, err)
 	}
 
-	// After 11h, legacyA (10h TTL) expires; new reads filter it out and next write prunes it from SET too.
+	// The older EXPIRE refreshed every member, legacyA included, for a full window.
 	mr.FastForward(11 * time.Hour)
 	at11h := base.Add(11 * time.Hour)
 	res11h, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{
 		Host: host, Tenant: tenant, IDs: []opentivec.Identifier{dev},
 		ReadQuotas: true, Now: at11h,
 	})
-	if err != nil || res11h.Quotas[dev.Kind+":"+dev.Digest].Shapes24h != 3 {
-		t.Fatalf("read at +11h: res=%+v err=%v, want Shapes24h=3", res11h, err)
+	if err != nil || res11h.Quotas[dev.Kind+":"+dev.Digest].Shapes24h != 4 {
+		t.Fatalf("read at +11h: res=%+v err=%v, want Shapes24h=4", res11h, err)
 	}
 	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
 		Owner: owner,
@@ -2111,15 +2115,27 @@ func TestQuota24hPreservesSetTypeForMixedAndRollback(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("commit at +11h: %v", err)
 	}
+	if card, err := client.SCard(ctx, q24Key).Result(); err != nil || card != 5 {
+		t.Fatalf("q24 SCARD at +11h = %d err=%v, want 5", card, err)
+	}
+
+	// One window after the older write only newE is left, and the next write prunes the rest.
+	mr.FastForward(13 * time.Hour)
+	if _, err := s.CommitRiskAndHold(ctx, redis.LedgerCommitRequest{
+		Owner: owner,
+		Now:   base.Add(24 * time.Hour),
+		Targets: []redis.LedgerCommitTarget{{
+			ID:                  dev,
+			ExpectedQuotaCounts: &redis.ExpectedQuotaCounts{Shapes24h: 1},
+			Signal:              ledger.EvidenceSignal{ShapeKeys: []string{"newF"}},
+		}},
+	}); err != nil {
+		t.Fatalf("commit at +24h: %v", err)
+	}
 	members, err := client.SMembers(ctx, q24Key).Result()
-	if err != nil {
-		t.Fatalf("SMembers q24 at +11h: %v", err)
-	}
-	if slices.ContainsFunc(members, func(m string) bool { return m == "legacyA" }) {
-		t.Fatalf("expired legacyA still in q24 SET after prune: %v", members)
-	}
-	if len(members) != 4 {
-		t.Fatalf("q24 SET members at +11h = %v, want 4", members)
+	slices.Sort(members)
+	if err != nil || !slices.Equal(members, []string{"newE", "newF"}) {
+		t.Fatalf("q24 SET members at +24h = %v err=%v, want [newE newF]", members, err)
 	}
 
 	// Strict cluster slot mode without hash tags still reads quotas.
@@ -2354,6 +2370,30 @@ func TestQuota24hMixedVersions(t *testing.T) {
 			f.wantMembers("d", "e")
 		}
 	})
+	t.Run("an older write in the same millisecond keeps every member", func(t *testing.T) {
+		f := fixture(t, 3)
+		f.write("a")
+		f.at(12 * time.Hour)
+		f.write("b")
+		f.oldWrite("a")
+		f.at(25 * time.Hour)
+		f.wantShapes(2)
+		f.write("c")
+		f.wantMembers("a", "b", "c")
+		f.at(36 * time.Hour)
+		f.wantShapes(1)
+	})
+	t.Run("current writes in the same millisecond still expire on their own", func(t *testing.T) {
+		f := fixture(t, 3)
+		f.write("a")
+		f.at(12 * time.Hour)
+		f.write("b")
+		f.write("b")
+		f.at(25 * time.Hour)
+		f.wantShapes(1)
+		f.write("c")
+		f.wantMembers("b", "c")
+	})
 	t.Run("members expire on their own once older writes stop", func(t *testing.T) {
 		f := fixture(t, 3)
 		f.write("a")
@@ -2553,5 +2593,66 @@ func TestQuotaMatchesModel(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// oldWrite is a write by an older instance: it counts expired members that are
+// still stored, and refreshes the whole set.
+func (m *quotaModel) oldWrite(member string, now time.Time, capacity int) {
+	stored := maps.Clone(m.seen)
+	if len(m.active(now)) == 0 {
+		stored = map[string]time.Time{}
+	}
+	if len(stored) < capacity {
+		stored[member] = now
+	}
+	for name := range stored {
+		stored[name] = now
+	}
+	m.seen = stored
+}
+
+func (m *quotaModel) count(now time.Time) int {
+	n := 0
+	for _, at := range m.seen {
+		if now.Sub(at) < m.window {
+			n++
+		}
+	}
+	return n
+}
+
+func TestQuota24hMixedVersionsMatchModel(t *testing.T) {
+	const capacity = 3
+	for seed := range uint64(10) {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			rng := rand.New(rand.NewPCG(seed, 1))
+			f := newQuotaFixture(t, capacity, redis.WithClusterHashTags(true))
+			m := &quotaModel{window: 24 * time.Hour, seen: map[string]time.Time{}}
+			for i := range 80 {
+				// Often stay in the same millisecond, or move by just one.
+				var step time.Duration
+				switch rng.IntN(4) {
+				case 0:
+				case 1:
+					step = time.Millisecond
+				default:
+					step = time.Duration(rng.Int64N(int64(14 * time.Hour))).Truncate(time.Millisecond)
+				}
+				f.at(f.now.Sub(f.start) + step)
+				f.wantShapes(m.count(f.now))
+				member := string(rune('a' + rng.IntN(5)))
+				// Alternate mixed and current-only periods.
+				if i/20%2 == 0 && rng.IntN(3) == 0 {
+					f.oldWrite(member)
+					m.oldWrite(member, f.now, capacity)
+				} else {
+					f.write(member)
+					m.write(member, f.now, capacity)
+				}
+				f.wantShapes(m.count(f.now))
+				f.wantMembers(slices.Sorted(maps.Keys(m.seen))...)
+			}
+		})
 	}
 }

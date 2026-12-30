@@ -244,8 +244,10 @@ local function chargeQ24(q24, index, csv, nowMs, ttlMs, maxMembers)
       redis.call('HSET', index, name, fmtMs(ts))
     end
   end
-  -- Set first, so that it never outlives the index: see inspectQ24.
-  local ttl = fmtMs(quotaPTTL(newest, prevNewest, info.pttl, nowMs, ttlMs))
+  -- Set first, so that it never outlives the index, and short of a full window,
+  -- so that any later write by an older instance does outlive it: see inspectQ24.
+  -- Redis keeps a key through its last millisecond, so no member is lost early.
+  local ttl = fmtMs(math.min(ttlMs - 1, quotaPTTL(newest, prevNewest, info.pttl, nowMs, ttlMs)))
   redis.call('PEXPIRE', q24, ttl)
   redis.call('PEXPIRE', index, ttl)
 end
