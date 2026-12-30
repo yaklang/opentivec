@@ -388,6 +388,210 @@ func TestLiftEntityKeepsReassignedIdentifiers(t *testing.T) {
 	check(brief, lifted, "", lifted.UnixMilli(), false)
 }
 
+func TestLiftEntityKeepsExpiredReassignedIdentifier(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		step time.Duration
+	}{
+		{name: "before_sweep", step: 25 * time.Second},
+		{name: "after_sweep", step: 2 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s := memory.New()
+			t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+			ban := opentivec.Ban{Host: "a.com", Source: "test"}
+			device := func(digest string, ttl time.Duration) opentivec.Identifier {
+				return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+			}
+			x := device("x", 10*time.Second)
+			y := device("y", time.Hour)
+			z := device("z", time.Hour)
+			peer := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "peer-x"}
+
+			if err := s.Link(ctx, ban.Scope(), x, peer, 2*time.Hour, false, t0); err != nil {
+				t.Fatalf("Link: %v", err)
+			}
+			entA, err := s.PutBan(ctx, ban, []opentivec.Identifier{x, y}, t0)
+			if err != nil {
+				t.Fatalf("PutBan(A): %v", err)
+			}
+
+			// x's pointer expires, then x is banned again under a new entity B.
+			t1 := t0.Add(tc.step)
+			entB, err := s.PutBan(ctx, ban, []opentivec.Identifier{x, z}, t1)
+			if err != nil || entB == entA {
+				t.Fatalf("PutBan(B): entB=%q entA=%q err=%v", entB, entA, err)
+			}
+
+			// B's x pointer also expires while B stays active via z; lifting A must leave x intact.
+			t2 := t1.Add(tc.step)
+			if err := s.LiftEntity(ctx, ban.Scope(), entA, t2); err != nil {
+				t.Fatalf("LiftEntity(A): %v", err)
+			}
+			if flagged, err := s.Flagged(ctx, ban.Host, "", x, t2); err != nil || !flagged {
+				t.Fatalf("Flagged(x) after LiftEntity(A) = %t, err=%v, want true", flagged, err)
+			}
+			if linked, err := s.Linked(ctx, ban.Scope(), []opentivec.Identifier{x}, nil, t2); err != nil || len(linked) != 1 {
+				t.Fatalf("Linked(x) after LiftEntity(A) = %+v, err=%v, want 1", linked, err)
+			}
+			if _, releasedMs, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{x}, t2); err != nil || releasedMs != 0 {
+				t.Fatalf("LookupBans(x) after LiftEntity(A): releasedMs=%d, err=%v, want 0", releasedMs, err)
+			}
+
+			// A third ban on x must escalate to level 3.
+			entC, err := s.PutBan(ctx, ban, []opentivec.Identifier{x}, t2)
+			if err != nil {
+				t.Fatalf("PutBan(C): %v", err)
+			}
+			recs, err := s.ListBans(ctx, ban.Scope(), t2)
+			if err != nil {
+				t.Fatalf("ListBans: %v", err)
+			}
+			foundC := false
+			for _, rec := range recs {
+				if rec.ID == entC {
+					foundC = true
+					if rec.Level != 3 {
+						t.Fatalf("PutBan(C) level = %d, want 3", rec.Level)
+					}
+				}
+			}
+			if !foundC {
+				t.Fatalf("ListBans missing %q: %+v", entC, recs)
+			}
+
+			// Lifting the current owner C clears x normally.
+			if err := s.LiftEntity(ctx, ban.Scope(), entC, t2); err != nil {
+				t.Fatalf("LiftEntity(C): %v", err)
+			}
+			if flagged, err := s.Flagged(ctx, ban.Host, "", x, t2); err != nil || flagged {
+				t.Fatalf("Flagged(x) after LiftEntity(C) = %t, err=%v, want false", flagged, err)
+			}
+			if _, releasedMs, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{x}, t2); err != nil || releasedMs != t2.UnixMilli() {
+				t.Fatalf("LookupBans(x) after LiftEntity(C): releasedMs=%d, err=%v, want %d", releasedMs, err, t2.UnixMilli())
+			}
+			_ = entB
+		})
+	}
+}
+
+func TestLiftEntityReassignedAfterRenewalPastHistoryWindow(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ban := opentivec.Ban{Host: "a.com", Source: "test"}
+	device := func(digest string, ttl time.Duration) opentivec.Identifier {
+		return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+	}
+	x := device("x", 10*time.Second)
+	y := device("y", 7*24*time.Hour)
+	z := device("z", 7*24*time.Hour)
+	peer := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "peer-x"}
+
+	entA, err := s.PutBan(ctx, ban, []opentivec.Identifier{x, y}, t0)
+	if err != nil {
+		t.Fatalf("PutBan(A): %v", err)
+	}
+	// Renew A on day 6 before x is reassigned on day 8 so lastEntity must outlive A's renewal.
+	t6 := t0.Add(6 * 24 * time.Hour)
+	if got, err := s.PutBan(ctx, ban, []opentivec.Identifier{y}, t6); err != nil || got != entA {
+		t.Fatalf("renew A: got=%q want=%q err=%v", got, entA, err)
+	}
+	t8 := t0.Add(8 * 24 * time.Hour)
+	entB, err := s.PutBan(ctx, ban, []opentivec.Identifier{x, z}, t8)
+	if err != nil || entB == entA {
+		t.Fatalf("PutBan(B): entB=%q entA=%q err=%v", entB, entA, err)
+	}
+	// Advance past B's x pointer and renew both entities on day 12 (before A's day 13 expiry).
+	t12 := t0.Add(12 * 24 * time.Hour)
+	if got, err := s.PutBan(ctx, ban, []opentivec.Identifier{y}, t12); err != nil || got != entA {
+		t.Fatalf("renew A day 12: got=%q want=%q err=%v", got, entA, err)
+	}
+	if got, err := s.PutBan(ctx, ban, []opentivec.Identifier{z}, t12); err != nil || got != entB {
+		t.Fatalf("renew B day 12: got=%q want=%q err=%v", got, entB, err)
+	}
+	t16 := t0.Add(16 * 24 * time.Hour)
+	if err := s.Link(ctx, ban.Scope(), x, peer, 2*time.Hour, false, t16); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+	recs, err := s.ListBans(ctx, ban.Scope(), t16)
+	if err != nil {
+		t.Fatalf("ListBans: %v", err)
+	}
+	xOwners := 0
+	for _, rec := range recs {
+		for _, id := range rec.Identifiers {
+			if id.Kind == x.Kind && id.Digest == x.Digest {
+				xOwners++
+				if rec.ID != entB {
+					t.Errorf("ListBans listed x under %q, want %q", rec.ID, entB)
+				}
+			}
+		}
+	}
+	if xOwners != 1 {
+		t.Fatalf("x appeared in %d entities, want 1: %+v", xOwners, recs)
+	}
+	if err := s.LiftEntity(ctx, ban.Scope(), entA, t16); err != nil {
+		t.Fatalf("LiftEntity(A): %v", err)
+	}
+	if linked, err := s.Linked(ctx, ban.Scope(), []opentivec.Identifier{x}, nil, t16); err != nil || len(linked) != 1 {
+		t.Fatalf("Linked(x) after LiftEntity(A) = %+v, err=%v, want 1", linked, err)
+	}
+	if _, releasedMs, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{x}, t16); err != nil || releasedMs != 0 {
+		t.Fatalf("LookupBans(x) after LiftEntity(A): releasedMs=%d, err=%v, want 0", releasedMs, err)
+	}
+}
+
+func TestReassignedSubjectReturningToOriginalEntityHistory(t *testing.T) {
+	ctx := t.Context()
+	s := memory.New()
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	ban := opentivec.Ban{Host: "a.com", Source: "test"}
+	sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "u1", TTLMs: (10 * time.Second).Milliseconds()}
+	y := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "y", TTLMs: time.Hour.Milliseconds()}
+	z := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "z", TTLMs: time.Hour.Milliseconds()}
+
+	entA, err := s.PutBan(ctx, ban, []opentivec.Identifier{y}, t0)
+	if err != nil {
+		t.Fatalf("PutBan(A): %v", err)
+	}
+	if got, err := s.PutBan(ctx, ban, []opentivec.Identifier{y, sub}, t0); err != nil || got != entA {
+		t.Fatalf("join A: got=%q want=%q err=%v", got, entA, err)
+	}
+	// sub expires, joins B.
+	t1 := t0.Add(20 * time.Second)
+	entB, err := s.PutBan(ctx, ban, []opentivec.Identifier{sub, z}, t1)
+	if err != nil || entB == entA {
+		t.Fatalf("PutBan(B): entB=%q entA=%q err=%v", entB, entA, err)
+	}
+	// sub expires in B (20s at level 2), returns to A with y.
+	t2 := t1.Add(30 * time.Second)
+	if got, err := s.PutBan(ctx, ban, []opentivec.Identifier{y, sub}, t2); err != nil || got != entA {
+		t.Fatalf("return to A: got=%q want=%q err=%v", got, entA, err)
+	}
+	// sub expires in A (10s at A's level 1), next independent ban escalates to level 4 (80s).
+	t3 := t2.Add(20 * time.Second)
+	entC, err := s.PutBan(ctx, ban, []opentivec.Identifier{sub}, t3)
+	if err != nil {
+		t.Fatalf("PutBan(C): %v", err)
+	}
+	hits, _, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{sub}, t3)
+	if err != nil || len(hits) != 1 || hits[0].Entity != entC || hits[0].Left != 80*time.Second {
+		t.Fatalf("LookupBans(C) = %+v, err=%v, want entity=%q left=80s", hits, err, entC)
+	}
+	recs, err := s.ListBans(ctx, ban.Scope(), t3)
+	if err != nil {
+		t.Fatalf("ListBans: %v", err)
+	}
+	for _, rec := range recs {
+		if rec.ID == entC && rec.Level != 4 {
+			t.Fatalf("PutBan(C) level = %d, want 4", rec.Level)
+		}
+	}
+}
+
 func TestLinkSpreadAndCap(t *testing.T) {
 	ctx := context.Background()
 	s := memory.New()

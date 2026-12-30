@@ -60,7 +60,7 @@ type Profile struct {
 	SameThreshold     float64
 	StableWeight      int
 	MinStableEqual    int
-	MaxStableMismatch int // when > 0, reject Same() if >= this many stable features differ
+	MaxStableMismatch int // when > 0, reject Same() if >= this many stable features differ; 0 defaults to MaxStableMismatch, < 0 disables the veto
 	MinCommon         int
 	ChurnThreshold    float64
 	FeatureHexChars   int
@@ -109,6 +109,11 @@ func (p *Profile) normalized() *Profile {
 	}
 	if out.MinStableEqual <= 0 {
 		out.MinStableEqual = MinStableEqual
+	}
+	if out.MaxStableMismatch == 0 {
+		out.MaxStableMismatch = MaxStableMismatch
+	} else if out.MaxStableMismatch < 0 {
+		out.MaxStableMismatch = -1
 	}
 	if out.MinCommon <= 0 {
 		out.MinCommon = MinCommon

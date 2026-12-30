@@ -373,11 +373,40 @@ type baselineRecord struct {
 // maxRetainedBytes caps each string the resolver keeps. Ordinary values are far shorter.
 const maxRetainedBytes = 128
 
+// maxBaselineKeyPart caps the owner and strongID passed to an IdentityBaselineStore. It leaves
+// room for the longest valid DNS host with a port.
+const maxBaselineKeyPart = 512
+
 // retained returns the form in which the resolver keeps s: a copy, so that a short substring
 // does not keep the header it came from alive, or a digest when s is oversized, so that
 // distinct values stay distinct.
 func retained(s string) string {
 	if len(s) <= maxRetainedBytes {
+		return strings.Clone(s)
+	}
+	sum := sha256.Sum256([]byte(s))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// isSHA256Digest reports whether s has the exact shape produced by boundedBaselinePart.
+func isSHA256Digest(s string) bool {
+	if len(s) != len("sha256:")+sha256.Size*2 || !strings.HasPrefix(s, "sha256:") {
+		return false
+	}
+	for i := len("sha256:"); i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// boundedBaselinePart bounds an owner or strongID passed to an IdentityBaselineStore
+// while keeping values up to maxBaselineKeyPart unchanged, so every valid host stays on the
+// key that earlier versions use, and preventing collisions with literal digest-shaped values.
+func boundedBaselinePart(s string) string {
+	if len(s) <= maxBaselineKeyPart && !isSHA256Digest(s) {
 		return strings.Clone(s)
 	}
 	sum := sha256.Sum256([]byte(s))
@@ -482,7 +511,7 @@ func (er *EntityResolver) resolveStrongShared(ctx context.Context, store Identit
 
 	var next strongBaseline
 	var reason string
-	err := store.UpdateIdentityBaseline(ctx, owner, strongID, er.cfg.Window, func(prev []byte) []byte {
+	err := store.UpdateIdentityBaseline(ctx, boundedBaselinePart(owner), boundedBaselinePart(strongID), er.cfg.Window, func(prev []byte) []byte {
 		next = initial
 		var rec baselineRecord
 		if json.Unmarshal(prev, &rec) == nil && rec.Version == baselineRecordVersion {
