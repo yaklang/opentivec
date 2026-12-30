@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
@@ -2484,5 +2486,72 @@ func TestLegacyQuotaMigrationKeepsMillisecondExpiry(t *testing.T) {
 				t.Fatalf("expired q10 member still present: %v", vals)
 			}
 		})
+	}
+}
+
+func TestQuota24hExpiredMemberWrittenAgain(t *testing.T) {
+	f := newQuotaFixture(t, 2, redis.WithClusterHashTags(true))
+	f.write("a")
+	f.at(12 * time.Hour)
+	f.write("b")
+	f.at(25 * time.Hour)
+	f.wantShapes(1)
+	f.write("a")
+	f.wantMembers("a", "b")
+	f.wantShapes(2)
+	f.at(36 * time.Hour)
+	f.wantShapes(1)
+	f.at(49 * time.Hour)
+	f.wantShapes(0)
+}
+
+// quotaModel is the intended behavior of one quota: member -> last seen.
+type quotaModel struct {
+	window time.Duration
+	seen   map[string]time.Time
+}
+
+func (m *quotaModel) active(now time.Time) []string {
+	maps.DeleteFunc(m.seen, func(_ string, at time.Time) bool { return now.Sub(at) >= m.window })
+	return slices.Sorted(maps.Keys(m.seen))
+}
+
+func (m *quotaModel) write(member string, now time.Time, capacity int) {
+	active := m.active(now)
+	if slices.Contains(active, member) || len(active) < capacity {
+		m.seen[member] = now
+	}
+}
+
+func TestQuotaMatchesModel(t *testing.T) {
+	const capacity = 3
+	for seed := range uint64(10) {
+		// Steps are sized so that members of either window often expire between writes.
+		for _, step := range []time.Duration{10 * time.Hour, 4 * time.Minute} {
+			t.Run(fmt.Sprintf("seed=%d/step=%v", seed, step), func(t *testing.T) {
+				rng := rand.New(rand.NewPCG(seed, 0))
+				f := newQuotaFixture(t, capacity, redis.WithClusterHashTags(true))
+				q24 := &quotaModel{window: 24 * time.Hour, seen: map[string]time.Time{}}
+				q10 := &quotaModel{window: 10 * time.Minute, seen: map[string]time.Time{}}
+				check := func() {
+					t.Helper()
+					f.wantShapes(len(q24.active(f.now)))
+					got := slices.Sorted(maps.Keys(f.read(f.s).ScopedValues10m["s"]))
+					if want := q10.active(f.now); !slices.Equal(got, want) {
+						t.Fatalf("q10 members at +%v = %v, want %v", f.now.Sub(f.start), got, want)
+					}
+				}
+				for range 60 {
+					f.at(f.now.Sub(f.start) + time.Duration(rng.Int64N(int64(step))).Truncate(time.Millisecond))
+					check()
+					member := string(rune('a' + rng.IntN(5)))
+					f.write(member)
+					q24.write(member, f.now, capacity)
+					q10.write(member, f.now, capacity)
+					check()
+					f.wantMembers(q24.active(f.now)...)
+				}
+			})
+		}
 	}
 }

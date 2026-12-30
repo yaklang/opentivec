@@ -215,6 +215,10 @@ local function chargeQ24(q24, index, csv, nowMs, ttlMs, maxMembers)
       active[name] = math.max(ts, lastWrite)
     end
   end
+  -- Before adding: an expired member may be written again by this commit.
+  for _, name in ipairs(info.expired) do
+    redis.call('SREM', q24, name)
+  end
   local prevNewest = newestMs(active)
   for name in string.gmatch(csv, '[^,]+') do
     if active[name] ~= nil then
@@ -229,9 +233,6 @@ local function chargeQ24(q24, index, csv, nowMs, ttlMs, maxMembers)
   if newest == nil then
     redis.call('DEL', q24, index)
     return
-  end
-  for _, name in ipairs(info.expired) do
-    redis.call('SREM', q24, name)
   end
   for name in pairs(info.stamps) do
     if active[name] == nil then
