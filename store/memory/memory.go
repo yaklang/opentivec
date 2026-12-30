@@ -1774,6 +1774,7 @@ func (s *Store) DeviceRisk(_ context.Context, owner, deviceDigest, tokenDigest s
 	}
 	risk.Churn = liveChurns(s.churns[churnK], now)
 	risk.Features = slices.Sorted(maps.Keys(feats))
+	risk.FingerprintDigest = fingerprint.Digest(feats)
 	return risk, nil
 }
 

@@ -4366,10 +4366,10 @@ func (s *Store) DeviceRisk(ctx context.Context, owner, deviceDigest, tokenDigest
 	pipe := s.client.Pipeline()
 	sigs := pipe.ZRangeByScore(ctx, s.sigKey(owner, deviceDigest, tokenDigest), &goredis.ZRangeBy{Min: since, Max: "+inf"})
 	churn := pipe.ZCount(ctx, churnK, since, "+inf")
-	feats := pipe.HKeys(ctx, s.fpKey(owner, deviceDigest))
-	var probFeats *goredis.StringSliceCmd
+	feats := pipe.HGetAll(ctx, s.fpKey(owner, deviceDigest))
+	var probFeats *goredis.MapStringStringCmd
 	if isolated {
-		probFeats = pipe.HKeys(ctx, s.probFPKey(owner, deviceDigest, tokenDigest))
+		probFeats = pipe.HGetAll(ctx, s.probFPKey(owner, deviceDigest, tokenDigest))
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		return risk, err
@@ -4377,12 +4377,14 @@ func (s *Store) DeviceRisk(ctx context.Context, owner, deviceDigest, tokenDigest
 
 	risk.Signals = slices.Sorted(slices.Values(sigs.Val()))
 	risk.Churn = int(churn.Val())
-	codes := feats.Val()
+	activeFeats := feats.Val()
 	if probFeats != nil && len(probFeats.Val()) > 0 {
-		codes = probFeats.Val()
+		activeFeats = probFeats.Val()
 	}
 	// The baseline hash carries the device ID in its "_id" field.
-	risk.Features = slices.Sorted(slices.Values(slices.DeleteFunc(codes, func(c string) bool { return c == "_id" })))
+	delete(activeFeats, "_id")
+	risk.Features = slices.Sorted(maps.Keys(activeFeats))
+	risk.FingerprintDigest = fingerprint.Digest(fingerprint.Features(activeFeats))
 	return risk, nil
 }
 

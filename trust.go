@@ -48,6 +48,13 @@ type TrustConfig struct {
 	MatureDeviceAge time.Duration
 	// CleanHistoryHorizon is the clean-history duration at which the history bonus saturates (default 7 days).
 	CleanHistoryHorizon time.Duration
+	// RequireFingerprint prevents a device token from earning device-age trust unless a browser
+	// fingerprint has been recorded for that credential. A verified subject still retains its
+	// subject trust, preventing script clients from inflating trust with empty cookies.
+	RequireFingerprint bool
+	// MaxFeatureMissingRate, when > 0, vetoes trust (TrustNone, "incomplete_fingerprint") when a
+	// recorded fingerprint is missing more than this fraction of required profile features (e.g. 0.5).
+	MaxFeatureMissingRate float64
 }
 
 const (
@@ -73,6 +80,8 @@ func (c TrustConfig) normalized() TrustConfig {
 type TrustInput struct {
 	HasVerifiedSubject bool
 	HasDeviceIdentity  bool
+	HasFingerprint     bool
+	FeatureMissingRate float64
 	DeviceAge          time.Duration
 	CleanHistoryAge    time.Duration
 	ActiveBan          bool
@@ -137,9 +146,16 @@ func AssessTrust(in TrustInput, cfg TrustConfig) TrustAssessment {
 	if in.SignalsUnknown {
 		return TrustAssessment{Level: TrustNone, VetoReason: "signals_unknown"}
 	}
+	if cfg.MaxFeatureMissingRate > 0 && in.HasFingerprint && in.FeatureMissingRate > cfg.MaxFeatureMissingRate {
+		return TrustAssessment{Level: TrustNone, VetoReason: "incomplete_fingerprint"}
+	}
 
-	establishedDevice := in.HasDeviceIdentity && in.DeviceAge >= cfg.MinDeviceAge
+	deviceEligible := in.HasDeviceIdentity && (!cfg.RequireFingerprint || in.HasFingerprint)
+	establishedDevice := deviceEligible && in.DeviceAge >= cfg.MinDeviceAge
 	if !in.HasVerifiedSubject && !establishedDevice {
+		if in.HasDeviceIdentity && cfg.RequireFingerprint && !in.HasFingerprint {
+			return TrustAssessment{Level: TrustNone, VetoReason: "missing_fingerprint"}
+		}
 		if in.HasDeviceIdentity {
 			return TrustAssessment{Level: TrustNone, VetoReason: "device_too_new"}
 		}

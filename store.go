@@ -206,9 +206,10 @@ type MachineStore interface {
 
 // DeviceRisk is the recent risk state a Store remembers for one credential instance.
 type DeviceRisk struct {
-	Signals  []string // browser signals the credential reported within the last 24 hours, sorted
-	Churn    int      // fingerprint churns observed within the last 24 hours
-	Features []string // feature codes of the stored fingerprint, sorted; empty when none
+	Signals           []string // browser signals the credential reported within the last 24 hours, sorted
+	Churn             int      // fingerprint churns observed within the last 24 hours
+	Features          []string // feature codes of the stored fingerprint, sorted; empty when none
+	FingerprintDigest string   // deterministic digest of the stored feature map, empty when none
 }
 
 // DeviceRiskStore is an optional extension implemented by Stores that remember the anomaly

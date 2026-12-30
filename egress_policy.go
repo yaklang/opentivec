@@ -182,7 +182,8 @@ func (e *Engine) BuildEgressInput(ctx context.Context, r *http.Request, dec Deci
 	if in.EntityFlagged || in.EntityBanHit || in.TwinSplit || r == nil {
 		return in
 	}
-	needsFlagCheck := in.EgressIPHitOnly || (in.HasDeviceIdentity && dec.Trust.VetoReason == "device_too_new")
+	needsFlagCheck := in.EgressIPHitOnly ||
+		(in.HasDeviceIdentity && (dec.Trust.VetoReason == "device_too_new" || dec.Trust.VetoReason == "missing_fingerprint"))
 	if !needsFlagCheck {
 		return in
 	}
