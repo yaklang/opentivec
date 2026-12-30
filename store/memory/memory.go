@@ -808,23 +808,25 @@ func (s *Store) recordFlaggedNetworkLocked(owner, deviceDigest string, now time.
 	s.addNetworkDeviceLocked(s.flaggedNetworks, owner, fp.network, deviceDigest, fp.networkAt, now)
 }
 
-func appendRecentNetwork(dst []string, m map[string]*netSet, owner, network string, now time.Time) []string {
+type sighting struct {
+	device string
+	ts     int64
+}
+
+// recentNetwork returns the devices last seen on network within networkTTL, the latest first.
+func recentNetwork(m map[string]*netSet, owner, network string, now time.Time) []sighting {
 	ns := m[netKey(owner, network)]
 	if ns == nil || !now.Before(ns.expiresAt) {
-		return dst
+		return nil
 	}
 	sinceMs := now.Add(-networkTTL).UnixMilli()
-	type scored struct {
-		device string
-		ts     int64
-	}
-	recent := make([]scored, 0, len(ns.devices))
+	recent := make([]sighting, 0, len(ns.devices))
 	for dev, ts := range ns.devices {
 		if ts >= sinceMs {
-			recent = append(recent, scored{device: dev, ts: ts})
+			recent = append(recent, sighting{device: dev, ts: ts})
 		}
 	}
-	slices.SortFunc(recent, func(a, b scored) int {
+	slices.SortFunc(recent, func(a, b sighting) int {
 		if c := cmp.Compare(b.ts, a.ts); c != 0 {
 			return c
 		}
@@ -833,34 +835,75 @@ func appendRecentNetwork(dst []string, m map[string]*netSet, owner, network stri
 	if len(recent) > maxPerNetwork {
 		recent = recent[:maxPerNetwork]
 	}
-	for _, item := range recent {
-		dst = append(dst, item.device)
-	}
-	return dst
+	return recent
 }
 
 // RecoverFingerprint searches accountDevices and recent devices on network (last 7 days)
 // for a unique match against confirmed baseline features.
 func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (opentivec.RecoverMatch, error) {
-	if len(features) == 0 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	matches, _ := s.matchFingerprintsLocked(owner, features, network, accountDevices, matcher, now)
+	if len(matches) != 1 {
 		return opentivec.RecoverMatch{}, nil
+	}
+	return matches[0], nil
+}
+
+// RecoverBannedFingerprint implements opentivec.BannedRecoveryStore.
+func (s *Store) RecoverBannedFingerprint(_ context.Context, host, tenant string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (opentivec.RecoverMatch, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	matches, seenAt := s.matchFingerprintsLocked(opentivec.Owner(host, tenant), features, network, accountDevices, matcher, now)
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	scopes := []string{opentivec.Owner(host, "")}
+	if tenant != "" {
+		scopes = append(scopes, opentivec.TenantScope(tenant))
+	}
+	var best opentivec.RecoverMatch
+	for _, m := range matches {
+		if m.Account {
+			return opentivec.RecoverMatch{}, nil
+		}
+		id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: m.Device}
+		banned := slices.ContainsFunc(scopes, func(scope string) bool {
+			ent, _ := s.activeBanLocked(scope, id, now)
+			return ent != nil
+		})
+		if banned && (best.ID == "" || seenAt[m.Device] > seenAt[best.Device] ||
+			(seenAt[m.Device] == seenAt[best.Device] && m.Device < best.Device)) {
+			best = m
+		}
+	}
+	return best, nil
+}
+
+// matchFingerprintsLocked returns the devices among accountDevices and the recent ones on network
+// whose baseline matches features, and when each device was last seen on network.
+func (s *Store) matchFingerprintsLocked(owner string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) ([]opentivec.RecoverMatch, map[string]int64) {
+	if len(features) == 0 {
+		return nil, nil
 	}
 	if matcher == nil {
 		matcher = fingerprint.DefaultBrowserProfile()
 	}
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	candidates := append([]string(nil), accountDevices...)
+	seenAt := make(map[string]int64)
 	if network != "" {
 		// Lifts and expired bans leave their entries behind.
-		for _, dev := range appendRecentNetwork(nil, s.flaggedNetworks, owner, network, now) {
-			if s.deviceFlaggedLocked(owner, dev, now) {
-				candidates = append(candidates, dev)
+		for _, item := range recentNetwork(s.flaggedNetworks, owner, network, now) {
+			if s.deviceFlaggedLocked(owner, item.device, now) {
+				candidates = append(candidates, item.device)
+				seenAt[item.device] = item.ts
 			}
 		}
-		candidates = appendRecentNetwork(candidates, s.networks, owner, network, now)
+		for _, item := range recentNetwork(s.networks, owner, network, now) {
+			candidates = append(candidates, item.device)
+			seenAt[item.device] = max(seenAt[item.device], item.ts)
+		}
 	}
 
 	unique := make([]string, 0, len(candidates))
@@ -873,26 +916,24 @@ func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fin
 		unique = append(unique, dev)
 	}
 
-	var match opentivec.RecoverMatch
+	var matches []opentivec.RecoverMatch
 	for _, dev := range unique {
 		entry, ok := s.fingerprints[fpKey(owner, dev)]
 		if !ok || !now.Before(entry.expiresAt) {
 			continue
 		}
-		if entry.deviceID == "" || entry.deviceID == match.ID || !matcher.Same(entry.features, features) {
+		known := func(m opentivec.RecoverMatch) bool { return m.ID == entry.deviceID }
+		if entry.deviceID == "" || slices.ContainsFunc(matches, known) || !matcher.Same(entry.features, features) {
 			continue
 		}
-		if match.ID != "" {
-			return opentivec.RecoverMatch{}, nil
-		}
-		match = opentivec.RecoverMatch{
+		matches = append(matches, opentivec.RecoverMatch{
 			ID:        entry.deviceID,
 			Device:    dev,
 			Account:   slices.Contains(accountDevices, dev),
 			Candidate: maps.Clone(entry.features),
-		}
+		})
 	}
-	return match, nil
+	return matches, seenAt
 }
 
 // sweepLocked drops all expired state at most once per sweepInterval so visitors that never

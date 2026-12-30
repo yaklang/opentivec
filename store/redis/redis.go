@@ -2236,16 +2236,99 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 	if s.client == nil {
 		return opentivec.RecoverMatch{}, opentivec.ErrStoreUnavailable
 	}
-	if len(features) == 0 {
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	matches, _, err := s.matchFingerprints(ctx, owner, features, network, accountDevices, matcher, now)
+	if err != nil || len(matches) != 1 {
+		return opentivec.RecoverMatch{}, err
+	}
+	return matches[0], nil
+}
+
+// RecoverBannedFingerprint implements opentivec.BannedRecoveryStore.
+func (s *Store) RecoverBannedFingerprint(ctx context.Context, host, tenant string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (opentivec.RecoverMatch, error) {
+	if s.client == nil {
+		return opentivec.RecoverMatch{}, opentivec.ErrStoreUnavailable
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	matches, seenAt, err := s.matchFingerprints(ctx, opentivec.Owner(host, tenant), features, network, accountDevices, matcher, now)
+	if err != nil || len(matches) == 0 {
+		return opentivec.RecoverMatch{}, err
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if slices.ContainsFunc(matches, func(m opentivec.RecoverMatch) bool { return m.Account }) {
 		return opentivec.RecoverMatch{}, nil
+	}
+	banned, err := s.bannedDevices(ctx, host, tenant, matches, now)
+	if err != nil {
+		return opentivec.RecoverMatch{}, err
+	}
+	var best opentivec.RecoverMatch
+	for _, m := range matches {
+		if banned[m.Device] && (best.ID == "" || seenAt[m.Device] > seenAt[best.Device] ||
+			(seenAt[m.Device] == seenAt[best.Device] && m.Device < best.Device)) {
+			best = m
+		}
+	}
+	return best, nil
+}
+
+// bannedDevices returns the matched devices with an active ban on the site or tenant.
+func (s *Store) bannedDevices(ctx context.Context, host, tenant string, matches []opentivec.RecoverMatch, now time.Time) (map[string]bool, error) {
+	scopes := []string{opentivec.Owner(host, "")}
+	if tenant != "" {
+		scopes = append(scopes, opentivec.TenantScope(tenant))
+	}
+	ids := make([]opentivec.Identifier, len(matches))
+	for i, m := range matches {
+		ids[i] = opentivec.Identifier{Kind: opentivec.KindDevice, Digest: m.Device}
+	}
+	entities, matched, _, err := s.lookupPointers(ctx, scopes, ids)
+	if err != nil || len(entities) == 0 {
+		return nil, err
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*goredis.StringCmd, len(entities))
+	for i, entity := range entities {
+		cmds[i] = pipe.HGet(ctx, s.entityKey(entity), "expires_ms")
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return nil, err
+	}
+	banned := make(map[string]bool)
+	for i, entity := range entities {
+		expiresMs, err := cmds[i].Int64()
+		if errors.Is(err, goredis.Nil) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if expiresMs <= now.UnixMilli() {
+			continue
+		}
+		for _, id := range matched[entity] {
+			banned[id.Digest] = true
+		}
+	}
+	return banned, nil
+}
+
+// matchFingerprints returns the devices among accountDevices and the recent ones on network whose
+// baseline matches features, and when each device was last seen on network.
+func (s *Store) matchFingerprints(ctx context.Context, owner string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) ([]opentivec.RecoverMatch, map[string]float64, error) {
+	if len(features) == 0 {
+		return nil, nil, nil
 	}
 	if matcher == nil {
 		matcher = fingerprint.DefaultBrowserProfile()
 	}
-	ctx, cancel := s.withTimeout(ctx)
-	defer cancel()
 
 	candidates := append([]string(nil), accountDevices...)
+	seenAt := make(map[string]float64)
 	// Devices found only in the flagged index count only while they are flagged.
 	flaggedOnly := make(map[string]bool)
 	if network != "" {
@@ -2256,18 +2339,22 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 			Count: maxPerNetwork,
 		}
 		pipe := s.client.Pipeline()
-		flaggedCmd := pipe.ZRevRangeByScore(ctx, s.flaggedNetKey(owner, network), q)
-		netCmd := pipe.ZRevRangeByScore(ctx, s.netKey(owner, network), q)
+		flaggedCmd := pipe.ZRevRangeByScoreWithScores(ctx, s.flaggedNetKey(owner, network), q)
+		netCmd := pipe.ZRevRangeByScoreWithScores(ctx, s.netKey(owner, network), q)
 		if _, err := pipe.Exec(ctx); err != nil {
-			return opentivec.RecoverMatch{}, err
+			return nil, nil, err
 		}
-		candidates = append(candidates, flaggedCmd.Val()...)
-		candidates = append(candidates, netCmd.Val()...)
-		for _, dev := range flaggedCmd.Val() {
+		for _, z := range flaggedCmd.Val() {
+			dev, _ := z.Member.(string)
+			candidates = append(candidates, dev)
 			flaggedOnly[dev] = true
+			seenAt[dev] = z.Score
 		}
-		for _, dev := range netCmd.Val() {
+		for _, z := range netCmd.Val() {
+			dev, _ := z.Member.(string)
+			candidates = append(candidates, dev)
 			delete(flaggedOnly, dev)
+			seenAt[dev] = max(seenAt[dev], z.Score)
 		}
 		for _, dev := range accountDevices {
 			delete(flaggedOnly, dev)
@@ -2284,7 +2371,7 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 		unique = append(unique, dev)
 	}
 	if len(unique) == 0 {
-		return opentivec.RecoverMatch{}, nil
+		return nil, nil, nil
 	}
 
 	pipe := s.client.Pipeline()
@@ -2293,7 +2380,7 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 		cmds[i] = pipe.HGetAll(ctx, s.fpKey(owner, dev))
 	}
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
-		return opentivec.RecoverMatch{}, err
+		return nil, nil, err
 	}
 
 	var matches []opentivec.RecoverMatch
@@ -2301,7 +2388,7 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 	for i, cmd := range cmds {
 		fields, err := cmd.Result()
 		if err != nil {
-			return opentivec.RecoverMatch{}, err
+			return nil, nil, err
 		}
 		if len(fields) == 0 {
 			continue
@@ -2324,20 +2411,18 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 	}
 	flagged, err := s.flaggedDevices(ctx, owner, unconfirmed)
 	if err != nil {
-		return opentivec.RecoverMatch{}, err
+		return nil, nil, err
 	}
 
-	var match opentivec.RecoverMatch
+	var confirmed []opentivec.RecoverMatch
 	for _, m := range matches {
-		if m.ID == match.ID || (flaggedOnly[m.Device] && !flagged[m.Device]) {
+		known := func(c opentivec.RecoverMatch) bool { return c.ID == m.ID }
+		if slices.ContainsFunc(confirmed, known) || (flaggedOnly[m.Device] && !flagged[m.Device]) {
 			continue
 		}
-		if match.ID != "" {
-			return opentivec.RecoverMatch{}, nil
-		}
-		match = m
+		confirmed = append(confirmed, m)
 	}
-	return match, nil
+	return confirmed, seenAt, nil
 }
 
 // recordMachineScript keeps a hash of device ID -> "milliseconds|features as JSON" and returns the

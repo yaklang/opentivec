@@ -578,3 +578,104 @@ func TestRecoveryFailsClosedOnBusyEgressLookupError(t *testing.T) {
 		t.Fatalf("recovery after egress store heals: source=%q got=%q want=%q err=%v", sourceRec, claimsRec.DeviceID, claimsA.DeviceID, err)
 	}
 }
+
+func TestPreferBannedRecovery(t *testing.T) {
+	for _, prefer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prefer=%t", prefer), func(t *testing.T) {
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			eng, err := opentivec.NewEngine(opentivec.Config{
+				Secret:               "hardening-secret",
+				Store:                memory.New(),
+				PreferBannedRecovery: prefer,
+				Now:                  func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := func() (*http.Cookie, opentivec.DeviceTokenClaims, string) {
+				t.Helper()
+				rec, req := httptest.NewRecorder(), hardeningRequest("", nil)
+				_, claims, source, _, err := eng.ProcessFingerReport(rec, req, "", reportFeatures(t, eng, req, "same", nil))
+				if err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(time.Second)
+				return deviceCookie(rec), claims, source
+			}
+
+			cookie, banned, _ := report()
+			if _, _, source := report(); source != opentivec.SourceFresh {
+				t.Fatalf("second device: source = %q, want fresh", source)
+			}
+			if _, err := eng.BanVisitor(context.Background(), hardeningRequest("", cookie), "test", "abuse", time.Hour); err != nil {
+				t.Fatal(err)
+			}
+
+			_, claims, source := report()
+			if prefer != (source == opentivec.SourceRecover) || prefer != (claims.DeviceID == banned.DeviceID) {
+				t.Fatalf("source = %q, recovered banned device = %t", source, claims.DeviceID == banned.DeviceID)
+			}
+		})
+	}
+}
+
+func TestPreferBannedRecoveryFailsClosedOnLinkedError(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	st := &recoveryFailStore{Store: memory.New()}
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret:               "hardening-secret",
+		Store:                st,
+		PreferBannedRecovery: true,
+		SubjectResolver:      func(r *http.Request) string { return r.Header.Get("X-Verified-User") },
+		Now:                  func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := func(user string) (*http.Cookie, opentivec.DeviceTokenClaims, string) {
+		t.Helper()
+		now = now.Add(time.Second)
+		rec, req := httptest.NewRecorder(), hardeningRequest(user, nil)
+		_, claims, source, _, err := eng.ProcessFingerReport(rec, req, "", reportFeatures(t, eng, req, "same", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return deviceCookie(rec), claims, source
+	}
+
+	// The account's own device and another one share a network and a fingerprint.
+	own, _, _ := report("alice")
+	if _, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("alice", own)); err != nil {
+		t.Fatal(err)
+	}
+	other, banned, source := report("")
+	if source != opentivec.SourceFresh {
+		t.Fatalf("second device: source = %q, want fresh", source)
+	}
+	if _, err := eng.BanVisitor(context.Background(), hardeningRequest("", other), "test", "abuse", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	st.failing = "Linked"
+	cookie, claims, source := report("alice")
+	if source != opentivec.SourceRecoverDenied || claims.DeviceID != "" || cookie != nil {
+		t.Fatalf("failed lookup: source = %q, recovered banned device = %t", source, claims.DeviceID == banned.DeviceID)
+	}
+
+	st.failing = ""
+	if _, claims, source = report("alice"); source != opentivec.SourceFresh || claims.DeviceID == banned.DeviceID {
+		t.Fatalf("after store recovery: source = %q, recovered banned device = %t", source, claims.DeviceID == banned.DeviceID)
+	}
+}
+
+func TestPreferBannedRecoveryNeedsStoreSupport(t *testing.T) {
+	st := struct{ opentivec.Store }{memory.New()}
+	cfg := opentivec.Config{Secret: "hardening-secret", Store: st}
+	if _, err := opentivec.NewEngine(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.PreferBannedRecovery = true
+	if _, err := opentivec.NewEngine(cfg); err == nil {
+		t.Fatal("expected an error for a Store without BannedRecoveryStore")
+	}
+}

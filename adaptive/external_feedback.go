@@ -46,10 +46,9 @@ type externalFeedbackStats struct {
 }
 
 type feedbackSupervision struct {
-	label       float64
-	weight      float64
-	kind        train.RiskSampleKind
-	isChallenge bool
+	label  float64
+	weight float64
+	kind   train.RiskSampleKind
 }
 
 func isValidFeedbackLabel(label telemetry.FeedbackLabel) bool {
@@ -169,11 +168,11 @@ func classifyAttackerVerdict(outcome string) feedbackSupervision {
 func classifyChallengeSupervision(outcome string) feedbackSupervision {
 	switch telemetry.ChallengeOutcome(outcome) {
 	case telemetry.ChallengePassed:
-		return feedbackSupervision{label: 0, weight: defaultChallengePassedWeight, kind: RiskSampleExternalChallenge, isChallenge: true}
+		return feedbackSupervision{label: 0, weight: defaultChallengePassedWeight, kind: RiskSampleExternalChallenge}
 	case telemetry.ChallengeFailed:
-		return feedbackSupervision{label: 1, weight: defaultChallengeFailedWeight, kind: RiskSampleExternalChallenge, isChallenge: true}
+		return feedbackSupervision{label: 1, weight: defaultChallengeFailedWeight, kind: RiskSampleExternalChallenge}
 	case telemetry.ChallengeExpired:
-		return feedbackSupervision{label: 1, weight: defaultChallengeExpiredWeight, kind: RiskSampleExternalChallenge, isChallenge: true}
+		return feedbackSupervision{label: 1, weight: defaultChallengeExpiredWeight, kind: RiskSampleExternalChallenge}
 	default:
 		return feedbackSupervision{}
 	}
@@ -386,6 +385,17 @@ type feedbackContext struct {
 	decisions      []fbDecisionRecord
 	fbEvents       []telemetry.Event
 	refsByEventKey map[string][]telemetry.DigestRef
+	banEntities    map[string]string    // ban event key -> scope and entity ID
+	fpLiftTimes    map[string]time.Time // scope and entity ID -> latest false-positive lift
+}
+
+// triggerSlot is the sample that a trigger decision yields.
+type triggerSlot struct {
+	index int
+	// latest is the time of the last verdict with the sample's label. It can differ from the
+	// sample's own time: a lift sample has the time of its ban, and an earlier but heavier
+	// verdict can replace a later one.
+	latest time.Time
 }
 
 type feedbackMergeState struct {
@@ -396,6 +406,7 @@ type feedbackMergeState struct {
 	posCutoff  time.Time
 	behaviors  map[string]infer.RiskBehaviorInput
 	stats      externalFeedbackStats
+	byTrigger  map[string]triggerSlot // keyed by trigger event key
 }
 
 func mergeExternalFeedback(
@@ -434,6 +445,12 @@ func mergeExternalFeedback(
 		triggerWin: triggerWin,
 		posCutoff:  posCutoff,
 		behaviors:  make(map[string]infer.RiskBehaviorInput),
+		byTrigger:  make(map[string]triggerSlot),
+	}
+	for i, s := range ds.Samples {
+		if s.TriggerEventKey != "" {
+			st.byTrigger[s.TriggerEventKey] = triggerSlot{index: i, latest: fbCtx.verdictTime(s)}
+		}
 	}
 	for _, ev := range fbCtx.fbEvents {
 		st.appendEvent(ev)
@@ -453,6 +470,8 @@ func indexFeedbackContext(events []telemetry.Event, opts train.RiskDatasetOption
 	ctx := &feedbackContext{
 		resolver:       newFBEntityResolver(),
 		refsByEventKey: make(map[string][]telemetry.DigestRef),
+		banEntities:    make(map[string]string),
+		fpLiftTimes:    make(map[string]time.Time),
 	}
 	for _, link := range opts.EntityLinks {
 		if !opts.ReferenceTime.IsZero() && !link.Time.IsZero() && link.Time.After(opts.ReferenceTime) {
@@ -519,8 +538,13 @@ func observeFeedbackContextEvent(ctx *feedbackContext, ev telemetry.Event, key s
 			return
 		}
 		ctx.refsByEventKey[key] = ev.Ban.Identifiers
+		ctx.banEntities[key] = ev.Ban.Scope + "\x00" + ev.Ban.EntityID
 		if inLinkWin {
 			ctx.resolver.observe(ev.Owner, "", ev.Ban.Identifiers)
+		}
+	case telemetry.KindLift:
+		if ev.Lift != nil && ev.Lift.FalsePositive {
+			ctx.fpLiftTimes[ev.Lift.Scope+"\x00"+ev.Lift.EntityID] = ev.Time // events are in time order
 		}
 	case telemetry.KindFeedback:
 		if !validFeedbackEvent(ev.Feedback) {
@@ -532,6 +556,16 @@ func observeFeedbackContextEvent(ctx *feedbackContext, ev telemetry.Event, key s
 		}
 		ctx.fbEvents = append(ctx.fbEvents, ev)
 	}
+}
+
+// verdictTime returns when the label of a ban or lift sample was decided.
+func (ctx *feedbackContext) verdictTime(s train.RiskSample) time.Time {
+	if s.Kind == train.RiskSampleFalsePositiveLift {
+		if t := ctx.fpLiftTimes[ctx.banEntities[s.EventKey]]; t.After(s.Time) {
+			return t
+		}
+	}
+	return s.Time
 }
 
 func reconcileExistingSamples(ds *train.RiskDataset, ctx *feedbackContext) {
@@ -661,31 +695,86 @@ func (st *feedbackMergeState) appendEvent(ev telemetry.Event) {
 		st.ds.LossTaintedBans++
 		return
 	}
-	evKey := telemetry.EventKey(ev)
-	st.ds.Samples = append(st.ds.Samples, train.RiskSample{
+	sample := train.RiskSample{
 		Owner:           owner,
 		EntityKey:       entKey,
-		EventKey:        evKey,
+		EventKey:        telemetry.EventKey(ev),
 		TriggerEventKey: trigKey,
 		Kind:            sup.kind,
 		Input:           toInferRiskInput(feats),
 		Label:           sup.label,
 		Weight:          sup.weight,
 		Time:            ev.Time,
-	})
-	if beh != nil {
-		st.behaviors[evKey] = toInferRiskBehavior(*beh)
 	}
-	if sup.isChallenge {
-		st.stats.challenges++
-	}
-	if sup.label >= 0.5 {
-		st.ds.Positives++
-		st.stats.positives++
+	if !st.putSample(sample) {
 		return
 	}
-	st.ds.Negatives++
-	st.stats.negatives++
+	if beh != nil {
+		st.behaviors[sample.EventKey] = toInferRiskBehavior(*beh)
+	}
+}
+
+// putSample adds s. If a ban or other feedback already uses the same decision as its trigger, only
+// the sample that takes precedence stays, so that no trigger counts twice or under both labels.
+func (st *feedbackMergeState) putSample(s train.RiskSample) bool {
+	slot, taken := st.byTrigger[s.TriggerEventKey]
+	if !taken {
+		if s.TriggerEventKey != "" {
+			st.byTrigger[s.TriggerEventKey] = triggerSlot{index: len(st.ds.Samples), latest: s.Time}
+		}
+		st.ds.Samples = append(st.ds.Samples, s)
+		st.count(s, 1)
+		return true
+	}
+	old := st.ds.Samples[slot.index]
+	if !supersedes(s, old, slot.latest) {
+		return false
+	}
+	if s.Label != old.Label || s.Time.After(slot.latest) {
+		slot.latest = s.Time
+		st.byTrigger[s.TriggerEventKey] = slot
+	}
+	st.count(old, -1)
+	delete(st.behaviors, old.EventKey)
+	st.ds.Samples[slot.index] = s
+	st.count(s, 1)
+	return true
+}
+
+// supersedes reports whether feedback sample s replaces old, which came from the same decision.
+// A verdict outranks a challenge outcome. Otherwise the heavier sample stays if the labels agree,
+// and the later verdict wins if they do not. latest is the time of the last verdict for old's label.
+func supersedes(s, old train.RiskSample, latest time.Time) bool {
+	challenge := s.Kind == RiskSampleExternalChallenge
+	if challenge != (old.Kind == RiskSampleExternalChallenge) {
+		return !challenge
+	}
+	if s.Label == old.Label {
+		return s.Weight > old.Weight
+	}
+	return !s.Time.Before(latest)
+}
+
+// count adds n to the counters that s belongs to.
+func (st *feedbackMergeState) count(s train.RiskSample, n int) {
+	external := s.Kind != train.RiskSampleBanTrigger && s.Kind != train.RiskSampleFalsePositiveLift
+	if s.Kind == RiskSampleExternalChallenge {
+		st.stats.challenges += n
+	}
+	if s.Kind == train.RiskSampleFalsePositiveLift {
+		st.ds.FalsePositiveLifts += n
+	}
+	if s.Label >= 0.5 {
+		st.ds.Positives += n
+		if external {
+			st.stats.positives += n
+		}
+		return
+	}
+	st.ds.Negatives += n
+	if external {
+		st.stats.negatives += n
+	}
 }
 
 func resolveFeedbackFeatures(

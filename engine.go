@@ -93,6 +93,12 @@ type Config struct {
 	// ChurnLimit is the 24h fingerprint churn count that triggers SignalFingerprintChurn.
 	// Defaults to 3.
 	ChurnLimit int
+	// PreferBannedRecovery recovers a banned device when several devices on the visitor's network
+	// match its fingerprint and none belongs to its account. If several are banned, the one that
+	// reported last is recovered. By default such a visitor gets a new identity. Visitors who share
+	// a network and a fingerprint with a banned device are then banned more often by mistake.
+	// The Store has to implement BannedRecoveryStore.
+	PreferBannedRecovery bool
 
 	SubjectResolver SubjectResolver
 	SessionResolver SessionResolver
@@ -177,6 +183,7 @@ type Engine struct {
 	busyEgressWindow     time.Duration
 	busyEgressDeviceAge  time.Duration
 	churnLimit           int
+	bannedRecovery       BannedRecoveryStore // nil unless PreferBannedRecovery is set
 
 	subjectResolver       SubjectResolver
 	sessionResolver       SessionResolver
@@ -254,6 +261,13 @@ func NewEngine(cfg Config) (*Engine, error) {
 	churnLimit := cfg.ChurnLimit
 	if churnLimit <= 0 {
 		churnLimit = defaultChurnLimit
+	}
+	var bannedRecovery BannedRecoveryStore
+	if cfg.PreferBannedRecovery {
+		var ok bool
+		if bannedRecovery, ok = cfg.Store.(BannedRecoveryStore); !ok {
+			return nil, errors.New("opentivec: PreferBannedRecovery needs a Store that implements BannedRecoveryStore")
+		}
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -357,6 +371,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 		busyEgressWindow:      busyWindow,
 		busyEgressDeviceAge:   busyAge,
 		churnLimit:            churnLimit,
+		bannedRecovery:        bannedRecovery,
 		subjectResolver:       cfg.SubjectResolver,
 		sessionResolver:       cfg.SessionResolver,
 		tenantResolver:        cfg.TenantResolver,
@@ -1918,7 +1933,14 @@ func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner 
 			network = RecoveryNetwork(ip)
 		}
 	}
-	match, err := e.store.RecoverFingerprint(ctx, owner, features, network, accountDevices, fpMatcher, now)
+	// Several matches stay ambiguous if the account's devices are unknown, since one could be among them.
+	var match RecoverMatch
+	var err error
+	if e.bannedRecovery != nil && linkErr == nil {
+		match, err = e.bannedRecovery.RecoverBannedFingerprint(ctx, r.Host, e.tenant(r), features, network, accountDevices, fpMatcher, now)
+	} else {
+		match, err = e.store.RecoverFingerprint(ctx, owner, features, network, accountDevices, fpMatcher, now)
+	}
 	if err != nil {
 		return RecoverMatch{}, err
 	}
