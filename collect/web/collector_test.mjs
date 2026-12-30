@@ -41,9 +41,9 @@ function mockLocks() {
 
 function createMockEnv(opts = {}) {
   const posts = [];
-  const localMap = new Map(Object.entries(opts.initialLocalStorage || {}));
-  const idbStores = new Map();
-  if (opts.initialIDB) {
+  const localMap = opts.localMap || new Map(Object.entries(opts.initialLocalStorage || {}));
+  const idbStores = opts.idbStores || new Map();
+  if (opts.initialIDB && !opts.idbStores) {
     idbStores.set("k", new Map(Object.entries(opts.initialIDB)));
   }
 
@@ -614,6 +614,64 @@ test("collector.js completes a late IndexedDB write from localStorage", async ()
   assert.equal(env.localMap.get("_otv_k"), "second_token");
   assert.equal(env.idbStores.get("k").get("d"), "second_token");
 });
+
+for (const tokens of [["first_token", "second_token"], ["first_token", ""], ["", "second_token"]]) {
+  test(`collector.js keeps the newer IndexedDB copy without Web Locks when localStorage is not writable: ${JSON.stringify(tokens)}`, async () => {
+    const env = createMockEnv({ initialLocalStorage: { _otv_k: "old_token" }, omitLocks: true });
+    failLocalWrites(env);
+    await runOverlapping(env, tokens, [30, 0]);
+    assert.equal(env.localMap.has("_otv_k"), false);
+    assert.equal(env.idbStores.get("k").get("d") || "", tokens[1]);
+  });
+}
+
+for (const tokens of [["first_token", "second_token"], ["first_token", ""], ["", "second_token"]]) {
+  test(`collector.js keeps the newer IndexedDB copy across tabs without Web Locks when localStorage is not writable: ${JSON.stringify(tokens)}`, async () => {
+    const localMap = new Map([["_otv_k", "old_token"]]);
+    const idbStores = new Map();
+    const env1 = createMockEnv({ localMap, idbStores, omitLocks: true });
+    const env2 = createMockEnv({ localMap, idbStores, omitLocks: true });
+    failLocalWrites(env1);
+    failLocalWrites(env2);
+    const wrapOpen = (env, delay) => {
+      const { indexedDB } = env.sandbox;
+      env.sandbox.indexedDB = {
+        open(...args) {
+          const proxy = {};
+          setTimeout(() => {
+            const req = indexedDB.open(...args);
+            proxy.result = req.result;
+            req.onupgradeneeded = () => proxy.onupgradeneeded();
+            req.onsuccess = () => proxy.onsuccess();
+          }, delay);
+          return proxy;
+        },
+      };
+    };
+    env1.sandbox.fetch = async () => ({ ok: true, json: async () => ({ d: tokens[0] }) });
+    env2.sandbox.fetch = async () => ({ ok: true, json: async () => ({ d: tokens[1] }) });
+    wrapOpen(env1, 30);
+    wrapOpen(env2, 0);
+    await Promise.all([runInEnv(source, env1), runInEnv(source, env2)]);
+    assert.equal(localMap.has("_otv_k"), false);
+    assert.equal(idbStores.get("k").get("d") || "", tokens[1]);
+  });
+}
+
+for (const tokens of [["first_token", "second_token"], ["first_token", ""], ["", "second_token"]]) {
+  test(`collector.js keeps the newer IndexedDB copy after lock timeout when localStorage is not writable: ${JSON.stringify(tokens)}`, async () => {
+    const env = createMockEnv({ initialLocalStorage: { _otv_k: "old_token" } });
+    failLocalWrites(env);
+    env.sandbox.navigator.locks = {
+      request: (_name, { signal }) =>
+        new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+    };
+    env.sandbox.setTimeout = (fn, ms) => setTimeout(fn, ms === 2000 ? 10 : ms);
+    await runOverlapping(env, tokens, [30, 0]);
+    assert.equal(env.localMap.has("_otv_k"), false);
+    assert.equal(env.idbStores.get("k").get("d") || "", tokens[1]);
+  });
+}
 
 test("collector.js reports canvas_noise and env_mismatch abnormal signals", async () => {
   const env = await runCollector(source, {
