@@ -212,7 +212,7 @@ func TestLinkMachinesSameEngineDifferentShellsAndNATIsolation(t *testing.T) {
 		"dm": "dm8", "au": "au-w", "vo": "vo-ms", "lg": "zh", "sq": "sq-w", "wg": "", "sv": "",
 	})
 	pcAEdge := with(pcAChrome, fingerprint.Features{
-		"au": "au-e", "vo": "vo-edge", "lg": "zh", "sq": "sq-e", "mc": "mc-e", "sv": "sv-e",
+		"au": "au-e", "vo": "vo-edge", "lg": "zh", "sq": "sq-e", "mc": "mc-e",
 	})
 	pcAFirefox := with(pcAChrome, fingerprint.Features{
 		"sr": "firefox", "gl": "gl-ff", "gp": "gp-ff", "mc": "mc-ff", "cv": "cv-ff", "au": "au-ff", "vo": "vo-ff", "dm": "", "sv": "",

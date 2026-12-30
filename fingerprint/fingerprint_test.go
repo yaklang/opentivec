@@ -337,18 +337,19 @@ func TestSameMachineBuild(t *testing.T) {
 		"lg": "en_zh", "sq": "33",
 	}
 	// Real-world embedded Chromium shell (e.g. WeChat XWeb on first visit without wg/sv):
-	// dm cap 8 vs 32, different audio stack, cloud voices, languages, and storage quota -> 40/49 = 81.63% < 82%.
+	// dm cap 8 vs 32, different audio stack, cloud voices, Intl/languages (English Chrome vs Chinese WeChat),
+	// and storage quota -> 38/49 < 82%.
 	wechat := dropFeatures(override(chrome, map[string]string{
-		"dm": "dm8", "au": "au_wechat", "vo": "vo_ms", "lg": "zh", "sq": "40",
+		"dm": "dm8", "au": "au_wechat", "vo": "vo_ms", "it": "it_zh", "lg": "zh", "sq": "40",
 	}), "wg", "sv")
 	if Same(chrome, wechat) {
-		t.Fatal("precondition: 40/49 should fall just below SameThreshold")
+		t.Fatal("precondition: Chrome vs WeChat should fall below SameThreshold")
 	}
 	if !SameMachineBuild(chrome, wechat) {
 		t.Fatal("expected SameMachineBuild=true for same-PC Chrome and WeChat Chromium shell")
 	}
 
-	// Another PC on the same NAT with the same screen/OS/tz but different GPU or CPU/fonts must be rejected.
+	// Another PC on the same NAT with the same screen/OS/tz but different GPU, CPU, fonts, or OS version (sv) must be rejected.
 	for _, diff := range []map[string]string{
 		{"gl": "gl_other"},
 		{"hc": "hc8"},
@@ -360,6 +361,7 @@ func TestSameMachineBuild(t *testing.T) {
 		{"tp": "0"},
 		{"pt": "100"},
 		{"wg": "wg_other"},
+		{"sv": "win10_other"},
 	} {
 		if SameMachineBuild(chrome, override(wechat, diff)) {
 			t.Errorf("SameMachineBuild must reject contradiction %v", diff)
