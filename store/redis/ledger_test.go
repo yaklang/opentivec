@@ -1386,6 +1386,7 @@ func TestLegacyQuotaCompatibility(t *testing.T) {
 	ctx := t.Context()
 	s, mr := newTestStore(t, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
 	base := time.Unix(1800000000, 0).UTC()
+	mr.SetTime(base)
 	host, tenant := "app.example.com", "acme"
 	owner := opentivec.Owner(host, tenant)
 	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-legacy-quota"}
@@ -1494,6 +1495,7 @@ func TestLegacyQuotaSubsecondExpiryNotExtended(t *testing.T) {
 	ctx := t.Context()
 	s, mr := newTestStore(t, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
 	base := time.Unix(1800000000, 0).UTC()
+	mr.SetTime(base)
 	host, tenant := "app.example.com", "acme"
 	owner := opentivec.Owner(host, tenant)
 
@@ -1669,6 +1671,7 @@ func TestLegacyQuotaReadDuringConcurrentMigration(t *testing.T) {
 	ctx := t.Context()
 	mr := miniredis.RunT(t)
 	base := time.Unix(1800000000, 0).UTC()
+	mr.SetTime(base)
 	host, tenant := "app.example.com", "acme"
 	owner := opentivec.Owner(host, tenant)
 	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-legacy-race"}
@@ -1870,6 +1873,7 @@ func TestRepeatedRejectedQuotaWritesPreserveSubsecondExpiry(t *testing.T) {
 	ctx := t.Context()
 	s, mr := newTestStore(t, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
 	base := time.Unix(1800000000, 0).UTC()
+	mr.SetTime(base)
 	host, tenant := "app.example.com", "acme"
 	owner := opentivec.Owner(host, tenant)
 	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-repeat-reject"}
@@ -2017,6 +2021,7 @@ func TestQuota24hPreservesSetTypeForMixedAndRollback(t *testing.T) {
 	s := redis.New(client, redis.WithPrefix("dd:"), redis.WithClusterHashTags(true))
 
 	base := time.Unix(1800000000, 0).UTC()
+	mr.SetTime(base)
 	host, tenant := "app.example.com", "acme"
 	owner := opentivec.Owner(host, tenant)
 	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-mixed-q24"}
@@ -2108,7 +2113,7 @@ func TestQuota24hPreservesSetTypeForMixedAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SMembers q24 at +11h: %v", err)
 	}
-	if slices.ContainsFunc(members, func(m string) bool { return strings.HasSuffix(m, "legacyA") }) {
+	if slices.ContainsFunc(members, func(m string) bool { return m == "legacyA" }) {
 		t.Fatalf("expired legacyA still in q24 SET after prune: %v", members)
 	}
 	if len(members) != 4 {
@@ -2224,6 +2229,7 @@ func newQuotaFixture(t *testing.T, capacity int, opts ...redis.Option) *quotaFix
 		params: ledger.DefaultPolicyParams(),
 	}
 	f.params.MaxQuotaMembers = capacity
+	mr.SetTime(start)
 	return f
 }
 
@@ -2231,21 +2237,25 @@ func (f *quotaFixture) at(d time.Duration) {
 	f.t.Helper()
 	next := f.start.Add(d)
 	f.mr.FastForward(next.Sub(f.now))
+	f.mr.SetTime(next)
 	f.now = next
 }
 
 func (f *quotaFixture) q24() string { return f.s.QuotaKey24h(f.owner, f.dev.Kind, f.dev.Digest) }
 func (f *quotaFixture) q10() string { return f.s.QuotaKey10m(f.owner, f.dev.Kind, f.dev.Digest) }
 
+// olderQuotaLua is what instances without per-member expiry run for one member.
+const olderQuotaLua = `
+if redis.call('SCARD', KEYS[1]) < tonumber(ARGV[2]) then redis.call('SADD', KEYS[1], ARGV[1]) end
+redis.call('EXPIRE', KEYS[1], 86400)
+if redis.call('HLEN', KEYS[2]) < tonumber(ARGV[2]) then redis.call('HSETNX', KEYS[2], 's|' .. ARGV[1], '1') end
+redis.call('EXPIRE', KEYS[2], 600)
+return 1`
+
 func (f *quotaFixture) oldWrite(member string) {
 	f.t.Helper()
-	ctx := f.t.Context()
-	pipe := f.client.TxPipeline()
-	pipe.SAdd(ctx, f.q24(), member)
-	pipe.Expire(ctx, f.q24(), 24*time.Hour)
-	pipe.HSetNX(ctx, f.q10(), "s|"+member, "1")
-	pipe.Expire(ctx, f.q10(), 10*time.Minute)
-	if _, err := pipe.Exec(ctx); err != nil {
+	err := f.client.Eval(f.t.Context(), olderQuotaLua, []string{f.q24(), f.q10()}, member, f.params.MaxQuotaMembers).Err()
+	if err != nil {
 		f.t.Fatalf("old instance write %s: %v", member, err)
 	}
 }
@@ -2289,17 +2299,12 @@ func (f *quotaFixture) wantShapes(want int) {
 	}
 }
 
-// wantMembers checks the stored shapes, ignoring their timestamps.
+// wantMembers checks the raw set, which is also what older instances see.
 func (f *quotaFixture) wantMembers(want ...string) {
 	f.t.Helper()
 	got, err := f.client.SMembers(f.t.Context(), f.q24()).Result()
 	if err != nil {
 		f.t.Fatal(err)
-	}
-	for i, m := range got {
-		if _, name, ok := strings.Cut(m, ","); ok {
-			got[i] = name
-		}
 	}
 	slices.Sort(got)
 	if !slices.Equal(got, want) {
@@ -2307,102 +2312,144 @@ func (f *quotaFixture) wantMembers(want ...string) {
 	}
 }
 
-func TestQuota24hMixedVersionsKeepMemberExpiry(t *testing.T) {
-	t.Run("older write extends the set past a timestamped member", func(t *testing.T) {
-		f := newQuotaFixture(t, 2, redis.WithClusterHashTags(true))
+func TestQuota24hMixedVersions(t *testing.T) {
+	fixture := func(t *testing.T, capacity int) *quotaFixture {
+		return newQuotaFixture(t, capacity, redis.WithClusterHashTags(true))
+	}
+	t.Run("a member takes one slot whichever version wrote it", func(t *testing.T) {
+		f := fixture(t, 2)
 		f.write("a")
-		f.at(12 * time.Hour)
-		f.oldWrite("b")
-		f.at(24*time.Hour - time.Millisecond)
-		f.wantShapes(2)
-		// a expires on time, and stays expired for as long as b keeps the set alive.
-		for _, d := range []time.Duration{24 * time.Hour, 25 * time.Hour, 36*time.Hour - time.Millisecond} {
-			f.at(d)
-			f.wantShapes(1)
-		}
-		f.write("c")
-		f.wantMembers("b", "c")
-		f.at(36 * time.Hour)
-		f.wantShapes(1)
-	})
-	t.Run("older write refreshes the only member", func(t *testing.T) {
-		f := newQuotaFixture(t, 2, redis.WithClusterHashTags(true))
-		f.write("a")
-		f.at(12 * time.Hour)
 		f.oldWrite("a")
-		f.at(25 * time.Hour)
-		f.wantShapes(1)
-		f.write("b")
+		f.wantMembers("a")
+		f.oldWrite("b")
 		f.wantMembers("a", "b")
-		f.at(36 * time.Hour)
-		f.wantShapes(1)
-	})
-	t.Run("older write recreates an expired set", func(t *testing.T) {
-		f := newQuotaFixture(t, 3, redis.WithClusterHashTags(true))
-		f.write("a")
-		f.write("b")
-		f.at(30 * time.Hour)
-		f.wantShapes(0)
-		f.oldWrite("a")
-		f.oldWrite("b")
 		f.wantShapes(2)
-		f.write("c")
-		f.wantMembers("a", "b", "c")
+		f.write("b")
+		f.write("a")
+		f.wantMembers("a", "b")
 	})
-	t.Run("older write refreshes one of several members", func(t *testing.T) {
-		for _, refreshed := range []string{"a", "b"} {
-			f := newQuotaFixture(t, 3, redis.WithClusterHashTags(true))
+	t.Run("an older write keeps every member for one window", func(t *testing.T) {
+		for _, refreshed := range []string{"a", "b", "c"} {
+			f := fixture(t, 4)
 			f.write("a")
 			f.at(6 * time.Hour)
 			f.write("b")
 			f.at(12 * time.Hour)
 			f.oldWrite(refreshed)
-			f.wantShapes(2)
-			f.at(25 * time.Hour)
-			if refreshed == "b" {
-				f.wantShapes(1)
-				f.write("c")
-				f.wantMembers("b", "c")
-				continue
+			want := 2
+			if refreshed == "c" {
+				want = 3
 			}
-			f.wantShapes(2)
-			f.write("c")
-			f.wantMembers("a", "b", "c")
-			f.at(31 * time.Hour)
-			f.write("a")
-			f.wantMembers("a", "c")
+			f.at(25 * time.Hour)
+			f.wantShapes(want)
+			f.write("d")
+			f.wantShapes(want + 1)
+			f.at(36*time.Hour - time.Millisecond)
+			f.wantShapes(want + 1)
+			f.at(36 * time.Hour)
+			f.wantShapes(1)
+			f.write("e")
+			f.wantMembers("d", "e")
 		}
 	})
-	t.Run("older writes add and refresh members", func(t *testing.T) {
-		f := newQuotaFixture(t, 4, redis.WithClusterHashTags(true))
+	t.Run("members expire on their own once older writes stop", func(t *testing.T) {
+		f := fixture(t, 3)
+		f.write("a")
+		f.at(time.Hour)
+		f.oldWrite("b")
+		f.at(2 * time.Hour)
+		f.write("a")
+		f.at(25 * time.Hour)
+		f.wantShapes(1)
+		f.write("c")
+		f.wantMembers("a", "c")
+		f.at(26 * time.Hour)
+		f.wantShapes(1)
+	})
+	t.Run("an older write recreates an expired set", func(t *testing.T) {
+		f := fixture(t, 3)
 		f.write("a")
 		f.write("b")
-		f.at(12 * time.Hour)
-		f.oldWrite("c")
+		f.at(30 * time.Hour)
+		f.wantShapes(0)
 		f.oldWrite("a")
-		f.at(25 * time.Hour)
-		f.wantShapes(2)
-		f.write("d")
-		f.wantMembers("a", "c", "d")
+		f.wantShapes(1)
+		f.write("c")
+		f.wantMembers("a", "c")
 	})
+	t.Run("a lost index keeps the members", func(t *testing.T) {
+		f := fixture(t, 3)
+		f.write("a")
+		f.write("b")
+		for _, key := range f.mr.Keys() {
+			if strings.Contains(key, "q24t") {
+				f.mr.Del(key)
+			}
+		}
+		f.wantShapes(2)
+		f.write("c")
+		f.wantMembers("a", "b", "c")
+	})
+}
+
+// late runs commit as a request made at the current time that reaches Redis after delay.
+func (f *quotaFixture) late(delay time.Duration, commit func(*quotaFixture)) {
+	f.t.Helper()
+	request := *f
+	f.at(f.now.Sub(f.start) + delay)
+	commit(&request)
 }
 
 func TestQuota24hDelayedCommitKeepsRequestTime(t *testing.T) {
 	f := newQuotaFixture(t, 2, redis.WithClusterHashTags(true))
-	f.mr.FastForward(500 * time.Millisecond) // the first commit reaches Redis late
-	requested := f.now
-	f.now = f.now.Add(500 * time.Millisecond)
-	delayed := *f
-	delayed.now = requested
-	delayed.write("a")
+	f.late(500*time.Millisecond, func(r *quotaFixture) { r.write("a") })
 	f.at(12 * time.Hour)
 	f.write("b")
 	f.at(24*time.Hour - time.Millisecond)
 	f.wantShapes(2)
-	f.at(24*time.Hour + 200*time.Millisecond)
+	f.at(24 * time.Hour)
 	f.wantShapes(1)
 	f.write("c")
 	f.wantMembers("b", "c")
+}
+
+func TestLegacyQuotaDelayedMigrationKeepsExpiry(t *testing.T) {
+	f := newQuotaFixture(t, 2, redis.WithClusterHashTags(true))
+	f.oldWrite("a")
+	f.mr.SetTTL(f.q24(), 1500*time.Millisecond)
+	f.mr.SetTTL(f.q10(), 1500*time.Millisecond)
+	f.late(500*time.Millisecond, func(r *quotaFixture) { r.write("b") })
+	for _, step := range []struct {
+		at   time.Duration
+		want int
+	}{{1200 * time.Millisecond, 2}, {1499 * time.Millisecond, 2}, {1500 * time.Millisecond, 1}} {
+		f.at(step.at)
+		snap := f.read(f.s)
+		if snap.Shapes24h != step.want || len(snap.ScopedValues10m["s"]) != step.want {
+			t.Fatalf("quotas at +%v = %+v, want %d active in both windows", step.at, snap, step.want)
+		}
+	}
+}
+
+func TestLegacyQuotaMigrationWithRequestClockAhead(t *testing.T) {
+	f := newQuotaFixture(t, 2, redis.WithClusterHashTags(true))
+	f.oldWrite("a")
+	f.now = f.now.Add(time.Hour) // the instance's clock runs an hour fast
+	f.write("b")
+	f.mr.FastForward(23*time.Hour + 30*time.Minute)
+	f.now = f.now.Add(23*time.Hour + 30*time.Minute)
+	f.wantShapes(2)
+}
+
+func TestQuota24hIndexSharesSlot(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		f := newQuotaFixture(t, 2, redis.WithClusterHashTags(tagged))
+		f.write("a")
+		keys := slices.DeleteFunc(f.mr.Keys(), func(k string) bool { return !strings.Contains(k, "q24") })
+		if len(keys) != 2 || redisHashSlot(keys[0]) != redisHashSlot(keys[1]) {
+			t.Fatalf("tagged=%v: q24 keys %v, want two in one slot", tagged, keys)
+		}
+	}
 }
 
 func TestLegacyQuotaMigrationKeepsMillisecondExpiry(t *testing.T) {

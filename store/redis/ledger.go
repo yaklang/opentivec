@@ -21,13 +21,19 @@ import (
 //go:embed ledger_commit.lua
 var ledgerCommitLua string
 
+//go:embed ledger_q24.lua
+var ledgerQ24Lua string
+
 //go:embed isolated_ban.lua
 var isolatedBanLua string
 
 var (
-	ledgerCommitScript = goredis.NewScript(ledgerCommitLua)
+	ledgerCommitScript = goredis.NewScript(ledgerQ24Lua + ledgerCommitLua)
 	isolatedBanScript  = goredis.NewScript(isolatedBanLua)
 )
+
+// The set and its index must be read atomically.
+var countQ24Lua = ledgerQ24Lua + "return inspectQ24(KEYS[1], KEYS[2], tonumber(ARGV[1])).count"
 
 const (
 	defaultIsolatedBanSource = "entity_scoring"
@@ -60,9 +66,19 @@ func (s *Store) ProfileKey(owner, kind, digest string) string {
 }
 
 // QuotaKey24h returns the Redis key for an entity's 24-hour distinct shape set.
-// Members are stored as "<unix ms>,<shape>"; ones written by older versions hold the shape alone.
 func (s *Store) QuotaKey24h(owner, kind, digest string) string {
 	return s.prefix + "entity:q24:" + s.tag(owner) + ":" + kind + ":" + digest
+}
+
+// quotaKey24hIndex returns the key of the hash holding when each member of
+// QuotaKey24h was last seen. Both keys always share a cluster hash slot.
+func (s *Store) quotaKey24hIndex(owner, kind, digest string) string {
+	key := s.QuotaKey24h(owner, kind, digest)
+	index := s.prefix + "entity:q24t:" + s.tag(owner) + ":" + kind + ":" + digest
+	if redisHashSlot(index) != redisHashSlot(key) {
+		index = s.prefix + "entity:q24t:{" + key + "}"
+	}
+	return index
 }
 
 // QuotaKey10m returns the Redis key for an entity's 10-minute scoped value hash.
@@ -233,7 +249,7 @@ func validateCommitInputs(req LedgerCommitRequest) error {
 }
 
 func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cfg ledger.PolicyParams) ([]string, []any) {
-	keys := make([]string, 0, len(req.PreCheckKeys)+len(req.Targets)*5)
+	keys := make([]string, 0, len(req.PreCheckKeys)+len(req.Targets)*6)
 	args := make([]any, 0, 37+len(req.PreCheckKeys)*3+len(req.Targets)*14)
 
 	args = append(args, len(req.PreCheckKeys))
@@ -287,6 +303,7 @@ func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cf
 			s.QuotaKey10m(req.Owner, t.ID.Kind, t.ID.Digest),
 			s.SlowLedgerKey(req.Owner, t.ID.Kind, t.ID.Digest),
 			holdKey,
+			s.quotaKey24hIndex(req.Owner, t.ID.Kind, t.ID.Digest),
 		)
 		args = append(args, buildTargetCommitArgs(t, now)...)
 	}
@@ -728,7 +745,7 @@ type LedgerPipelineResult struct {
 }
 
 type pipelineQuotaCmds struct {
-	q24    *goredis.StringSliceCmd
+	q24    *goredis.Cmd
 	q10    *goredis.MapStringStringCmd
 	slow24 *goredis.IntCmd
 	slow7d *goredis.IntCmd
@@ -853,11 +870,13 @@ func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner,
 		nowSec := now.Unix()
 		min24 := strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.ShapeQuota24hTTL), 10)
 		min7d := strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.SlowLedger7dTTL), 10)
+		q24Cutoff := quotaCutoffMs(now, cfg.ShapeQuota24hTTL)
 		c.quotas = make(map[string]pipelineQuotaCmds, len(targets))
 		for _, t := range targets {
+			q24Keys := []string{s.QuotaKey24h(owner, t.Kind, t.Digest), s.quotaKey24hIndex(owner, t.Kind, t.Digest)}
 			qsKey := s.SlowLedgerKey(owner, t.Kind, t.Digest)
 			c.quotas[t.Kind+":"+t.Digest] = pipelineQuotaCmds{
-				q24:    pipe.SMembers(ctx, s.QuotaKey24h(owner, t.Kind, t.Digest)),
+				q24:    pipe.Eval(ctx, countQ24Lua, q24Keys, q24Cutoff),
 				q10:    pipe.HGetAll(ctx, s.QuotaKey10m(owner, t.Kind, t.Digest)),
 				slow24: pipe.ZCount(ctx, qsKey, min24, "+inf"),
 				slow7d: pipe.ZCount(ctx, qsKey, min7d, "+inf"),
@@ -1027,11 +1046,13 @@ func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuo
 	if len(cmds) == 0 {
 		return true
 	}
-	q24Cutoff := quotaCutoffMs(now, cfg.ShapeQuota24hTTL)
 	q10Cutoff := quotaCutoffMs(now, cfg.ScopedValueQuota10mTTL)
 	quotas := make(map[string]ledger.QuotaSnapshot, len(cmds))
 	for k, grp := range cmds {
-		q24 := countActiveQ24(grp.q24.Val(), q24Cutoff)
+		q24, err := grp.q24.Int()
+		if err != nil {
+			return false
+		}
 		q10Active, ok := filterScopedValues10m(grp.q10.Val(), q10Cutoff)
 		if !ok {
 			return false
@@ -1058,24 +1079,6 @@ func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuo
 // quotaCutoffMs returns the millisecond timestamp at or before which quota members have expired.
 func quotaCutoffMs(now time.Time, window time.Duration) int64 {
 	return now.UnixMilli() - ledger.CeilSeconds(window)*1000
-}
-
-// countActiveQ24 counts distinct unexpired shapes. Keep in sync with inspectQ24 in ledger_commit.lua.
-func countActiveQ24(members []string, cutoff int64) int {
-	active := make(map[string]struct{}, len(members))
-	for _, m := range members {
-		name := m
-		if stamp, rest, ok := strings.Cut(m, ","); ok {
-			if ts, err := strconv.ParseInt(stamp, 10, 64); err == nil {
-				if ts <= cutoff {
-					continue
-				}
-				name = rest
-			}
-		}
-		active[name] = struct{}{}
-	}
-	return len(active)
 }
 
 func validProbationEntry(raw string) bool {
