@@ -1320,9 +1320,9 @@ func kindRank(kind string) int {
 	case opentivec.KindSession:
 		return 2
 	case opentivec.KindIP:
-		return 3
-	default:
 		return 4
+	default:
+		return 3 // Custom strong identifiers follow sessions and precede IP.
 	}
 }
 

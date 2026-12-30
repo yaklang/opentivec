@@ -295,3 +295,33 @@ func TestBusyEgressIgnoresIneligibleBlockedDevices(t *testing.T) {
 		}
 	}
 }
+
+func TestBusyEgressKeepsCustomIdentifierMatch(t *testing.T) {
+	now := time.Now()
+	st := memory.New()
+	markBusyEgress(t, st, now)
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "hardening-secret",
+		Store:  st,
+		Now:    func() time.Time { return now },
+		IdentifierExtractors: []opentivec.IdentifierExtractor{
+			func(*http.Request) []opentivec.Identifier {
+				return []opentivec.Identifier{{Kind: "api_key", Digest: "key1"}}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.BanVisitor(t.Context(), hardeningRequest("", nil), "test", "abuse", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	cookie := issuedDeviceCookie(t, opentivec.NewDeviceID(), now.Add(-2*time.Hour))
+	dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", cookie))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dec.BusyEgress || dec.Allowed || len(dec.Hits) != 1 || dec.Hits[0].MatchedKind != "api_key" {
+		t.Errorf("busy=%t allowed=%t hits=%+v, want a custom identifier match", dec.BusyEgress, dec.Allowed, dec.Hits)
+	}
+}
