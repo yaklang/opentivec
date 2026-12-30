@@ -96,12 +96,31 @@ type dimension struct {
 	Value   float32 `json:"value"`
 }
 
+type similarityDetail struct {
+	Equal       int      `json:"equal"`
+	Common      int      `json:"common"`
+	WeightEqual int      `json:"weightEqual"`
+	WeightTotal int      `json:"weightTotal"`
+	Tiers       [][2]int `json:"tiers"`
+}
+
+type similarity struct {
+	Target       string            `json:"target"`
+	Label        string            `json:"label"`
+	Score        *float64          `json:"score,omitempty"`
+	Threshold    float64           `json:"threshold"`
+	MeetsScore   bool              `json:"meetsScore,omitempty"`
+	Detail       *similarityDetail `json:"detail,omitempty"`
+	HardwareCore bool              `json:"hardwareCore,omitempty"`
+}
+
 type report struct {
 	Headline   string      `json:"headline"`
 	Conclusion string      `json:"conclusion"`
 	Dossier    []entry     `json:"dossier"`
 	Identity   []block     `json:"identity"`
 	Compared   string      `json:"compared"` // the earlier visit behind feature.Previous
+	Similarity *similarity `json:"similarity,omitempty"`
 	Sections   []section   `json:"sections"`
 	Features   []feature   `json:"features"`
 	Scores     []score     `json:"scores"`
@@ -139,7 +158,8 @@ var classifier = vec.NewTypeClassifier()
 func buildReport(v visit, all []visit) report {
 	past := all[:max(0, slices.IndexFunc(all, func(x visit) bool { return x.id == v.id }))]
 	seen, last := sameDevice(v, past)
-	best := closest(v, past)
+	nearest := closest(v, past)
+	best := nearest
 	mismatch := tcpMismatch(v)
 
 	if best != nil && !best.alike {
@@ -161,12 +181,13 @@ func buildReport(v visit, all []visit) report {
 	dossierEntries, linked := dossierWithLinkedCount(v, all)
 
 	r := report{
-		Headline: headline(v, seen, linked, best),
-		Dossier:  dossierEntries,
-		Identity: identityBlocks(v),
-		Sections: []section{connectionSection(v, mismatch), browserSection(v), behaviorSection(v), verdictSection(v, prediction)},
-		Features: features(v, compared),
-		Findings: findings(v, mismatch),
+		Headline:   headline(v, seen, linked, best),
+		Dossier:    dossierEntries,
+		Identity:   identityBlocks(v),
+		Similarity: buildSimilarity(v, past, last, best),
+		Sections:   []section{connectionSection(v, mismatch), browserSection(v), behaviorSection(v), verdictSection(v, prediction)},
+		Features:   features(v, compared),
+		Findings:   findings(v, mismatch),
 	}
 	if compared != nil && len(compared.features) > 0 {
 		r.Compared = "指纹很像的一位旧访客"
@@ -459,6 +480,21 @@ func prompt(v visit, r report) string {
 	for _, e := range r.Dossier {
 		line("["+e.Level+"] "+e.Title, e.Text)
 	}
+	if s := r.Similarity; s != nil {
+		thr := int(math.Round(s.Threshold * 100))
+		switch {
+		case s.Target == "machine":
+			line("指纹相似度", s.Label+"（跨浏览器静态指纹差异大，靠 UDP 出口与系统环境关联）")
+		case s.Score == nil || s.Detail == nil:
+			line("指纹相似度", fmt.Sprintf("%s（未达到 %d%% 关联阈值或核心硬件一致条件）", s.Label, thr))
+		default:
+			d := s.Detail
+			pct := displaySimPct(*s.Score, s.Threshold, s.MeetsScore)
+			line("指纹相似度", fmt.Sprintf("%s %d%%（%d/%d 项相同，权重 %d/%d，硬件 %d/%d · 渲染 %d/%d · 设置 %d/%d）",
+				s.Label, pct, d.Equal, d.Common, d.WeightEqual, d.WeightTotal,
+				d.Tiers[0][0], d.Tiers[0][1], d.Tiers[1][0], d.Tiers[1][1], d.Tiers[2][0], d.Tiers[2][1]))
+		}
+	}
 	b.WriteString("\n## 规则发现\n")
 	for _, f := range r.Findings {
 		line("["+f.Level+"] "+f.Title, strings.TrimSpace(f.Code+" "+f.Detail))
@@ -484,6 +520,117 @@ func sameDevice(v visit, past []visit) (int, *visit) {
 		}
 	}
 	return count, last
+}
+
+func displaySimPct(score, threshold float64, meets bool) int {
+	pct := int(math.Round(score * 100))
+	thr := int(math.Round(threshold * 100))
+	if !meets && pct >= thr {
+		return int(math.Floor(score * 100))
+	}
+	return pct
+}
+
+// buildSimilarity summarizes the weighted fingerprint score for the UI.
+// Priority matches `compared` (self -> alike) so the sidebar card, small fingerprint, and
+// feature table always describe the same visit. Cross-browser machine peers (when no alike
+// visit exists) and unlinked visitors receive no numeric score at all, eliminating feature-
+// probing side channels against other credentials' fingerprints.
+func buildSimilarity(v visit, past []visit, last *visit, best *match) *similarity {
+	if len(v.features) == 0 {
+		return nil
+	}
+	if last != nil && len(last.features) > 0 {
+		if s := detailedSimilarity("self", "与上次的你", v.features, last.features); s != nil {
+			return s
+		}
+		return &similarity{Target: "none", Label: "暂无法比对", Threshold: fingerprint.SameThreshold}
+	}
+	if best != nil && len(best.visit.features) > 0 {
+		if s := detailedSimilarity("alike", "与相近旧访客", v.features, best.visit.features); s != nil {
+			return s
+		}
+	}
+	if peer := linkedMachinePeer(v, past); peer != nil {
+		return &similarity{
+			Target:    "machine",
+			Label:     "与同机关联来访",
+			Threshold: fingerprint.SameThreshold,
+		}
+	}
+	return &similarity{
+		Target:    "none",
+		Label:     "未命中历史记录",
+		Threshold: fingerprint.SameThreshold,
+	}
+}
+
+func detailedSimilarity(target, label string, a, b fingerprint.Features) *similarity {
+	var equal, common, wEqual, wTotal int
+	tiers := make([][2]int, 3)
+	for code, da := range a {
+		db := b[code]
+		if da == "" || db == "" {
+			continue
+		}
+		w := fingerprint.Weights[code]
+		if w <= 0 {
+			continue
+		}
+		tierIdx := 3 - w
+		if tierIdx < 0 || tierIdx > 2 {
+			continue
+		}
+		common++
+		wTotal += w
+		tiers[tierIdx][1]++
+		if da == db {
+			equal++
+			wEqual += w
+			tiers[tierIdx][0]++
+		}
+	}
+	if wTotal == 0 {
+		return nil
+	}
+	share := float64(wEqual) / float64(wTotal)
+	return &similarity{
+		Target:     target,
+		Label:      label,
+		Score:      &share,
+		Threshold:  fingerprint.SameThreshold,
+		MeetsScore: share >= fingerprint.SameThreshold,
+		Detail: &similarityDetail{
+			Equal:       equal,
+			Common:      common,
+			WeightEqual: wEqual,
+			WeightTotal: wTotal,
+			Tiers:       tiers,
+		},
+		HardwareCore: fingerprint.SameHardware(a, b),
+	}
+}
+
+func linkedMachinePeer(v visit, past []visit) *visit {
+	var best *visit
+	bestRank := 99
+	for _, p := range slices.Backward(past) {
+		if len(p.features) == 0 || p.sameCredential(v) {
+			continue
+		}
+		if (slices.Contains(v.peers, p.device) || slices.Contains(p.peers, v.device)) && shareExit(v, p) {
+			rank, _ := machineMatchBasis(v, p)
+			if best == nil || rank < bestRank {
+				hit := p
+				best = &hit
+				bestRank = rank
+				if bestRank == 0 {
+					return best
+				}
+			}
+		}
+	}
+	return best
 }
 
 func closest(v visit, past []visit) *match {

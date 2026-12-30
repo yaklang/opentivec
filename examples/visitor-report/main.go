@@ -75,6 +75,7 @@ type visit struct {
 	signals     []string
 	details     []string // what the browser added to each signal
 	stun        []string // public addresses that the STUN server saw
+	fingered    bool     // features locked after the first finger report for this visit
 	stunIssued  bool     // at most one STUN challenge per visit
 	decision    opentivec.Decision
 	probe       probe
@@ -474,7 +475,11 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	v.credential = claims.TokenID
-	v.device, v.issued, v.source, v.churn, v.features, v.sent = claims.DeviceID, claims.IssuedAt, source, churn, rep.Features, sentDigests(rep.RawFeatures)
+	v.device, v.issued, v.source, v.churn = claims.DeviceID, claims.IssuedAt, source, churn
+	if !v.fingered {
+		v.fingered = true
+		v.features, v.sent = rep.Features, sentDigests(rep.RawFeatures)
+	}
 	issueSTUN := s.stun != nil && !v.stunIssued
 	if issueSTUN {
 		v.stunIssued = true

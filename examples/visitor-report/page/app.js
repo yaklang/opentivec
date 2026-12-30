@@ -183,19 +183,70 @@
   const earlierDigest = (f) => (!f.previous.hidden ? f.previous.digest : f.state === "same" ? f.digest : "");
   const isSomebodyElse = (features) => features.some((f) => f.previous.hidden);
 
+  function simPct(sim) {
+    const thr = Math.round((sim.threshold || 0.82) * 100);
+    const pct = Math.round(sim.score * 100);
+    if (!sim.meetsScore && pct >= thr) return Math.floor(sim.score * 100);
+    return pct;
+  }
+
+  function renderSimilarity(sim) {
+    const thr = Math.round((sim.threshold || 0.82) * 100);
+    const hasScore = typeof sim.score === "number" && sim.detail;
+    if (sim.target === "machine" && !hasScore) {
+      const head = el("div", "sim-head", el("span", "", sim.label), el("span", "note", "环境关联"));
+      return el("div", "sim-box", head, el("div", "soft", "跨浏览器静态指纹差异大，本次靠 UDP 出口与系统环境关联"));
+    }
+    const pct = hasScore ? simPct(sim) : 0;
+    const strong = hasScore && (sim.meetsScore || sim.hardwareCore || sim.target === "self");
+    const fill = el("div", strong ? "sim-fill on" : "sim-fill");
+    fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    const mark = el("i", "sim-mark");
+    mark.style.left = `${thr}%`;
+    mark.title = `关联阈值 ${thr}%`;
+    const bar = el("div", "sim-bar", fill, mark);
+    const head = el("div", "sim-head", el("span", "", sim.label), el("b", "mono", hasScore ? `${pct}%` : "—"));
+    const body = el("div", "sim-box", head, bar);
+    if (!hasScore) {
+      body.append(el("div", "soft", `未达到 ${thr}% 加权阈值或核心硬件一致条件，按独立设备处理`));
+    } else {
+      const d = sim.detail;
+      body.append(el("div", "soft", `${d.equal}/${d.common} 项相同 · 权重 ${d.weightEqual}/${d.weightTotal}`));
+      if (d.tiers?.length === 3) {
+        const [[hEq, hAll], [mEq, mAll], [lEq, lAll]] = d.tiers;
+        body.append(el("div", "soft sim-tiers", `硬件 ${hEq}/${hAll} · 渲染 ${mEq}/${mAll} · 设置 ${lEq}/${lAll}`));
+      }
+      if (sim.hardwareCore && !sim.meetsScore) {
+        body.append(el("div", "note", "核心硬件与音频一致"));
+      }
+    }
+    return body;
+  }
+
   function renderPrint(report) {
     const print = drawPrint(report.features, (f) => f.digest, $("print").firstChild ? "" : "fresh");
     const byCode = Object.fromEntries(report.features.map((f) => [f.code, f]));
     print.onpointerover = (e) => focusRidge(byCode[e.target.dataset?.code]);
     print.onpointerleave = () => focusRidge();
     $("print").replaceChildren(print);
-    $("previous").hidden = !report.compared;
+    const sim = report.similarity;
+    const prev = $("previous");
+    prev.hidden = !report.compared && !sim;
+    prev.classList.toggle("solo", !report.compared);
+    if (!report.compared && !sim) return;
+    const children = [];
     if (report.compared) {
-      const same = report.features.filter((f) => f.state === "same").length;
-      $("previous").replaceChildren(
-        drawPrint(report.features.map((f) => ({ ...f, digest: earlierDigest(f), state: "" })), (f) => f.digest, "small"),
-        el("div", "", el("div", "", `${isSomebodyElse(report.features) ? "旧访客的" : "上次留下的"}，${same} 圈相同`), el("div", "soft", report.compared)));
+      children.push(drawPrint(report.features.map((f) => ({ ...f, digest: earlierDigest(f), state: "" })), (f) => f.digest, "small"));
     }
+    if (sim) {
+      const box = renderSimilarity(sim);
+      if (sim.target === "self" && report.compared) box.append(el("div", "soft", report.compared));
+      children.push(box);
+    } else if (report.compared) {
+      const same = report.features.filter((f) => f.state === "same").length;
+      children.push(el("div", "", el("div", "", `${isSomebodyElse(report.features) ? "旧访客的" : "上次留下的"}，${same} 圈相同`), el("div", "soft", report.compared)));
+    }
+    prev.replaceChildren(...children);
   }
 
   function renderWave(samples) {
@@ -230,14 +281,16 @@
     return out;
   }
 
-  function renderFeatures(features) {
+  function renderFeatures(features, sim) {
     const present = features.filter((f) => f.digest).length;
     const changed = features.filter((f) => f.state === "changed").length;
     const compared = features.some((f) => f.state);
+    const aligned = compared && sim && (sim.target === "self" || sim.target === "alike") && typeof sim.score === "number" && sim.detail;
+    const simNote = aligned ? `，加权相似度 ${simPct(sim)}%（权重 ${sim.detail.weightEqual}/${sim.detail.weightTotal}）` : "";
     const groups = [[3, "最可靠"], [2, "较可靠"], [1, "容易变"]];
     return el("section", "",
       el("h2", "", "26 项特征"),
-      el("p", "soft", `读到 ${present} 项${compared ? `，和${isSomebodyElse(features) ? "那位旧访客" : "上次"}比${changed ? `有 ${changed} 项不同` : "没有不同"}` : ""}。左边是名字，中间是浏览器给的原始值，右边是用来比对的摘要。`),
+      el("p", "soft", `读到 ${present} 项${compared ? `，和${isSomebodyElse(features) ? "那位旧访客" : "上次"}比${changed ? `有 ${changed} 项不同` : "没有不同"}` : ""}${simNote}。左边是名字，中间是浏览器给的原始值，右边是用来比对的摘要。`),
       ...groups.flatMap(([weight, name]) => [
         el("h3", "", `${name}（权重 ${weight}）`),
         ...features.filter((f) => f.weight === weight).map((f) => {
@@ -333,9 +386,9 @@
     $("identity").replaceChildren(...report.identity.map(renderBlock));
     drawDossier(report.dossier);
     draw(1, report.findings, () => renderFindings(report.findings));
-    draw(2, report.features, () => {
+    draw(2, [report.features, report.similarity, report.compared], () => {
       renderPrint(report);
-      return renderFeatures(report.features);
+      return renderFeatures(report.features, report.similarity);
     });
     const extras = {
       2: () => (stopped && !path && !dotPath ? [] : [track]),
