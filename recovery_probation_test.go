@@ -474,6 +474,8 @@ func TestAdvisoryRiskScorerAndLiftTelemetrySemantics(t *testing.T) {
 	}
 }
 
+// Probation reports refresh the network observation index while preserving the
+// confirmed baseline, so the device remains recoverable on the same network.
 func TestProbationReportKeepsDeviceRecoverableAfterInitialNetworkTTL(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	st := memory.New()
@@ -496,14 +498,12 @@ func TestProbationReportKeepsDeviceRecoverableAfterInitialNetworkTTL(t *testing.
 	}
 	feats := eng.FingerprintProfile().Parse(rawReportPayload("dev-net", nil), opentivec.Owner("example.com", ""))
 
-	// Baseline report at t0.
 	rec1 := httptest.NewRecorder()
 	_, claims1, src1, _, err := eng.ProcessFingerReport(rec1, newReq(nil), "", feats)
 	if err != nil || src1 != opentivec.SourceFresh {
 		t.Fatalf("initial report: src=%q err=%v", src1, err)
 	}
 
-	// Ban the device at t0+6d and recover into probation without a cookie.
 	now = now.Add(6 * 24 * time.Hour)
 	devID := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: opentivec.IdentityDigest(secret, opentivec.KindDevice, claims1.DeviceID)}
 	if _, err := eng.BanIdentifiers(t.Context(), opentivec.Ban{Host: "example.com"}, []opentivec.Identifier{devID}, false, false, 48*time.Hour); err != nil {
@@ -512,22 +512,20 @@ func TestProbationReportKeepsDeviceRecoverableAfterInitialNetworkTTL(t *testing.
 	rec2 := httptest.NewRecorder()
 	_, claims2, src2, _, err := eng.ProcessFingerReport(rec2, newReq(nil), "", feats)
 	if err != nil || src2 != opentivec.SourceRecover || claims2.DeviceID != claims1.DeviceID {
-		t.Fatalf("recovery at t0+6d: src=%q dev=%q want %q err=%v", src2, claims2.DeviceID, claims1.DeviceID, err)
+		t.Fatalf("probation recovery: src=%q dev=%q want %q err=%v", src2, claims2.DeviceID, claims1.DeviceID, err)
 	}
 	probCookie := rec2.Result().Cookies()[0]
 
-	// Active probation report at t0+6d+12h refreshes the network observation.
 	now = now.Add(12 * time.Hour)
 	if _, _, src3, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), newReq(probCookie), "", feats); err != nil || src3 != opentivec.SourceCookie {
 		t.Fatalf("probation report: src=%q err=%v", src3, err)
 	}
 
-	// Past t0+7d, a cookie-less report on the same network must still recover the banned device.
 	now = now.Add(13 * time.Hour)
 	rec4 := httptest.NewRecorder()
 	_, claims4, src4, _, err := eng.ProcessFingerReport(rec4, newReq(nil), "", feats)
 	if err != nil || src4 != opentivec.SourceRecover || claims4.DeviceID != claims1.DeviceID {
-		t.Fatalf("recovery after initial network TTL: src=%q dev=%q want %q err=%v", src4, claims4.DeviceID, claims1.DeviceID, err)
+		t.Fatalf("recovery after network TTL refresh: src=%q dev=%q want %q err=%v", src4, claims4.DeviceID, claims1.DeviceID, err)
 	}
 	dec, err := eng.Evaluate(httptest.NewRecorder(), newReq(rec4.Result().Cookies()[0]))
 	if err != nil || dec.Allowed || len(dec.Hits) == 0 {
