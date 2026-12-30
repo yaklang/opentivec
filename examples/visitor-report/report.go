@@ -492,10 +492,11 @@ func closest(v visit, past []visit) *match {
 			continue
 		}
 		share, _, common := fingerprint.Similarity(v.features, p.features)
-		if best != nil && share <= best.share {
+		alike := fingerprint.Same(v.features, p.features) || fingerprint.SameHardware(v.features, p.features)
+		if best != nil && (best.alike && !alike || best.alike == alike && share <= best.share) {
 			continue
 		}
-		best = &match{visit: p, share: share, common: common, same: fingerprint.SameBeyondDoubt(v.features, p.features), alike: fingerprint.Same(v.features, p.features)}
+		best = &match{visit: p, share: share, common: common, same: fingerprint.SameBeyondDoubt(v.features, p.features), alike: alike}
 		for code, digest := range v.features {
 			if p.features[code] == digest {
 				best.equal++

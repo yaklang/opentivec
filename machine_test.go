@@ -193,3 +193,44 @@ func TestLinkMachinesReturnsAllMutualPeers(t *testing.T) {
 		t.Fatalf("third: got=%v want both %s and %s, err=%v", got, id1, id2, err)
 	}
 }
+
+func TestLinkMachineToleratesSoftSettingChangesOnSameEngine(t *testing.T) {
+	const exit = "203.0.113.10"
+	eng, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqWith := func(id string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "https://example.com/", nil)
+		r.AddCookie(&http.Cookie{
+			Name:  opentivec.DefaultDeviceCookieName,
+			Value: opentivec.SealDeviceToken("secret", "example.com", id, time.Now().Add(opentivec.DefaultDeviceLifetime)),
+		})
+		return r
+	}
+
+	id1 := opentivec.NewDeviceID()
+	if got, err := eng.LinkMachine(t.Context(), reqWith(id1), exit, laptopChrome); err != nil || got != "" {
+		t.Fatalf("baseline: got=%q err=%v", got, err)
+	}
+
+	// Same Chrome engine changes timezone, offsets, Intl, language, screen, avail area, scale, and storage quota.
+	spoofedSoft := with(laptopChrome, fingerprint.Features{
+		"tz": "America/New_York", "to": "ny-off", "it": "en-US-intl", "vo": "en-voices",
+		"sc": "1280x720", "sa": "1280x680", "pr": "1", "lg": "en-US", "sq": "incognito-q",
+	})
+	if fingerprint.Same(laptopChrome, spoofedSoft) {
+		t.Fatal("precondition: soft drift should drop below SameThreshold")
+	}
+	id2 := opentivec.NewDeviceID()
+	if got, err := eng.LinkMachine(t.Context(), reqWith(id2), exit, spoofedSoft); err != nil || got != id1 {
+		t.Fatalf("same-engine soft-setting drift not linked: got=%q want=%q err=%v", got, id1, err)
+	}
+
+	// Same engine with a single hardware contradiction (different GPU) and different screen must NOT link to id1 or id2.
+	otherGPU := with(spoofedSoft, fingerprint.Features{"gl": "gl-other", "sc": "1366x768"})
+	id3 := opentivec.NewDeviceID()
+	if got, err := eng.LinkMachine(t.Context(), reqWith(id3), exit, otherGPU); err != nil || got != "" {
+		t.Fatalf("different GPU with different screen linked unexpectedly: got=%q err=%v", got, err)
+	}
+}

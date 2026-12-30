@@ -2,6 +2,7 @@ package fingerprint
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 )
@@ -245,5 +246,61 @@ func TestOptionalFeaturesMoveTheMargin(t *testing.T) {
 	}
 	if Same(base, drift("gl", "gp")) {
 		t.Error("two contradicting stable features must still be rejected")
+	}
+}
+
+func TestSameHardware(t *testing.T) {
+	base := Parse(fullRaw(1, nil), "t:1")
+	override := func(src Features, changes map[string]string) Features {
+		out := maps.Clone(src)
+		for k, v := range changes {
+			out[k] = v
+		}
+		return out
+	}
+
+	// Changing all soft locale/display/storage settings (including Canvas raster shift under DPR/locale change)
+	// drops Same below 0.82 but still matches SameHardware when au and all hardware features agree.
+	softDrift := override(base, map[string]string{
+		"tz": "1111111111111111", "to": "2222222222222222", "it": "3333333333333333",
+		"vo": "4444444444444444", "sc": "5555555555555555", "sa": "6666666666666666",
+		"pr": "7777777777777777", "lg": "8888888888888888", "sq": "9999999999999999",
+		"cv": "aaaaaaaaaaaaaaaa",
+	})
+	if Same(base, softDrift) {
+		t.Fatal("expected broad soft drift to drop below SameThreshold")
+	}
+	if !SameHardware(base, softDrift) {
+		t.Fatal("expected SameHardware=true when hardware and audio match under DPR/locale Canvas shift")
+	}
+
+	// Canvas shift under DPR/locale change must still be rejected if au is missing.
+	if SameHardware(dropFeatures(base, "au"), dropFeatures(softDrift, "au")) {
+		t.Fatal("Canvas contradiction without matching au must reject SameHardware")
+	}
+
+	// Firefox-like browser without dm, wg, sv (8 stable features + cv/au) also matches after soft drift.
+	ffBase := dropFeatures(base, "dm", "wg", "sv")
+	ffDrift := dropFeatures(softDrift, "dm", "wg", "sv")
+	if !SameHardware(ffBase, ffDrift) {
+		t.Fatal("expected Firefox-like hardware set to match SameHardware")
+	}
+
+	// Any single contradiction in hardware, rendering (when pr/lg unchanged), vendor, or optional wg/sv must fail.
+	for _, code := range []string{"gl", "gp", "gx", "ft", "hc", "dm", "pf", "mp", "mc", "cv", "au", "sr", "wg", "sv"} {
+		diff := override(base, map[string]string{code: "deadbeefdeadbeef"})
+		if SameHardware(base, diff) {
+			t.Errorf("contradiction in %q must reject SameHardware", code)
+		}
+	}
+
+	// Sparse fingerprints (< 7 stable features or missing both cv and au) must fail.
+	sparse := dropFeatures(base, "gl", "gp", "gx")
+	if SameHardware(sparse, sparse) {
+		t.Error("fewer than 7 stable features must reject SameHardware")
+	}
+	noRender := dropFeatures(base, "cv", "au")
+	if SameHardware(noRender, noRender) {
+		t.Error("missing both cv and au must reject SameHardware")
 	}
 }
