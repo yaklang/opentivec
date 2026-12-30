@@ -193,3 +193,139 @@ func TestLinkMachinesReturnsAllMutualPeers(t *testing.T) {
 		t.Fatalf("third: got=%v want both %s and %s, err=%v", got, id1, id2, err)
 	}
 }
+
+func TestLinkMachineToleratesSoftSettingChangesOnSameEngine(t *testing.T) {
+	const exit = "203.0.113.10"
+	eng, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqWith := func(id string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "https://example.com/", nil)
+		r.AddCookie(&http.Cookie{
+			Name:  opentivec.DefaultDeviceCookieName,
+			Value: opentivec.SealDeviceToken("secret", "example.com", id, time.Now().Add(opentivec.DefaultDeviceLifetime)),
+		})
+		return r
+	}
+
+	id1 := opentivec.NewDeviceID()
+	if got, err := eng.LinkMachine(t.Context(), reqWith(id1), exit, laptopChrome); err != nil || got != "" {
+		t.Fatalf("baseline: got=%q err=%v", got, err)
+	}
+
+	// Same Chrome engine changes timezone, offsets, Intl, language, screen, avail area, scale, and storage quota.
+	spoofedSoft := with(laptopChrome, fingerprint.Features{
+		"tz": "America/New_York", "to": "ny-off", "it": "en-US-intl", "vo": "en-voices",
+		"sc": "1280x720", "sa": "1280x680", "pr": "1", "lg": "en-US", "sq": "incognito-q",
+	})
+	if fingerprint.Same(laptopChrome, spoofedSoft) {
+		t.Fatal("precondition: soft drift should drop below SameThreshold")
+	}
+	id2 := opentivec.NewDeviceID()
+	if got, err := eng.LinkMachine(t.Context(), reqWith(id2), exit, spoofedSoft); err != nil || got != id1 {
+		t.Fatalf("same-engine soft-setting drift not linked: got=%q want=%q err=%v", got, id1, err)
+	}
+
+	// Same engine with a single hardware contradiction (different GPU) and different screen must NOT link to id1 or id2.
+	otherGPU := with(spoofedSoft, fingerprint.Features{"gl": "gl-other", "sc": "1366x768"})
+	id3 := opentivec.NewDeviceID()
+	if got, err := eng.LinkMachine(t.Context(), reqWith(id3), exit, otherGPU); err != nil || got != "" {
+		t.Fatalf("different GPU with different screen linked unexpectedly: got=%q err=%v", got, err)
+	}
+}
+
+// Regression tests for PR #59 review findings:
+//   - Custom FingerprintProfile (extra probes or tighter thresholds) must never be bypassed by SameHardware.
+//   - Three-way mixed sightings (external-screen Chrome + internal-screen Safari + internal-screen Chrome)
+//     must keep the standard Safari match rather than clearing the whole result.
+func TestLinkMachineRespectsCustomProfileAndThreeWayMix(t *testing.T) {
+	const exit = "203.0.113.10"
+	reqWith := func(id string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "https://example.com/", nil)
+		r.AddCookie(&http.Cookie{
+			Name:  opentivec.DefaultDeviceCookieName,
+			Value: opentivec.SealDeviceToken("secret", "example.com", id, time.Now().Add(opentivec.DefaultDeviceLifetime)),
+		})
+		return r
+	}
+
+	// Case D: custom __otv_probes with weight 3 contradicting must veto linking.
+	customProf := fingerprint.DefaultBrowserProfile().WithFeatures(map[string]int{"sn": 3, "im": 3})
+	engD, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New(), FingerprintProfile: customProf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idD1, idD2 := opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	fD1 := with(laptopChrome, fingerprint.Features{"sn": "aaa", "im": "bbb"})
+	fD2 := with(laptopChrome, fingerprint.Features{"sn": "xxx", "im": "yyy"})
+	_, _ = engD.LinkMachine(t.Context(), reqWith(idD1), exit, fD1)
+	if got, err := engD.LinkMachine(t.Context(), reqWith(idD2), exit, fD2); err != nil || got != "" {
+		t.Fatalf("custom probe veto bypassed: got=%q err=%v", got, err)
+	}
+
+	// Case E: tighter SameThreshold=0.99 must not be bypassed by SameHardware.
+	strictProf := fingerprint.DefaultBrowserProfile()
+	strictProf.SameThreshold = 0.99
+	engE, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New(), FingerprintProfile: strictProf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idE1, idE2 := opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = engE.LinkMachine(t.Context(), reqWith(idE1), exit, laptopChrome)
+	if got, err := engE.LinkMachine(t.Context(), reqWith(idE2), exit, with(laptopChrome, fingerprint.Features{"vo": "diff", "sq": "diff", "sa": "diff"})); err != nil || got != "" {
+		t.Fatalf("custom threshold 0.99 bypassed: got=%q err=%v", got, err)
+	}
+
+	// Cases A & B: Chrome (external screen) -> Safari (internal screen) -> Chrome (internal screen).
+	// Must keep Safari (not drop everything due to Chrome-ext vs Safari-int mismatch).
+	engMix, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chromeExt := with(laptopChrome, fingerprint.Features{"sc": "2560x1440", "sa": "2560x1400"})
+	idExt, idSaf, idInt := opentivec.NewDeviceID(), opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = engMix.LinkMachines(t.Context(), reqWith(idExt), exit, chromeExt)
+	_, _ = engMix.LinkMachines(t.Context(), reqWith(idSaf), exit, laptopSafari)
+	got, err := engMix.LinkMachines(t.Context(), reqWith(idInt), exit, laptopChrome)
+	if err != nil || !slices.Equal(got, []string{idSaf}) {
+		t.Fatalf("three-way mixed sightings: got=%v want [%s], err=%v", got, idSaf, err)
+	}
+
+	// Case L (R1): standard SameMachine match must always rank ahead of a more recent hardware-only match.
+	now := time.Now()
+	engRank, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret", Store: memory.New(),
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idSelfOld, idColleagueExt, idSelfCleared := opentivec.NewDeviceID(), opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = engRank.LinkMachines(t.Context(), reqWith(idSelfOld), exit, laptopChrome)
+	now = now.Add(time.Minute)
+	_, _ = engRank.LinkMachines(t.Context(), reqWith(idColleagueExt), exit, chromeExt)
+	now = now.Add(time.Minute)
+	gotRank, err := engRank.LinkMachines(t.Context(), reqWith(idSelfCleared), exit, laptopChrome)
+	if err != nil || len(gotRank) != 2 || gotRank[0] != idSelfOld || gotRank[1] != idColleagueExt {
+		t.Fatalf("standard match must outrank newer hardware-only match: got=%v want [%s %s], err=%v", gotRank, idSelfOld, idColleagueExt, err)
+	}
+
+	// Case K3 (R2): mutually incompatible hardware-only candidates must be dropped rather than picking one arbitrarily.
+	engConflict, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candX := with(laptopChrome, fingerprint.Features{"pr": "1", "cv": "cv-x", "tz": "tz-x", "sc": "1280x720"})
+	candY := with(laptopChrome, fingerprint.Features{"pr": "1", "cv": "cv-y", "tz": "tz-y", "sc": "1280x720"})
+	candZ := with(laptopChrome, fingerprint.Features{"pr": "2", "cv": "cv-z", "tz": "tz-z", "sc": "1920x1080"})
+	if !fingerprint.SameHardware(candX, candZ) || !fingerprint.SameHardware(candY, candZ) || fingerprint.SameHardware(candX, candY) {
+		t.Fatal("precondition failed for K3")
+	}
+	idX, idY, idZ := opentivec.NewDeviceID(), opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = engConflict.LinkMachines(t.Context(), reqWith(idX), exit, candX)
+	_, _ = engConflict.LinkMachines(t.Context(), reqWith(idY), exit, candY)
+	if gotK3, err := engConflict.LinkMachines(t.Context(), reqWith(idZ), exit, candZ); err != nil || len(gotK3) != 0 {
+		t.Fatalf("conflicting hardware-only candidates returned %v, want empty, err=%v", gotK3, err)
+	}
+}

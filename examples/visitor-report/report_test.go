@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
 	"slices"
@@ -284,5 +285,72 @@ func TestLinkedVisitCountIncrementsAcrossBrowsers(t *testing.T) {
 	rAlice := buildReport(alice2, markerTimeline)
 	if rAlice.Headline != "第 2 次见到你" {
 		t.Fatalf("marker link inflated Alice's count: headline=%q conclusion=%q", rAlice.Headline, rAlice.Conclusion)
+	}
+}
+
+func TestHardwareAnchorEvadesSoftSettingSpoofing(t *testing.T) {
+	now := time.Now()
+	const exit = "198.51.100.88"
+	base := fingerprint.Features{
+		"gl": "gl1", "gp": "gp1", "gx": "gx1", "ft": "ft1", "hc": "hc1", "dm": "dm1",
+		"pf": "pf1", "mp": "mp1", "mc": "mc1", "cv": "cv1", "au": "au1", "sr": "sr1",
+		"tz": "tz1", "to": "to1", "it": "it1", "vo": "vo1", "sc": "sc1", "sa": "sa1",
+		"cd": "cd1", "pr": "pr1", "tp": "tp1", "pt": "pt1", "lg": "lg1", "sq": "sq1",
+	}
+	softChanged := fingerprint.Features{
+		"gl": "gl1", "gp": "gp1", "gx": "gx1", "ft": "ft1", "hc": "hc1", "dm": "dm1",
+		"pf": "pf1", "mp": "mp1", "mc": "mc1", "cv": "cv1", "au": "au1", "sr": "sr1",
+		"tz": "tz2", "to": "to2", "it": "it2", "vo": "vo2", "sc": "sc2", "sa": "sa2",
+		"cd": "cd1", "pr": "pr2", "tp": "tp1", "pt": "pt1", "lg": "lg2", "sq": "sq2",
+	}
+	// Stranger shares all soft settings + 7/9 stable features (higher raw share ~80%) but contradicts 2 stable features (not alike).
+	stranger := fingerprint.Features{
+		"gl": "glX", "gp": "gpX", "gx": "gx1", "ft": "ft1", "hc": "hc1", "dm": "dm1",
+		"pf": "pf1", "mp": "mp1", "mc": "mc1", "cv": "cv1", "au": "au1", "sr": "sr1",
+		"tz": "tz2", "to": "to2", "it": "it2", "vo": "vo2", "sc": "sc2", "sa": "sa2",
+		"cd": "cd1", "pr": "pr2", "tp": "tp1", "pt": "pt1", "lg": "lg2", "sq": "sq2",
+	}
+
+	// 1. Same verified exit + soft settings changed -> Possible with honest hardware-core wording and incremented count.
+	v1 := visit{id: "v1", at: now, ip: exit, device: "d1", credential: "c1", stun: []string{exit}, features: base}
+	v2 := visit{id: "v2", at: now.Add(time.Minute), ip: exit, device: "d2", credential: "c2", stun: []string{exit}, peers: []string{"d1"}, features: softChanged}
+	r1 := buildReport(v2, []visit{v1, v2})
+	if !strings.Contains(r1.Headline, "可能是第 2 次见到你") || !strings.Contains(r1.Prompt, "核心硬件、渲染指纹全部一致") {
+		t.Fatalf("expected hardware-anchored machine wording and count, headline=%q prompt=%s", r1.Headline, r1.Prompt)
+	}
+
+	// 1b. Case I: pr changed and cv shifted -> wording must NOT claim rendering fingerprints all matched.
+	cvShifted := maps.Clone(softChanged)
+	cvShifted["cv"] = "cv2"
+	vCV := visit{id: "vcv", at: now.Add(time.Minute), ip: exit, device: "dcv", credential: "ccv", stun: []string{exit}, peers: []string{"d1"}, features: cvShifted}
+	rCV := buildReport(vCV, []visit{v1, vCV})
+	if !strings.Contains(rCV.Prompt, "Canvas 随屏幕缩放变化") || strings.Contains(rCV.Prompt, "渲染指纹全部一致") {
+		t.Fatalf("cv-shifted wording inaccurate: prompt=%s", rCV.Prompt)
+	}
+
+	// 1c. Case H: cross-engine Safari matched Chrome's internal-screen visit; Chrome also had an earlier external-screen visit.
+	// Must use environment-matched wording, never falsely claim cross-engine hardware/rendering matched.
+	chromeExt := maps.Clone(base)
+	chromeExt["sc"] = "sc_ext"
+	safariInt := maps.Clone(base)
+	safariInt["sr"], safariInt["gl"], safariInt["cv"], safariInt["au"] = "sr_safari", "gl_safari", "cv_safari", "au_safari"
+	vcExt := visit{id: "cext", at: now, ip: exit, device: "dc", credential: "cc", stun: []string{exit}, features: chromeExt}
+	vcInt := visit{id: "cint", at: now.Add(10 * time.Second), ip: exit, device: "dc", credential: "cc", stun: []string{exit}, features: base}
+	vsInt := visit{id: "sint", at: now.Add(20 * time.Second), ip: exit, device: "ds", credential: "cs", stun: []string{exit}, peers: []string{"dc"}, features: safariInt}
+	rH := buildReport(vsInt, []visit{vcExt, vcInt, vsInt})
+	if !strings.Contains(rH.Prompt, "UDP 出口、系统平台、时区和屏幕都一致") || strings.Contains(rH.Prompt, "核心硬件") {
+		t.Fatalf("cross-engine match used hardware wording: prompt=%s", rH.Prompt)
+	}
+
+	// 2. Case J: Without STUN (WebRTC disabled or different proxy exit), closest() still finds v1 via SameHardware
+	// and is not preempted by a higher-raw-share non-alike stranger, while keeping the headline conservative.
+	vOther := visit{id: "vs", at: now.Add(30 * time.Second), ip: "203.0.113.5", device: "ds", credential: "cs", features: stranger}
+	vNoStun := visit{id: "v3", at: now.Add(2 * time.Minute), ip: "203.0.113.99", device: "d3", credential: "c3", features: softChanged}
+	r2 := buildReport(vNoStun, []visit{v1, vOther, vNoStun})
+	if !strings.Contains(r2.Prompt, "[有共同点] 一位指纹很像的旧访客") {
+		t.Fatalf("expected Common hardware match without STUN, prompt=%s", r2.Prompt)
+	}
+	if r2.Headline != "初次见面，记住了" {
+		t.Fatalf("hardware-only match without STUN should keep conservative headline, got %q", r2.Headline)
 	}
 }

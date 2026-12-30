@@ -14,6 +14,7 @@ import (
 	"github.com/yaklang/opentivec"
 	"github.com/yaklang/opentivec/collect"
 	"github.com/yaklang/opentivec/dossier"
+	"github.com/yaklang/opentivec/fingerprint"
 )
 
 const (
@@ -148,15 +149,24 @@ func dossierWithLinkedCount(v visit, all []visit) ([]entry, int) {
 		}
 	}
 	var ties []dossier.Tie
-	tie := func(other visit, level dossier.Level, kind string) {
-		ties = append(ties, dossier.Tie{A: key, B: other.entry().Key(), Reason: dossier.Reason{Level: level, Kind: kind}})
+	tie := func(other visit, level dossier.Level, kind, text string) {
+		ties = append(ties, dossier.Tie{A: key, B: other.entry().Key(), Reason: dossier.Reason{Level: level, Kind: kind, Text: text}})
 	}
 	carriers := map[string]visit{} // visits that brought back a marker of this visitor
+	machineRank := map[string]int{}
+	machineText := map[string]string{}
+	machinePeer := map[string]visit{}
 	for _, a := range own {
 		for _, b := range others {
 			// The device identity alone may be shared after a recovery by fingerprint.
 			if (slices.Contains(a.peers, b.device) || slices.Contains(b.peers, a.device)) && shareExit(a, b) {
-				tie(b, dossier.Possible, kindMachine)
+				otherKey := b.entry().Key()
+				rank, text := machineMatchBasis(a, b)
+				if prev, ok := machineRank[otherKey]; !ok || rank < prev {
+					machineRank[otherKey] = rank
+					machineText[otherKey] = text
+					machinePeer[otherKey] = b
+				}
 			}
 			page, carrier := a, b
 			if a.uri != "" {
@@ -169,20 +179,23 @@ func dossierWithLinkedCount(v visit, all []visit) ([]entry, int) {
 			if len(page.carriedFrom) > maxSpread {
 				level = dossier.Common
 			}
-			tie(b, level, kindMarker)
+			tie(b, level, kindMarker, "")
 			if a.uri == "" {
 				carriers[b.id] = b
 			}
 		}
 	}
+	for otherKey, peer := range machinePeer {
+		tie(peer, dossier.Possible, kindMachine, machineText[otherKey])
+	}
 	vIdx := max(0, slices.IndexFunc(all, func(x visit) bool { return x.id == v.id }))
 	past := all[:vIdx]
 	best := closest(v, past)
 	if best != nil && best.alike {
-		tie(best.visit, dossier.Common, kindFingerprint)
+		tie(best.visit, dossier.Common, kindFingerprint, "")
 	}
 	if netMatch := sameNetworkClient(v, past); netMatch != nil {
-		tie(*netMatch, dossier.Common, kindNetwork)
+		tie(*netMatch, dossier.Common, kindNetwork, "")
 	}
 
 	d := dossier.Open(key, visits, ties)
@@ -258,7 +271,7 @@ func related(v visit, r dossier.Related, carriers map[string]visit, best *match)
 			}
 		case kindMachine:
 			title = "同一台机器上的另一个浏览器，或者清过 Cookie 的这一个"
-			text = "UDP 出口、系统平台、时区和屏幕都一致。同一网络里配置相同的两台机器也会这样。"
+			text = cmp.Or(reason.Text, "UDP 出口、系统平台、时区和屏幕都一致。同一网络里配置相同的两台机器也会这样。")
 		case dossier.Recovered:
 			title = "丢过凭据的这个浏览器"
 			text = "设备编号是靠指纹找回的，不能排除是配置相同的另一台机器。"
@@ -276,6 +289,22 @@ func related(v visit, r dossier.Related, carriers map[string]visit, best *match)
 	}
 	out.Text = strings.Join(texts, "")
 	return out
+}
+
+// machineMatchBasis classifies how a and b matched on the same machine, returning a priority rank
+// (lower is preferred when a visitor has multiple visits) and an honest explanation string.
+func machineMatchBasis(a, b visit) (int, string) {
+	if fingerprint.SameMachine(a.features, b.features, fingerprint.DefaultBrowserProfile()) {
+		return 0, "UDP 出口、系统平台、时区和屏幕都一致。同一网络里配置相同的两台机器也会这样。"
+	}
+	if fingerprint.SameHardware(a.features, b.features) {
+		if cvA, cvB := a.features["cv"], b.features["cv"]; cvA != "" && cvB != "" && cvA != cvB {
+			return 1, "UDP 出口和核心硬件、音频指纹一致（Canvas 随屏幕缩放变化），即使改了时区、语言或屏幕也能看出。同一网络里型号和配置相同的两台机器也会这样。"
+		}
+		return 1, "UDP 出口和核心硬件、渲染指纹全部一致，即使改了时区、语言或屏幕也能看出。同一网络里型号和配置相同的两台机器也会这样。"
+	}
+	// Fallback when features were omitted or earlier visits matched under another view of the device.
+	return 2, "UDP 出口一致，之前的比对认为可能是同一台机器。同一网络里配置相同的两台机器也会这样。"
 }
 
 // sameNetworkClient falls back to server-observed transport and HTTP fingerprints when at least one

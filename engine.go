@@ -1095,16 +1095,18 @@ func (e *Engine) LinkMachine(ctx context.Context, r *http.Request, address strin
 }
 
 // LinkMachines looks for other device identities that may belong to different browsers on the
-// visitor's machine, returning them most-recent first. Within the last seven days each has to have
-// reported the same address, the public one that a STUN server saw for the browser, and
-// fingerprint.SameMachine has to accept all of them mutually. A web-only proxy does not change that
-// address.
+// visitor's machine. Standard SameMachine matches come first (most-recent first), followed by any
+// mutually compatible SameHardware matches (most-recent first, only when using the unmodified
+// default browser profile without a learned matcher or custom FingerprintMatcher). Within the last
+// seven days each has to have reported the same address, the public one that a STUN server saw for
+// the browser. A web-only proxy does not change that address.
 //
 // It is a hint: two equal computers behind one router look the same, and without STUNVerifier the
 // browser supplies both address and features. It never merges identities and never spreads bans. A
-// match goes to SignalHandler as possible_same_machine with the latest other identity in
-// Detail["device_id"]. When the candidates cannot all be one machine, or MaxMachineSightings
-// identities used the address, there is no match.
+// match goes to SignalHandler as possible_same_machine with the highest-priority matched identity
+// in Detail["device_id"]. When the standard matches cannot all be one machine, or
+// MaxMachineSightings identities used the address, there is no match. Conflicting hardware-only
+// candidates are dropped without discarding valid standard matches.
 //
 // r needs the visitor's device cookie. The Store has to implement MachineStore.
 func (e *Engine) LinkMachines(ctx context.Context, r *http.Request, address string, features fingerprint.Features) ([]string, error) {
@@ -1136,34 +1138,101 @@ func (e *Engine) LinkMachines(ctx context.Context, r *http.Request, address stri
 	if err != nil || len(devices) >= MaxMachineSightings {
 		return nil, err
 	}
-	matcher := e.fpProfileMatcher(e.loadModels(ctx))
-	devices = slices.DeleteFunc(devices, func(d MachineSighting) bool {
-		return d.DeviceID == claims.DeviceID || !fingerprint.SameMachine(d.Features, features, matcher)
-	})
-	slices.SortFunc(devices, func(a, b MachineSighting) int {
-		return cmp.Or(b.SeenAt.Compare(a.SeenAt), cmp.Compare(a.DeviceID, b.DeviceID))
-	})
-	for i, a := range devices {
-		for _, b := range devices[i+1:] {
+	snap := e.loadModels(ctx)
+	matcher := e.fpProfileMatcher(snap)
+	var envMatches, hwOnly []MachineSighting
+	allowHW := e.usesDefaultBrowserProfile(snap)
+	for _, d := range devices {
+		if d.DeviceID == claims.DeviceID {
+			continue
+		}
+		if fingerprint.SameMachine(d.Features, features, matcher) {
+			envMatches = append(envMatches, d)
+		} else if allowHW && fingerprint.SameHardware(d.Features, features) {
+			hwOnly = append(hwOnly, d)
+		}
+	}
+	sortSightings := func(xs []MachineSighting) {
+		slices.SortFunc(xs, func(a, b MachineSighting) int {
+			return cmp.Or(b.SeenAt.Compare(a.SeenAt), cmp.Compare(a.DeviceID, b.DeviceID))
+		})
+	}
+	sortSightings(envMatches)
+	for i, a := range envMatches {
+		for _, b := range envMatches[i+1:] {
 			if !fingerprint.SameMachine(a.Features, b.Features, matcher) {
 				return nil, nil
 			}
 		}
 	}
-	if len(devices) == 0 {
+	matched := envMatches
+	if len(hwOnly) > 0 {
+		sortSightings(hwOnly)
+		// Keep only hardware-only candidates compatible with every standard match, then require the
+		// remaining hardware-only candidates to be mutually compatible; never discard envMatches.
+		var hwCompat []MachineSighting
+		for _, cand := range hwOnly {
+			compatible := true
+			for _, kept := range envMatches {
+				if !fingerprint.SameMachine(kept.Features, cand.Features, matcher) &&
+					!fingerprint.SameHardware(kept.Features, cand.Features) {
+					compatible = false
+					break
+				}
+			}
+			if compatible {
+				hwCompat = append(hwCompat, cand)
+			}
+		}
+		for i, a := range hwCompat {
+			for _, b := range hwCompat[i+1:] {
+				if !fingerprint.SameMachine(a.Features, b.Features, matcher) &&
+					!fingerprint.SameHardware(a.Features, b.Features) {
+					hwCompat = nil
+					break
+				}
+			}
+			if hwCompat == nil {
+				break
+			}
+		}
+		// Keep stronger standard envMatches ahead of hardware-only matches.
+		matched = append(matched, hwCompat...)
+	}
+	if len(matched) == 0 {
 		return nil, nil
 	}
-	ids := make([]string, len(devices))
-	for i, d := range devices {
+	ids := make([]string, len(matched))
+	for i, d := range matched {
 		ids[i] = d.DeviceID
 	}
 	if e.signalHandler != nil {
 		e.signalHandler(ctx, r, Signal{
 			Name: SignalPossibleSameMachine, Host: r.Host, Tenant: e.tenant(r), DeviceID: claims.DeviceID, Subject: e.subject(r),
-			IP: e.clientIP(r), Count: len(devices), Detail: map[string]string{"device_id": ids[0]}, ObservedAt: now,
+			IP: e.clientIP(r), Count: len(matched), Detail: map[string]string{"device_id": ids[0]}, ObservedAt: now,
 		})
 	}
 	return ids, nil
+}
+
+// usesDefaultBrowserProfile reports whether the engine is using the unmodified built-in browser
+// fingerprint profile without a learned model matcher or custom FingerprintMatcher, so default
+// 26-feature hardware semantics apply.
+func (e *Engine) usesDefaultBrowserProfile(snap *ModelSnapshot) bool {
+	if snap != nil && snap.Matcher != nil {
+		return false
+	}
+	if e.fpProfile == nil {
+		return true
+	}
+	def := fingerprint.DefaultBrowserProfile()
+	p := e.fpProfile
+	return p.SameThreshold == def.SameThreshold &&
+		p.StableWeight == def.StableWeight &&
+		p.MinStableEqual == def.MinStableEqual &&
+		p.MaxStableMismatch == def.MaxStableMismatch &&
+		p.MinCommon == def.MinCommon &&
+		maps.Equal(p.Weights, def.Weights)
 }
 
 func (e *Engine) recordBrowserSignal(ctx context.Context, r *http.Request, action string, detail map[string]string) {

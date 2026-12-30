@@ -6,11 +6,76 @@ package fingerprint
 // points ("tp") to 0, 1 or 5 and derive the available area from the screen size to hide the real values.
 var machineCodes = [...]string{"pf", "tz", "sc", "pr"}
 
+// Hardware-core feature groups for SameHardware: unaffected by timezone, locale, display resolution,
+// scale, or private-mode storage quota changes within the same browser engine.
+var (
+	hardwareStableCodes   = [...]string{"gl", "gp", "gx", "ft", "hc", "dm", "pf", "mp", "mc"}
+	hardwareOptionalCodes = [...]string{"wg", "sv", "tp", "pt"}
+)
+
+const minHardwareStableEqual = 7
+
+// SameHardware reports whether a and b come from the same browser engine on matching hardware and
+// audio/rendering stacks, even when soft settings (time zone, language, screen size, scale, storage
+// quota) changed. It requires:
+//   - equal browser vendor ("sr") and platform ("pf"),
+//   - at least 7 equal stable hardware features with zero contradictions,
+//   - zero contradictions on optional hardware/system/input features ("wg", "sv", "tp", "pt") and
+//     audio stack ("au"),
+//   - at least one equal rendering feature ("cv" or "au"), tolerating a "cv" change only when pixel
+//     ratio ("pr") changed (which alters 2D Canvas anti-aliasing) and "au" explicitly agrees.
+//
+// Two mobile devices with the same chip/OS/audio/rendering digests but different physical screen
+// sizes cannot be distinguished from hashed features alone, so use this only as a hint alongside
+// a verified network exit or at "common" confidence.
+func SameHardware(a, b Features) bool {
+	if a["sr"] == "" || a["sr"] != b["sr"] || a["pf"] == "" || a["pf"] != b["pf"] {
+		return false
+	}
+	stableEqual := 0
+	for _, code := range hardwareStableCodes {
+		va, vb := a[code], b[code]
+		if va == "" || vb == "" {
+			continue
+		}
+		if va != vb {
+			return false
+		}
+		stableEqual++
+	}
+	if stableEqual < minHardwareStableEqual {
+		return false
+	}
+	for _, code := range hardwareOptionalCodes {
+		va, vb := a[code], b[code]
+		if va != "" && vb != "" && va != vb {
+			return false
+		}
+	}
+	auA, auB := a["au"], b["au"]
+	if auA != "" && auB != "" && auA != auB {
+		return false
+	}
+	auEqual := auA != "" && auA == auB
+
+	cvA, cvB := a["cv"], b["cv"]
+	cvEqual := cvA != "" && cvA == cvB
+	if cvA != "" && cvB != "" && !cvEqual {
+		// Changing display scale (DPR) changes 2D Canvas anti-aliasing in Chromium; allow cv to
+		// drift in that case only when the audio stack still explicitly matches.
+		scaleChanged := a["pr"] != "" && b["pr"] != "" && a["pr"] != b["pr"]
+		if !scaleChanged || !auEqual {
+			return false
+		}
+	}
+	return cvEqual || auEqual
+}
+
 // SameMachine reports whether a and b may come from different browsers on one machine. Browsers with
 // different engines share few features, so Same rejects them. SameMachine instead requires every
-// feature that does not depend on the browser to agree, and Same as well when both have the same
-// "sr" (browser vendor and engine build). Many machines agree on these features: use it only for visitors that something
-// else, such as their network address, already connects.
+// feature that does not depend on the browser to agree, and m.Same as well when both have the same
+// "sr" (browser vendor and engine build). Many machines agree on these features: use it only for
+// visitors that something else, such as their verified UDP exit, already connects.
 func SameMachine(a, b Features, m Matcher) bool {
 	for _, code := range machineCodes {
 		if a[code] == "" || a[code] != b[code] {
