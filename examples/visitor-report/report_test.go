@@ -460,3 +460,68 @@ func TestSimilaritySummaryAndPrivacy(t *testing.T) {
 		t.Fatalf("displaySimPct(40/49, false) = %d, want 81", got)
 	}
 }
+
+func TestOpenSkipsHeadAndPrefetchGhostVisits(t *testing.T) {
+	s, err := newServer("a-secret-that-is-long-enough-for-tests", func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, url := start(t, "", s.routes(), "")
+
+	// HEAD / must return 200 without recording a visit.
+	headReq, _ := http.NewRequest(http.MethodHead, url+"/", nil)
+	headResp, err := client.Do(headReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD / status = %d, want 200", headResp.StatusCode)
+	}
+
+	// Speculative prefetch / prerender requests must return 503 (non-2xx, Cache-Control: no-store)
+	// without recording a visit so browsers discard the prefetch and send a real GET on click.
+	for _, hdr := range [][2]string{
+		{"Sec-Purpose", "prefetch"},
+		{"Sec-Purpose", "prefetch;prerender"},
+		{"Purpose", "prefetch"},
+		{"X-Moz", "prefetch"},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, url+"/", nil)
+		req.Header.Set(hdr[0], hdr[1])
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("%s: %s status = %d, want 503", hdr[0], hdr[1], resp.StatusCode)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: %s Cache-Control = %q, want no-store", hdr[0], hdr[1], cc)
+		}
+	}
+
+	s.mu.Lock()
+	ghosts := len(s.visits)
+	s.mu.Unlock()
+	if ghosts != 0 {
+		t.Fatalf("HEAD and prefetch recorded %d ghost visits", ghosts)
+	}
+
+	// A real GET / records exactly one visit.
+	resp, err := client.Get(url + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
+	}
+	s.mu.Lock()
+	realVisits := len(s.visits)
+	s.mu.Unlock()
+	if realVisits != 1 {
+		t.Fatalf("real GET / recorded %d visits, want 1", realVisits)
+	}
+}
