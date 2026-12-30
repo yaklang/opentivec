@@ -722,6 +722,16 @@ func (s *Store) StoreFingerprintWithStatus(_ context.Context, owner, deviceDiges
 					churn = s.addChurnLocked(probChurnKey(owner, deviceDigest, tokenDigest), now)
 				}
 				pe.features = maps.Clone(features)
+				if network != "" {
+					if base, ok := s.fingerprints[fk]; ok && now.Before(base.expiresAt) {
+						if base.network == "" || base.networkAt.IsZero() || now.UnixMilli() >= base.networkAt.UnixMilli() {
+							base.network = network
+							base.networkAt = now
+							s.fingerprints[fk] = base
+						}
+					}
+					s.recordNetworkObservationLocked(owner, deviceDigest, network, now)
+				}
 				return churn, true, nil
 			}
 		}
@@ -756,14 +766,19 @@ func (s *Store) StoreFingerprintWithStatus(_ context.Context, owner, deviceDiges
 	}
 	addToSet(s.deviceOwners, deviceDigest, owner)
 
-	if network != "" {
-		s.addNetworkDeviceLocked(s.networks, owner, network, deviceDigest, now, now)
-		if s.deviceFlaggedLocked(owner, deviceDigest, now) {
-			s.addNetworkDeviceLocked(s.flaggedNetworks, owner, network, deviceDigest, now, now)
-		}
-	}
+	s.recordNetworkObservationLocked(owner, deviceDigest, network, now)
 
 	return churn, false, nil
+}
+
+func (s *Store) recordNetworkObservationLocked(owner, deviceDigest, network string, now time.Time) {
+	if network == "" {
+		return
+	}
+	s.addNetworkDeviceLocked(s.networks, owner, network, deviceDigest, now, now)
+	if s.deviceFlaggedLocked(owner, deviceDigest, now) {
+		s.addNetworkDeviceLocked(s.flaggedNetworks, owner, network, deviceDigest, now, now)
+	}
 }
 
 func (s *Store) addNetworkDeviceLocked(m map[string]*netSet, owner, network, deviceDigest string, observedAt, now time.Time) {

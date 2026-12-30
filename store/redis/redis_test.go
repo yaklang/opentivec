@@ -5786,3 +5786,42 @@ func TestLiftEntityDoesNotReadEveryBanInBusyScope(t *testing.T) {
 		})
 	}
 }
+
+func TestProbationReportRefreshesNetworkIndex(t *testing.T) {
+	ctx := t.Context()
+	s, mr := newTestStore(t)
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	const owner, dev, id, net = "example.com", "dev-1", "id-1", "203.0.113.0/24"
+	base := makeFeatures("base")
+	if _, err := s.StoreFingerprint(ctx, owner, dev, id, "tok-orig", base, net, nil, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	tRec := t0.Add(6 * 24 * time.Hour)
+	mr.FastForward(6 * 24 * time.Hour)
+	if err := s.MarkRecovered(ctx, owner, dev, "tok-rec", tRec, tRec.Add(opentivec.DefaultDeviceLifetime)); err != nil {
+		t.Fatal(err)
+	}
+	drifted := makeFeatures("base")
+	drifted["sc"] = "drifted-sc"
+	tProb := tRec.Add(12 * time.Hour)
+	mr.FastForward(12 * time.Hour)
+	if _, inProb, err := s.StoreFingerprintWithStatus(ctx, owner, dev, id, "tok-rec", drifted, net, nil, tProb); err != nil || !inProb {
+		t.Fatalf("StoreFingerprintWithStatus probation: inProb=%t err=%v, want true, nil", inProb, err)
+	}
+	banID := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: dev, TTLMs: (48 * time.Hour).Milliseconds()}
+	if _, err := s.PutBan(ctx, opentivec.Ban{Host: owner}, []opentivec.Identifier{banID}, tProb.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Past the initial 7-day baseline network window, but within 7 days of the probation report.
+	tAfter := t0.Add(7*24*time.Hour + time.Hour)
+	mr.FastForward(13 * time.Hour)
+	match, err := s.RecoverFingerprint(ctx, owner, base, net, nil, nil, tAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if match.ID != id || match.Candidate["sc"] != base["sc"] {
+		t.Fatalf("RecoverFingerprint after probation refresh = %+v, want id=%q with baseline preserved", match, id)
+	}
+}

@@ -2417,6 +2417,9 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 			if err != nil {
 				return 0, false, err
 			}
+			if err := s.recordNetworkObservation(ctx, owner, deviceDigest, network, now); err != nil {
+				return 0, false, err
+			}
 			return churn, true, nil
 		}
 	}
@@ -2425,29 +2428,36 @@ func (s *Store) StoreFingerprintWithStatus(ctx context.Context, owner, deviceDig
 	if err != nil {
 		return 0, false, err
 	}
+	if err := s.recordNetworkObservation(ctx, owner, deviceDigest, network, now); err != nil {
+		return 0, false, err
+	}
+	return churn, false, nil
+}
+
+func (s *Store) recordNetworkObservation(ctx context.Context, owner, deviceDigest, network string, now time.Time) error {
 	if network == "" {
-		return churn, false, nil
+		return nil
 	}
 	// The network index lives in another Cluster slot, so it cannot join the transaction.
 	nk := s.netKey(owner, network)
 	observedMs := now.UnixMilli()
 	if err := s.recordNetworkIndex(ctx, nk, deviceDigest, observedMs, maxPerNetwork, now); err != nil {
-		return 0, false, err
+		return err
 	}
 	if err := updateDeviceNetworkScript.Run(ctx, s.client, []string{s.deviceNetworksKey(deviceDigest)},
 		owner, observedMs, network, networkTTL.Milliseconds()).Err(); err != nil {
-		return 0, false, err
+		return err
 	}
 	flagged, err := s.flaggedDevices(ctx, owner, []string{deviceDigest})
 	if err != nil {
-		return 0, false, err
+		return err
 	}
 	if flagged[deviceDigest] {
 		if err := s.recordNetworkIndex(ctx, s.flaggedNetKey(owner, network), deviceDigest, observedMs, maxPerNetwork, now); err != nil {
-			return 0, false, err
+			return err
 		}
 	}
-	return churn, false, nil
+	return nil
 }
 
 var networkIndexScript = goredis.NewScript(`
