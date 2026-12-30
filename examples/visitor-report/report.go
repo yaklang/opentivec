@@ -846,6 +846,29 @@ func gpuShort(gpu string) string {
 	if strings.Contains(gpu, "SwiftShader") {
 		return "SwiftShader（软件模拟）"
 	}
+	lower := strings.ToLower(gpu)
+	if strings.Contains(lower, ", or similar") {
+		for _, vendor := range []struct {
+			label string
+			words []string
+		}{
+			{"NVIDIA", []string{"nvidia", "geforce"}},
+			{"AMD", []string{"amd", "radeon"}},
+			{"Intel", []string{"intel"}},
+			{"Apple", []string{"apple"}},
+			{"Qualcomm", []string{"qualcomm", "adreno"}},
+			{"ARM", []string{"mali", "arm"}},
+		} {
+			if slices.ContainsFunc(vendor.words, func(w string) bool { return strings.Contains(lower, w) }) {
+				return vendor.label + " 系列（浏览器隐藏了具体型号）"
+			}
+		}
+		trimmed := strings.TrimSpace(before(before(before(gpu, ", or similar"), " (0x"), " Direct3D"))
+		if trimmed == "" {
+			return ""
+		}
+		return trimmed + "（浏览器隐藏了具体型号）"
+	}
 	// ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)
 	if inner, ok := strings.CutPrefix(gpu, "ANGLE ("); ok {
 		if parts := strings.SplitN(inner, ", ", 3); len(parts) > 1 {
@@ -867,6 +890,8 @@ func gpuNote(gpu string) string {
 		return "CPU 在代替显卡画图：常见于虚拟机、服务器和无头浏览器"
 	case has("vmware", "virtualbox", "parallels", "virgl"):
 		return "虚拟机的显卡"
+	case has(", or similar"):
+		return "浏览器防指纹策略隐藏了真实型号，只保留厂商并归桶成代表型号（常见于 Firefox）"
 	case has("geforce", "radeon rx", "arc(tm) a", "arc(tm) b"):
 		return "独立显卡，应该是实体电脑"
 	case has("apple m"):
