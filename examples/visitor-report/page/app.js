@@ -186,31 +186,29 @@
   function simPct(sim) {
     const thr = Math.round((sim.threshold || 0.82) * 100);
     const pct = Math.round(sim.score * 100);
-    if (!sim.coarse && !sim.meetsScore && pct >= thr) return Math.floor(sim.score * 100);
+    if (!sim.meetsScore && pct >= thr) return Math.floor(sim.score * 100);
     return pct;
   }
 
   function renderSimilarity(sim) {
     const thr = Math.round((sim.threshold || 0.82) * 100);
-    const hasScore = typeof sim.score === "number";
+    const hasScore = typeof sim.score === "number" && sim.detail;
+    if (sim.target === "machine" && !hasScore) {
+      const head = el("div", "sim-head", el("span", "", sim.label), el("span", "note", "环境关联"));
+      return el("div", "sim-box", head, el("div", "soft", "跨浏览器静态指纹差异大，本次靠 UDP 出口与系统环境关联"));
+    }
     const pct = hasScore ? simPct(sim) : 0;
-    const strong = hasScore && !sim.coarse && (sim.meetsScore || sim.hardwareCore || sim.target === "self");
+    const strong = hasScore && (sim.meetsScore || sim.hardwareCore || sim.target === "self");
     const fill = el("div", strong ? "sim-fill on" : "sim-fill");
     fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
     const mark = el("i", "sim-mark");
     mark.style.left = `${thr}%`;
     mark.title = `关联阈值 ${thr}%`;
     const bar = el("div", "sim-bar", fill, mark);
-    const badge = !hasScore ? "—" : sim.coarse ? `约 ${pct}%` : `${pct}%`;
-    const head = el("div", "sim-head", el("span", "", sim.label), el("b", "mono", badge));
+    const head = el("div", "sim-head", el("span", "", sim.label), el("b", "mono", hasScore ? `${pct}%` : "—"));
     const body = el("div", "sim-box", head, bar);
     if (!hasScore) {
       body.append(el("div", "soft", `未达到 ${thr}% 加权阈值或核心硬件一致条件，按独立设备处理`));
-    } else if (sim.coarse || !sim.detail) {
-      const note = sim.target === "machine"
-        ? (sim.meetsScore ? "未满足全部指纹关联条件，靠出口与环境关联" : "跨浏览器指纹差异大，靠出口与环境关联")
-        : (sim.meetsScore ? `未满足其他关联条件（阈值 ${thr}%）` : `低于 ${thr}% 关联阈值，按独立设备处理`);
-      body.append(el("div", "soft", note));
     } else {
       const d = sim.detail;
       body.append(el("div", "soft", `${d.equal}/${d.common} 项相同 · 权重 ${d.weightEqual}/${d.weightTotal}`));

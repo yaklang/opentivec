@@ -391,7 +391,7 @@ func TestSimilaritySummaryAndPrivacy(t *testing.T) {
 	pcMinor["sq"] = "sq2"
 	v2 := visit{id: "v2", at: now.Add(time.Minute), ip: exit, device: "d1", credential: "c1", stun: []string{exit}, features: pcMinor}
 	rSelf := buildReport(v2, []visit{v1, v2})
-	if rSelf.Similarity == nil || rSelf.Similarity.Target != "self" || rSelf.Similarity.Coarse || !rSelf.Similarity.MeetsScore ||
+	if rSelf.Similarity == nil || rSelf.Similarity.Target != "self" || !rSelf.Similarity.MeetsScore ||
 		rSelf.Similarity.Detail == nil || rSelf.Similarity.Detail.Equal != 23 || rSelf.Similarity.Detail.Common != 24 ||
 		rSelf.Similarity.Detail.WeightEqual != 48 || rSelf.Similarity.Detail.WeightTotal != 49 ||
 		rSelf.Similarity.Detail.Tiers[0] != [2]int{9, 9} || rSelf.Similarity.Detail.Tiers[2] != [2]int{7, 8} {
@@ -412,24 +412,26 @@ func TestSimilaritySummaryAndPrivacy(t *testing.T) {
 		}
 	}
 
-	// 3. Cross-browser same machine (no alike visit): coarse score only once common >= MinCommon, no detail counts.
+	// 3. Cross-browser same machine (no alike visit): returns target="machine" with NO numeric score
+	// or detail so another credential's features cannot be probed even after machine linking.
 	ff := maps.Clone(phone)
 	ff["pf"], ff["tz"], ff["sc"], ff["pr"] = "pf1", "tz1", "sc1", "pr1"
 	vFF := visit{id: "vff", at: now.Add(3 * time.Minute), ip: exit, device: "dff", credential: "cff", stun: []string{exit}, peers: []string{"d1"}, features: ff}
 	rMach := buildReport(vFF, []visit{v1, vFF})
-	if rMach.Similarity == nil || rMach.Similarity.Target != "machine" || !rMach.Similarity.Coarse || rMach.Similarity.Score == nil || rMach.Similarity.Detail != nil || rMach.Compared != "" {
+	if rMach.Similarity == nil || rMach.Similarity.Target != "machine" || rMach.Similarity.Score != nil || rMach.Similarity.Detail != nil || rMach.Compared != "" {
 		t.Fatalf("machine similarity mismatch: sim=%+v compared=%q", rMach.Similarity, rMach.Compared)
 	}
-	rawMach, _ := json.Marshal(rMach.Similarity)
-	if strings.Contains(string(rawMach), `"detail"`) || strings.Contains(string(rawMach), `"tiers"`) {
-		t.Errorf("machine similarity leaked detail: %s", rawMach)
-	}
-
-	// 3b. Linked machine peer with single-feature probe (< MinCommon): must NOT leak a score.
-	vMachProbe := visit{id: "vmp", at: now.Add(4 * time.Minute), ip: exit, device: "dmp", credential: "cmp", stun: []string{exit}, peers: []string{"d1"}, features: fingerprint.Features{"gl": "g1"}}
-	rMachProbe := buildReport(vMachProbe, []visit{v1, vMachProbe})
-	if rMachProbe.Similarity == nil || rMachProbe.Similarity.Target != "none" || rMachProbe.Similarity.Score != nil {
-		t.Fatalf("single-feature machine probe leaked score: %+v", rMachProbe.Similarity)
+	// Probing a single feature (matching vs wrong) after linking must produce byte-identical JSON.
+	probeMatch := maps.Clone(ff)
+	probeMatch["gl"] = "g1"
+	probeMiss := maps.Clone(ff)
+	probeMiss["gl"] = "wrong"
+	vMachHit := visit{id: "vmh", at: now.Add(4 * time.Minute), ip: exit, device: "dmh", credential: "cmh", stun: []string{exit}, peers: []string{"d1"}, features: probeMatch}
+	vMachMiss := visit{id: "vmm", at: now.Add(4 * time.Minute), ip: exit, device: "dmm", credential: "cmm", stun: []string{exit}, peers: []string{"d1"}, features: probeMiss}
+	rawMachHit, _ := json.Marshal(buildReport(vMachHit, []visit{v1, vMachHit}).Similarity)
+	rawMachMiss, _ := json.Marshal(buildReport(vMachMiss, []visit{v1, vMachMiss}).Similarity)
+	if string(rawMachHit) != string(rawMachMiss) || strings.Contains(string(rawMachHit), `"score"`) || strings.Contains(string(rawMachHit), `"detail"`) {
+		t.Fatalf("machine similarity oracle detected: hit=%s miss=%s", rawMachHit, rawMachMiss)
 	}
 
 	// 3c. Consistency when both an alike visitor AND a cross-engine machine peer exist:

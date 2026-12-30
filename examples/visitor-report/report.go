@@ -112,7 +112,6 @@ type similarity struct {
 	MeetsScore   bool              `json:"meetsScore,omitempty"`
 	Detail       *similarityDetail `json:"detail,omitempty"`
 	HardwareCore bool              `json:"hardwareCore,omitempty"`
-	Coarse       bool              `json:"coarse,omitempty"`
 }
 
 type report struct {
@@ -484,10 +483,10 @@ func prompt(v visit, r report) string {
 	if s := r.Similarity; s != nil {
 		thr := int(math.Round(s.Threshold * 100))
 		switch {
-		case s.Score == nil:
+		case s.Target == "machine":
+			line("指纹相似度", s.Label+"（跨浏览器静态指纹差异大，靠 UDP 出口与系统环境关联）")
+		case s.Score == nil || s.Detail == nil:
 			line("指纹相似度", fmt.Sprintf("%s（未达到 %d%% 关联阈值或核心硬件一致条件）", s.Label, thr))
-		case s.Coarse || s.Detail == nil:
-			line("指纹相似度", fmt.Sprintf("%s 约 %d%%（关联阈值 %d%%）", s.Label, int(math.Round(*s.Score*100)), thr))
 		default:
 			d := s.Detail
 			pct := displaySimPct(*s.Score, s.Threshold, s.MeetsScore)
@@ -535,8 +534,8 @@ func displaySimPct(score, threshold float64, meets bool) int {
 // buildSimilarity summarizes the weighted fingerprint score for the UI.
 // Priority matches `compared` (self -> alike) so the sidebar card, small fingerprint, and
 // feature table always describe the same visit. Cross-browser machine peers (when no alike
-// visit exists) return only a 5%-rounded score once at least MinCommon features overlap, and
-// unlinked visitors receive no numeric score at all to prevent feature-probing oracles.
+// visit exists) and unlinked visitors receive no numeric score at all, eliminating feature-
+// probing side channels against other credentials' fingerprints.
 func buildSimilarity(v visit, past []visit, last *visit, best *match) *similarity {
 	if len(v.features) == 0 {
 		return nil
@@ -553,17 +552,10 @@ func buildSimilarity(v visit, past []visit, last *visit, best *match) *similarit
 		}
 	}
 	if peer := linkedMachinePeer(v, past); peer != nil {
-		share, _, common := fingerprint.Similarity(v.features, peer.features)
-		if common >= fingerprint.MinCommon {
-			coarse := math.Round(share*20) / 20
-			return &similarity{
-				Target:     "machine",
-				Label:      "与同机关联来访",
-				Score:      &coarse,
-				Threshold:  fingerprint.SameThreshold,
-				MeetsScore: share >= fingerprint.SameThreshold,
-				Coarse:     true,
-			}
+		return &similarity{
+			Target:    "machine",
+			Label:     "与同机关联来访",
+			Threshold: fingerprint.SameThreshold,
 		}
 	}
 	return &similarity{
