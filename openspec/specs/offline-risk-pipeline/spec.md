@@ -39,6 +39,11 @@ The risk training pipeline SHALL deduplicate replayed events by idempotency key,
 - **WHEN** `otv-train risk` or `adaptive.BuildRiskDataset` reads a clean `decision` followed by a `false_negative` `feedback` event on the same device
 - **THEN** the feedback yields a positive sample and the clean decision is quarantined, as in online training
 
+#### Scenario: Ban and external feedback share one trigger decision
+
+- **WHEN** a triggerless `ban` and `feedback` events without features resolve to the same `decision`
+- **THEN** that trigger yields one sample. A ban, lift or feedback verdict outranks a challenge outcome. Otherwise the later sample wins if the labels differ, and the heavier one if they agree
+
 #### Scenario: Training succeeds but the holdout fails
 
 - **WHEN** a candidate lacks an independent validation class or fails the holdout gate

@@ -360,3 +360,91 @@ func TestBuildRiskDatasetIncludesExternalFeedback(t *testing.T) {
 		t.Fatalf("unexpected risk dataset: %+v", ds)
 	}
 }
+
+func TestFeedbackSharesDecisionSampleWithBan(t *testing.T) {
+	ids := []telemetry.DigestRef{{Kind: "device", Digest: "d1"}}
+	at := func(d time.Duration) time.Time { return riskEpoch.Add(d) }
+	decision := telemetry.Event{
+		ID: "decision", Kind: telemetry.KindDecision, Time: riskEpoch, Owner: "app.example",
+		Decision: &telemetry.DecisionEvent{Identifiers: ids, Risk: telemetry.RiskFeatures{ProtoTamper: true}},
+	}
+	ban := telemetry.Event{
+		ID: "ban", Kind: telemetry.KindBan, Time: at(time.Minute), Owner: "app.example",
+		Ban: &telemetry.BanEvent{Scope: "app.example", EntityID: "e1", Identifiers: ids},
+	}
+	lift := telemetry.Event{
+		ID: "lift", Kind: telemetry.KindLift, Time: at(2 * time.Minute), Owner: "app.example",
+		Lift: &telemetry.LiftEvent{Scope: "app.example", EntityID: "e1", FalsePositive: true},
+	}
+	feedback := func(id string, after time.Duration, label telemetry.FeedbackLabel, outcome string, confidence float64) telemetry.Event {
+		return telemetry.Event{
+			ID: id, Kind: telemetry.KindFeedback, Time: at(after), Owner: "app.example",
+			Feedback: &telemetry.FeedbackEvent{Label: label, Outcome: outcome, Confidence: confidence, Identifiers: ids},
+		}
+	}
+	fp := feedback("fp", 3*time.Minute, telemetry.FeedbackFalsePositive, "", 0)
+	fn := feedback("fn", 3*time.Minute, telemetry.FeedbackFalseNegative, "", 0)
+	passed := feedback("passed", 3*time.Minute, telemetry.FeedbackChallengeOutcome, "passed", 0)
+
+	for _, tc := range []struct {
+		name   string
+		events []telemetry.Event
+		kind   train.RiskSampleKind
+		label  float64
+		weight float64
+	}{
+		{"false positive corrects ban", []telemetry.Event{ban, fp}, adaptive.RiskSampleExternalFalsePositive, 0, 2},
+		{"manual lift corrects ban", []telemetry.Event{ban, feedback("ml", 3*time.Minute, telemetry.FeedbackManualLift, "false_positive", 0)}, adaptive.RiskSampleExternalManualLift, 0, 2},
+		{"false negative confirms ban", []telemetry.Event{ban, fn}, adaptive.RiskSampleExternalFalseNegative, 1, 2},
+		{"weaker confirmation keeps ban", []telemetry.Event{ban, feedback("fn", 3*time.Minute, telemetry.FeedbackFalseNegative, "", 0.25)}, train.RiskSampleBanTrigger, 1, 1},
+		{"ban after false positive", []telemetry.Event{feedback("fp", 30*time.Second, telemetry.FeedbackFalsePositive, "", 0), ban}, train.RiskSampleBanTrigger, 1, 1},
+		{"challenge does not correct ban", []telemetry.Event{ban, passed}, train.RiskSampleBanTrigger, 1, 1},
+		{"ban overrides earlier challenge", []telemetry.Event{feedback("passed", 30*time.Second, telemetry.FeedbackChallengeOutcome, "passed", 0), ban}, train.RiskSampleBanTrigger, 1, 1},
+		{"false positive repeats lift", []telemetry.Event{ban, lift, fp}, train.RiskSampleFalsePositiveLift, 0, 2},
+		{"false negative overrides lift", []telemetry.Event{ban, lift, fn}, adaptive.RiskSampleExternalFalseNegative, 1, 2},
+		{"repeated false negative", []telemetry.Event{fn, feedback("fn2", 4*time.Minute, telemetry.FeedbackFalseNegative, "", 0)}, adaptive.RiskSampleExternalFalseNegative, 1, 2},
+		{"later verdict wins", []telemetry.Event{fn, feedback("fp", 4*time.Minute, telemetry.FeedbackFalsePositive, "", 0)}, adaptive.RiskSampleExternalFalsePositive, 0, 2},
+		{"verdict overrides later challenge", []telemetry.Event{fn, feedback("passed", 4*time.Minute, telemetry.FeedbackChallengeOutcome, "passed", 0)}, adaptive.RiskSampleExternalFalseNegative, 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := adaptive.BuildRiskDataset(append([]telemetry.Event{decision}, tc.events...), train.RiskDatasetOptions{})
+			if len(ds.Samples) != 1 {
+				t.Fatalf("samples = %+v, want one", ds.Samples)
+			}
+			s := ds.Samples[0]
+			if s.Kind != tc.kind || s.Label != tc.label || s.Weight != tc.weight || s.TriggerEventKey == "" {
+				t.Fatalf("sample = %+v, want %s label %v weight %v", s, tc.kind, tc.label, tc.weight)
+			}
+			lifts := 0
+			if tc.kind == train.RiskSampleFalsePositiveLift {
+				lifts = 1
+			}
+			if ds.Positives != int(tc.label) || ds.Negatives != 1-int(tc.label) || ds.FalsePositiveLifts != lifts {
+				t.Fatalf("counters do not match the sample: %+v", ds)
+			}
+		})
+	}
+}
+
+func TestLearnerCountsOneSamplePerDecision(t *testing.T) {
+	l, err := adaptive.New(adaptive.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []telemetry.DigestRef{{Kind: "device", Digest: "d1"}}
+	l.Ingest(telemetry.Event{
+		ID: "decision", Kind: telemetry.KindDecision, Time: riskEpoch, Owner: "app.example",
+		Decision: &telemetry.DecisionEvent{Identifiers: ids},
+	}, "")
+	for i, label := range []telemetry.FeedbackLabel{telemetry.FeedbackFalseNegative, telemetry.FeedbackFalsePositive} {
+		l.Ingest(telemetry.Event{
+			ID: string(label), Kind: telemetry.KindFeedback, Time: riskEpoch.Add(time.Duration(i+1) * time.Minute), Owner: "app.example",
+			Feedback: &telemetry.FeedbackEvent{Label: label, Identifiers: ids},
+		}, "")
+	}
+	rep := l.Step(riskEpoch.Add(10 * time.Minute)).Risk
+	if rep.ExternalFeedbackPositives != 0 || rep.ExternalFeedbackNegatives != 1 ||
+		rep.TrainPositives+rep.ValPositives != 0 || rep.TrainNegatives+rep.ValNegatives != 1 {
+		t.Fatalf("expected only the later verdict, got %+v", rep)
+	}
+}

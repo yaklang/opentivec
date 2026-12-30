@@ -46,10 +46,9 @@ type externalFeedbackStats struct {
 }
 
 type feedbackSupervision struct {
-	label       float64
-	weight      float64
-	kind        train.RiskSampleKind
-	isChallenge bool
+	label  float64
+	weight float64
+	kind   train.RiskSampleKind
 }
 
 func isValidFeedbackLabel(label telemetry.FeedbackLabel) bool {
@@ -169,11 +168,11 @@ func classifyAttackerVerdict(outcome string) feedbackSupervision {
 func classifyChallengeSupervision(outcome string) feedbackSupervision {
 	switch telemetry.ChallengeOutcome(outcome) {
 	case telemetry.ChallengePassed:
-		return feedbackSupervision{label: 0, weight: defaultChallengePassedWeight, kind: RiskSampleExternalChallenge, isChallenge: true}
+		return feedbackSupervision{label: 0, weight: defaultChallengePassedWeight, kind: RiskSampleExternalChallenge}
 	case telemetry.ChallengeFailed:
-		return feedbackSupervision{label: 1, weight: defaultChallengeFailedWeight, kind: RiskSampleExternalChallenge, isChallenge: true}
+		return feedbackSupervision{label: 1, weight: defaultChallengeFailedWeight, kind: RiskSampleExternalChallenge}
 	case telemetry.ChallengeExpired:
-		return feedbackSupervision{label: 1, weight: defaultChallengeExpiredWeight, kind: RiskSampleExternalChallenge, isChallenge: true}
+		return feedbackSupervision{label: 1, weight: defaultChallengeExpiredWeight, kind: RiskSampleExternalChallenge}
 	default:
 		return feedbackSupervision{}
 	}
@@ -396,6 +395,7 @@ type feedbackMergeState struct {
 	posCutoff  time.Time
 	behaviors  map[string]infer.RiskBehaviorInput
 	stats      externalFeedbackStats
+	byTrigger  map[string]int // trigger event key -> index of its sample
 }
 
 func mergeExternalFeedback(
@@ -434,6 +434,12 @@ func mergeExternalFeedback(
 		triggerWin: triggerWin,
 		posCutoff:  posCutoff,
 		behaviors:  make(map[string]infer.RiskBehaviorInput),
+		byTrigger:  make(map[string]int),
+	}
+	for i, s := range ds.Samples {
+		if s.TriggerEventKey != "" {
+			st.byTrigger[s.TriggerEventKey] = i
+		}
 	}
 	for _, ev := range fbCtx.fbEvents {
 		st.appendEvent(ev)
@@ -661,31 +667,80 @@ func (st *feedbackMergeState) appendEvent(ev telemetry.Event) {
 		st.ds.LossTaintedBans++
 		return
 	}
-	evKey := telemetry.EventKey(ev)
-	st.ds.Samples = append(st.ds.Samples, train.RiskSample{
+	sample := train.RiskSample{
 		Owner:           owner,
 		EntityKey:       entKey,
-		EventKey:        evKey,
+		EventKey:        telemetry.EventKey(ev),
 		TriggerEventKey: trigKey,
 		Kind:            sup.kind,
 		Input:           toInferRiskInput(feats),
 		Label:           sup.label,
 		Weight:          sup.weight,
 		Time:            ev.Time,
-	})
-	if beh != nil {
-		st.behaviors[evKey] = toInferRiskBehavior(*beh)
 	}
-	if sup.isChallenge {
-		st.stats.challenges++
-	}
-	if sup.label >= 0.5 {
-		st.ds.Positives++
-		st.stats.positives++
+	if !st.putSample(sample) {
 		return
 	}
-	st.ds.Negatives++
-	st.stats.negatives++
+	if beh != nil {
+		st.behaviors[sample.EventKey] = toInferRiskBehavior(*beh)
+	}
+}
+
+// putSample adds s. If a ban or other feedback already uses the same decision as its trigger, only
+// the sample that takes precedence stays, so that no trigger counts twice or under both labels.
+func (st *feedbackMergeState) putSample(s train.RiskSample) bool {
+	i, taken := st.byTrigger[s.TriggerEventKey]
+	switch {
+	case !taken:
+		if s.TriggerEventKey != "" {
+			st.byTrigger[s.TriggerEventKey] = len(st.ds.Samples)
+		}
+		st.ds.Samples = append(st.ds.Samples, s)
+	case supersedes(s, st.ds.Samples[i]):
+		st.count(st.ds.Samples[i], -1)
+		delete(st.behaviors, st.ds.Samples[i].EventKey)
+		st.ds.Samples[i] = s
+	default:
+		return false
+	}
+	st.count(s, 1)
+	return true
+}
+
+// supersedes reports whether feedback sample s replaces old, which came from the same decision.
+// A verdict outranks a challenge outcome. Otherwise the heavier sample stays if the labels agree,
+// and the later one if they do not.
+func supersedes(s, old train.RiskSample) bool {
+	challenge := s.Kind == RiskSampleExternalChallenge
+	if challenge != (old.Kind == RiskSampleExternalChallenge) {
+		return !challenge
+	}
+	if s.Label == old.Label {
+		return s.Weight > old.Weight
+	}
+	return !s.Time.Before(old.Time)
+}
+
+// count adds n to the counters that s belongs to.
+func (st *feedbackMergeState) count(s train.RiskSample, n int) {
+	external := s.Kind != train.RiskSampleBanTrigger && s.Kind != train.RiskSampleFalsePositiveLift
+	if s.Kind == RiskSampleExternalChallenge {
+		st.stats.challenges += n
+	}
+	if s.Kind == train.RiskSampleFalsePositiveLift {
+		st.ds.FalsePositiveLifts += n
+	}
+	if s.Label >= 0.5 {
+		st.ds.Positives += n
+		if external {
+			st.stats.positives += n
+		}
+		return
+	}
+	st.ds.Negatives += n
+	if external {
+		st.stats.negatives += n
+	}
 }
 
 func resolveFeedbackFeatures(
