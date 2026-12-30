@@ -291,4 +291,41 @@ func TestLinkMachineRespectsCustomProfileAndThreeWayMix(t *testing.T) {
 	if err != nil || !slices.Equal(got, []string{idSaf}) {
 		t.Fatalf("three-way mixed sightings: got=%v want [%s], err=%v", got, idSaf, err)
 	}
+
+	// Case L (R1): standard SameMachine match must always rank ahead of a more recent hardware-only match.
+	now := time.Now()
+	engRank, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret", Store: memory.New(),
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idSelfOld, idColleagueExt, idSelfCleared := opentivec.NewDeviceID(), opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = engRank.LinkMachines(t.Context(), reqWith(idSelfOld), exit, laptopChrome)
+	now = now.Add(time.Minute)
+	_, _ = engRank.LinkMachines(t.Context(), reqWith(idColleagueExt), exit, chromeExt)
+	now = now.Add(time.Minute)
+	gotRank, err := engRank.LinkMachines(t.Context(), reqWith(idSelfCleared), exit, laptopChrome)
+	if err != nil || len(gotRank) != 2 || gotRank[0] != idSelfOld || gotRank[1] != idColleagueExt {
+		t.Fatalf("standard match must outrank newer hardware-only match: got=%v want [%s %s], err=%v", gotRank, idSelfOld, idColleagueExt, err)
+	}
+
+	// Case K3 (R2): mutually incompatible hardware-only candidates must be dropped rather than picking one arbitrarily.
+	engConflict, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candX := with(laptopChrome, fingerprint.Features{"pr": "1", "cv": "cv-x", "tz": "tz-x", "sc": "1280x720"})
+	candY := with(laptopChrome, fingerprint.Features{"pr": "1", "cv": "cv-y", "tz": "tz-y", "sc": "1280x720"})
+	candZ := with(laptopChrome, fingerprint.Features{"pr": "2", "cv": "cv-z", "tz": "tz-z", "sc": "1920x1080"})
+	if !fingerprint.SameHardware(candX, candZ) || !fingerprint.SameHardware(candY, candZ) || fingerprint.SameHardware(candX, candY) {
+		t.Fatal("precondition failed for K3")
+	}
+	idX, idY, idZ := opentivec.NewDeviceID(), opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = engConflict.LinkMachines(t.Context(), reqWith(idX), exit, candX)
+	_, _ = engConflict.LinkMachines(t.Context(), reqWith(idY), exit, candY)
+	if gotK3, err := engConflict.LinkMachines(t.Context(), reqWith(idZ), exit, candZ); err != nil || len(gotK3) != 0 {
+		t.Fatalf("conflicting hardware-only candidates returned %v, want empty, err=%v", gotK3, err)
+	}
 }

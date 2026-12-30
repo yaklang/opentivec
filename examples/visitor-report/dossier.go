@@ -303,8 +303,8 @@ func machineMatchBasis(a, b visit) (int, string) {
 		}
 		return 1, "UDP 出口和核心硬件、渲染指纹全部一致，即使改了时区、语言或屏幕也能看出。同一网络里型号和配置相同的两台机器也会这样。"
 	}
-	// Fallback when features were omitted (e.g. minimal unit tests) or earlier visits used matching env.
-	return 2, "UDP 出口、系统平台、时区和屏幕都一致。同一网络里配置相同的两台机器也会这样。"
+	// Fallback when features were omitted or earlier visits matched under another view of the device.
+	return 2, "UDP 出口一致，之前的比对认为可能是同一台机器。同一网络里配置相同的两台机器也会这样。"
 }
 
 // sameNetworkClient falls back to server-observed transport and HTTP fingerprints when at least one
