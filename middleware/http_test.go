@@ -720,6 +720,37 @@ func TestReportHandlerChallengeAndEmbeddedSignals(t *testing.T) {
 	if err := json.Unmarshal(replayRec.Body.Bytes(), &retryResp); err != nil || retryResp.C == "" || retryResp.C == chResp.C {
 		t.Fatalf("expected fresh retryable challenge on 403: body=%q err=%v", replayRec.Body.String(), err)
 	}
+
+	// 7. Capacity exhaustion returns 503 without issuing a new challenge or cookie.
+	hCap := New(eng)
+	hCap.ReportVerifier = collect.NewReportVerifier("secret", collect.ReportVerifierOptions{
+		BaseDifficulty:     8,
+		MaxChallenges:      16,
+		MaxChallengesPerIP: 1,
+		Now:                func() time.Time { return now },
+	})
+	c1, d1 := hCap.ReportVerifier.Issue(collect.ReportContext{Owner: "example.com", ClientIP: "192.0.2.1", UserAgent: "Mozilla/5.0 Chrome/131.0.0.0"})
+	n1 := collect.SolveReportChallenge(c1, rawF, "", d1)
+	okReq := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report",
+		strings.NewReader(`{"type":"finger","data":{"f":"`+rawF+`","c":"`+c1+`","n":"`+n1+`"}}`))
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+	okRec := httptest.NewRecorder()
+	hCap.ReportHandler()(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("first report under cap failed: code=%d", okRec.Code)
+	}
+	c2, d2 := hCap.ReportVerifier.Issue(collect.ReportContext{Owner: "example.com", ClientIP: "192.0.2.1", UserAgent: "Mozilla/5.0 Chrome/131.0.0.0"})
+	n2 := collect.SolveReportChallenge(c2, rawF, "", d2)
+	overReq := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report",
+		strings.NewReader(`{"type":"finger","data":{"f":"`+rawF+`","c":"`+c2+`","n":"`+n2+`"}}`))
+	overReq.Header.Set("Content-Type", "application/json")
+	overReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+	overRec := httptest.NewRecorder()
+	hCap.ReportHandler()(overRec, overReq)
+	if overRec.Code != http.StatusServiceUnavailable || len(overRec.Result().Cookies()) != 0 || strings.Contains(overRec.Body.String(), `"c"`) {
+		t.Fatalf("capacity exceeded: code=%d cookies=%d body=%q", overRec.Code, len(overRec.Result().Cookies()), overRec.Body.String())
+	}
 }
 
 func TestHandlerAllowedHosts(t *testing.T) {

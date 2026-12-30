@@ -96,10 +96,11 @@ func TestReportVerifierLifecycleAndBindings(t *testing.T) {
 func TestReportVerifierStatelessIssueFloodAndFailClosedConsumedCap(t *testing.T) {
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	v := NewReportVerifier("flood-secret", ReportVerifierOptions{
-		BaseDifficulty: 8,
-		MaxDifficulty:  32, // must be capped to maxChallengeDifficulty (20)
-		MaxChallenges:  2,
-		Now:            func() time.Time { return now },
+		BaseDifficulty:     8,
+		MaxDifficulty:      32, // must be capped to maxChallengeDifficulty (20)
+		MaxChallenges:      2,
+		MaxChallengesPerIP: 2,
+		Now:                func() time.Time { return now },
 	})
 	if v.maxDifficulty != maxChallengeDifficulty {
 		t.Fatalf("maxDifficulty = %d, want capped %d", v.maxDifficulty, maxChallengeDifficulty)
@@ -126,8 +127,8 @@ func TestReportVerifierStatelessIssueFloodAndFailClosedConsumedCap(t *testing.T)
 	}
 	t3, d3 := v.Issue(victimCtx)
 	n3 := SolveReportChallenge(t3, "gl:33333333", "", d3)
-	if v.Verify(victimCtx, t3, n3, "gl:33333333", "") {
-		t.Fatal("expected fail-closed when consumed map is full of unexpired IDs")
+	if st := v.VerifyStatus(victimCtx, t3, n3, "gl:33333333", ""); st != ChallengeCapacityExceeded {
+		t.Fatalf("expected ChallengeCapacityExceeded when consumed map is full, got %v", st)
 	}
 	if v.Verify(victimCtx, victimTok, victimNonce, "gl:11111111", "") {
 		t.Fatal("replay reopened while consumed map is full")
@@ -139,6 +140,54 @@ func TestReportVerifierStatelessIssueFloodAndFailClosedConsumedCap(t *testing.T)
 	n4 := SolveReportChallenge(t4, "gl:44444444", "", d4)
 	if !v.Verify(victimCtx, t4, n4, "gl:44444444", "") {
 		t.Fatal("expected verification to recover after expired consumed entries are swept")
+	}
+}
+
+func TestReportVerifierPerIPQuotaAndCreditCapIsolateFlooder(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	v := NewReportVerifier("quota-secret", ReportVerifierOptions{
+		BaseDifficulty:      8,
+		MaxDifficulty:       12,
+		EscalationThreshold: 2,
+		MaxRateCredits:      3,
+		MaxChallenges:       64,
+		MaxChallengesPerIP:  6,
+		Now:                 func() time.Time { return now },
+	})
+
+	flooder := ReportContext{Owner: "example.com", ClientIP: "203.0.113.50", UserAgent: "Solver"}
+	victim := ReportContext{Owner: "example.com", ClientIP: "198.51.100.88", UserAgent: "Chrome"}
+
+	// First 3 solves credit back the counter (staying at base 8); after MaxRateCredits=3 is exhausted,
+	// difficulty escalates; after MaxChallengesPerIP=6, the flooder is capped with ChallengeCapacityExceeded.
+	var sawEscalation bool
+	for i := range 6 {
+		tok, diff := v.Issue(flooder)
+		if diff > 8 {
+			sawEscalation = true
+		}
+		nonce := SolveReportChallenge(tok, "gl:11111111", "", diff)
+		if st := v.VerifyStatus(flooder, tok, nonce, "gl:11111111", ""); st != ChallengeOK {
+			t.Fatalf("flooder solve %d failed before per-IP cap: status=%v", i, st)
+		}
+	}
+	if !sawEscalation {
+		t.Fatal("expected difficulty escalation once MaxRateCredits was exhausted")
+	}
+	tokOver, diffOver := v.Issue(flooder)
+	nonceOver := SolveReportChallenge(tokOver, "gl:11111111", "", diffOver)
+	if st := v.VerifyStatus(flooder, tokOver, nonceOver, "gl:11111111", ""); st != ChallengeCapacityExceeded {
+		t.Fatalf("flooder beyond MaxChallengesPerIP: got %v, want ChallengeCapacityExceeded", st)
+	}
+
+	// Another IP remains completely unaffected at BaseDifficulty.
+	vTok, vDiff := v.Issue(victim)
+	if vDiff != 8 {
+		t.Fatalf("victim difficulty = %d, want 8", vDiff)
+	}
+	vNonce := SolveReportChallenge(vTok, "gl:22222222", "", vDiff)
+	if st := v.VerifyStatus(victim, vTok, vNonce, "gl:22222222", ""); st != ChallengeOK {
+		t.Fatalf("victim blocked by flooder's per-IP cap: status=%v", st)
 	}
 }
 

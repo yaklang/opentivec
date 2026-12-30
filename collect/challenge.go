@@ -20,9 +20,24 @@ const (
 	maxChallengeDifficulty              = 20
 	defaultChallengeEscalationThreshold = 3
 	defaultChallengeRateWindow          = 10 * time.Minute
-	defaultMaxReportChallenges          = 10000
+	defaultChallengeMaxRateCredits      = 64
+	defaultMaxReportChallenges          = 200000
+	defaultMaxReportChallengesPerIPCap  = 4096
 	challengeClockSkew                  = 5 * time.Second
 	maxChallengeNonceLen                = 64
+)
+
+// ChallengeStatus distinguishes verification success, invalid/replayed proofs, and capacity rejection.
+type ChallengeStatus int
+
+const (
+	// ChallengeOK indicates the challenge and proof-of-work were valid and consumed.
+	ChallengeOK ChallengeStatus = iota
+	// ChallengeInvalid indicates an invalid, expired, mismatched, or replayed challenge/proof.
+	ChallengeInvalid
+	// ChallengeCapacityExceeded indicates the verifier's per-IP or global replay table is full
+	// of unexpired entries and cannot accept additional verified challenges until old ones expire.
+	ChallengeCapacityExceeded
 )
 
 // ReportContext binds a report challenge to the request's scope and client network/stack traits.
@@ -48,14 +63,23 @@ type ReportVerifierOptions struct {
 	MaxDifficulty int
 	// EscalationThreshold is how many unsolved challenges a single IP may accumulate within
 	// RateWindow before difficulty starts escalating (+1 bit every 2 extra requests). Defaults to 3.
-	// Verified challenges credit back the IP's counter so shared NATs stay at BaseDifficulty.
+	// Verified challenges credit back the IP's counter up to MaxRateCredits per RateWindow so
+	// normal shared NATs stay at BaseDifficulty without letting one IP solve indefinitely at base difficulty.
 	EscalationThreshold int
+	// MaxRateCredits caps how many successful verifications from one IP credit back its escalation
+	// counter within a single RateWindow. Defaults to 64; set negative for unlimited credits.
+	MaxRateCredits int
 	// RateWindow is the sliding window for per-IP difficulty escalation. Defaults to 10 minutes.
 	RateWindow time.Duration
-	// MaxChallenges bounds unexpired consumed challenge IDs kept for replay protection.
+	// MaxChallenges bounds total unexpired consumed challenge IDs kept for replay protection
+	// per TTL per instance (a large distributed flood across many IPs can still reach this cap).
 	// When full of unexpired IDs, Verify fails closed rather than evicting unexpired entries.
-	// Defaults to 10000.
+	// Defaults to 200000 (~3300 verified reports/sec at the default 1-minute TTL).
 	MaxChallenges int
+	// MaxChallengesPerIP bounds unexpired consumed challenge IDs held by any single ClientIP so
+	// one IP cannot fill the global replay table and deny other IPs. Defaults to
+	// min(4096, max(1, MaxChallenges/16)); set negative to disable the per-IP cap.
+	MaxChallengesPerIP int
 	// BindIP and BindUA control whether ClientIP and UserAgent are bound into the challenge
 	// signature. Nil defaults to true.
 	BindIP *bool
@@ -81,23 +105,32 @@ type ReportVerifier struct {
 	baseDifficulty      int
 	maxDifficulty       int
 	escalationThreshold int
+	maxRateCredits      int
 	rateWindow          time.Duration
 	maxChallenges       int
+	maxChallengesPerIP  int
 	bindIP              bool
 	bindUA              bool
 	bindJA4             bool
 	now                 func() time.Time
 
-	mu         sync.Mutex
-	consumed   map[string]time.Time
-	lastSweep  time.Time
-	rateActive map[string]*ipRateEntry
-	rateOld    map[string]*ipRateEntry
+	mu           sync.Mutex
+	consumed     map[string]consumedChallengeEntry
+	consumedByIP map[string]int
+	lastSweep    time.Time
+	rateActive   map[string]*ipRateEntry
+	rateOld      map[string]*ipRateEntry
+}
+
+type consumedChallengeEntry struct {
+	issuedAt time.Time
+	ipKey    string
 }
 
 type ipRateEntry struct {
 	windowStart time.Time
 	count       int
+	credits     int
 }
 
 // NewReportVerifier creates a ReportVerifier keyed with secret. When secret is empty, a random
@@ -141,6 +174,10 @@ func NewReportVerifier(secret string, opts ...ReportVerifierOptions) *ReportVeri
 	if escThresh <= 0 {
 		escThresh = defaultChallengeEscalationThreshold
 	}
+	maxCredits := cfg.MaxRateCredits
+	if maxCredits == 0 {
+		maxCredits = defaultChallengeMaxRateCredits
+	}
 	rateWindow := cfg.RateWindow
 	if rateWindow <= 0 {
 		rateWindow = defaultChallengeRateWindow
@@ -148,6 +185,12 @@ func NewReportVerifier(secret string, opts ...ReportVerifierOptions) *ReportVeri
 	maxCh := cfg.MaxChallenges
 	if maxCh <= 0 {
 		maxCh = defaultMaxReportChallenges
+	}
+	maxPerIP := cfg.MaxChallengesPerIP
+	if maxPerIP == 0 {
+		maxPerIP = min(defaultMaxReportChallengesPerIPCap, max(1, maxCh/16))
+	} else if maxPerIP > maxCh {
+		maxPerIP = maxCh
 	}
 	bindIP := cfg.BindIP == nil || *cfg.BindIP
 	bindUA := cfg.BindUA == nil || *cfg.BindUA
@@ -163,8 +206,10 @@ func NewReportVerifier(secret string, opts ...ReportVerifierOptions) *ReportVeri
 		baseDifficulty:      baseDiff,
 		maxDifficulty:       maxDiff,
 		escalationThreshold: escThresh,
+		maxRateCredits:      maxCredits,
 		rateWindow:          rateWindow,
 		maxChallenges:       maxCh,
+		maxChallengesPerIP:  maxPerIP,
 		bindIP:              bindIP,
 		bindUA:              bindUA,
 		bindJA4:             bindJA4,
@@ -196,55 +241,91 @@ func (v *ReportVerifier) Issue(ctx ReportContext) (token string, difficulty int)
 // Verify validates that token was issued by v for ctx, has not expired or been consumed yet,
 // and that nonce satisfies the PoW target over (token, rawFeatures, canonicalSignals).
 // On success, the challenge ID is atomically recorded in the consumed set until TTL expiry and
-// the client IP's escalation counter is credited back.
+// the client IP's escalation counter is credited back up to MaxRateCredits per RateWindow.
 func (v *ReportVerifier) Verify(ctx ReportContext, token, nonce, rawFeatures, canonicalSignals string) bool {
+	return v.VerifyStatus(ctx, token, nonce, rawFeatures, canonicalSignals) == ChallengeOK
+}
+
+// VerifyStatus performs the same validation as Verify while distinguishing invalid/replayed proofs
+// (ChallengeInvalid) from per-IP or global replay-table saturation (ChallengeCapacityExceeded).
+func (v *ReportVerifier) VerifyStatus(ctx ReportContext, token, nonce, rawFeatures, canonicalSignals string) ChallengeStatus {
 	if v == nil || token == "" || len(nonce) > maxChallengeNonceLen {
-		return false
+		return ChallengeInvalid
 	}
 	idHex, issuedMs, difficulty, sig, ok := parseChallengeToken(token)
 	if !ok {
-		return false
+		return ChallengeInvalid
 	}
 	now := v.now()
 	issuedAt := time.UnixMilli(issuedMs)
 	if now.Sub(issuedAt) > v.ttl || issuedAt.Sub(now) > challengeClockSkew {
-		return false
+		return ChallengeInvalid
 	}
 	payload := token[:len(token)-len(sig)-1]
 	expectedSig := v.signChallenge(payload, v.contextBinding(ctx))
 	if !hmac.Equal([]byte(sig), []byte(expectedSig)) {
-		return false
+		return ChallengeInvalid
 	}
 	if difficulty > 0 {
 		if nonce == "" || !verifyProofOfWork(token, rawFeatures, canonicalSignals, nonce, difficulty) {
-			return false
+			return ChallengeInvalid
 		}
 	}
 
+	ipKey := strings.TrimSpace(ctx.ClientIP)
+
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	// Re-read current time under the lock so a token cannot expire while waiting for the mutex
+	// and slip past a concurrent sweep of expired consumed IDs.
+	now = v.now()
+	if now.Sub(issuedAt) > v.ttl || issuedAt.Sub(now) > challengeClockSkew {
+		return ChallengeInvalid
+	}
 	if v.consumed == nil {
-		v.consumed = make(map[string]time.Time)
+		v.consumed = make(map[string]consumedChallengeEntry)
+		v.consumedByIP = make(map[string]int)
 	}
 	if _, replayed := v.consumed[idHex]; replayed {
-		return false
+		return ChallengeInvalid
 	}
-	if len(v.consumed) >= v.maxChallenges || (!v.lastSweep.IsZero() && now.Sub(v.lastSweep) >= v.ttl) {
-		for k, ts := range v.consumed {
-			if now.Sub(ts) > v.ttl {
+
+	atGlobalCap := len(v.consumed) >= v.maxChallenges
+	atIPCap := v.maxChallengesPerIP > 0 && ipKey != "" && v.consumedByIP[ipKey] >= v.maxChallengesPerIP
+	sweepInterval := min(v.ttl/4, time.Second)
+	if sweepInterval <= 0 {
+		sweepInterval = time.Millisecond
+	}
+	if v.lastSweep.IsZero() {
+		v.lastSweep = now
+	} else if now.Sub(v.lastSweep) >= v.ttl || ((atGlobalCap || atIPCap) && now.Sub(v.lastSweep) >= sweepInterval) {
+		for k, entry := range v.consumed {
+			if now.Sub(entry.issuedAt) > v.ttl {
 				delete(v.consumed, k)
+				if entry.ipKey != "" {
+					if n := v.consumedByIP[entry.ipKey] - 1; n <= 0 {
+						delete(v.consumedByIP, entry.ipKey)
+					} else {
+						v.consumedByIP[entry.ipKey] = n
+					}
+				}
 			}
 		}
 		v.lastSweep = now
-	} else if v.lastSweep.IsZero() {
-		v.lastSweep = now
 	}
+
 	if len(v.consumed) >= v.maxChallenges {
-		return false
+		return ChallengeCapacityExceeded
 	}
-	v.consumed[idHex] = issuedAt
-	v.creditIPRateLocked(ctx.ClientIP, now)
-	return true
+	if v.maxChallengesPerIP > 0 && ipKey != "" && v.consumedByIP[ipKey] >= v.maxChallengesPerIP {
+		return ChallengeCapacityExceeded
+	}
+	v.consumed[idHex] = consumedChallengeEntry{issuedAt: issuedAt, ipKey: ipKey}
+	if ipKey != "" {
+		v.consumedByIP[ipKey]++
+	}
+	v.creditIPRateLocked(ipKey, now)
+	return ChallengeOK
 }
 
 // SolveReportChallenge finds a hex nonce satisfying the SHA-256 leading-zero-bit difficulty
@@ -317,7 +398,7 @@ func (v *ReportVerifier) nextDifficultyLocked(clientIP string, now time.Time) in
 	entry := v.rateActive[ipKey]
 	if entry == nil {
 		if old := v.rateOld[ipKey]; old != nil && now.Sub(old.windowStart) < v.rateWindow {
-			entry = &ipRateEntry{windowStart: old.windowStart, count: old.count}
+			entry = &ipRateEntry{windowStart: old.windowStart, count: old.count, credits: old.credits}
 		} else {
 			entry = &ipRateEntry{windowStart: now}
 		}
@@ -326,6 +407,7 @@ func (v *ReportVerifier) nextDifficultyLocked(clientIP string, now time.Time) in
 	if now.Sub(entry.windowStart) >= v.rateWindow {
 		entry.windowStart = now
 		entry.count = 0
+		entry.credits = 0
 	}
 	entry.count++
 	if entry.count <= v.escalationThreshold {
@@ -335,22 +417,27 @@ func (v *ReportVerifier) nextDifficultyLocked(clientIP string, now time.Time) in
 	return min(v.baseDifficulty+extra, v.maxDifficulty)
 }
 
-func (v *ReportVerifier) creditIPRateLocked(clientIP string, now time.Time) {
-	ipKey := strings.TrimSpace(clientIP)
+func (v *ReportVerifier) creditIPRateLocked(ipKey string, now time.Time) {
 	if ipKey == "" {
 		return
 	}
-	if entry := v.rateActive[ipKey]; entry != nil && now.Sub(entry.windowStart) < v.rateWindow {
+	credit := func(entry *ipRateEntry) {
+		if entry == nil || now.Sub(entry.windowStart) >= v.rateWindow {
+			return
+		}
+		if v.maxRateCredits > 0 && entry.credits >= v.maxRateCredits {
+			return
+		}
 		if entry.count > 0 {
 			entry.count--
+			entry.credits++
 		}
+	}
+	if entry := v.rateActive[ipKey]; entry != nil {
+		credit(entry)
 		return
 	}
-	if entry := v.rateOld[ipKey]; entry != nil && now.Sub(entry.windowStart) < v.rateWindow {
-		if entry.count > 0 {
-			entry.count--
-		}
-	}
+	credit(v.rateOld[ipKey])
 }
 
 func (v *ReportVerifier) contextBinding(ctx ReportContext) string {

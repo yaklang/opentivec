@@ -198,7 +198,13 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 					_ = json.NewEncoder(w).Encode(map[string]any{"c": tok, "d": diff})
 					return
 				}
-				if !h.ReportVerifier.Verify(ctx, rep.Challenge, rep.Nonce, rep.RawFeatures, collect.CanonicalSignals(rep.Signals)) {
+				switch h.ReportVerifier.VerifyStatus(ctx, rep.Challenge, rep.Nonce, rep.RawFeatures, collect.CanonicalSignals(rep.Signals)) {
+				case collect.ChallengeOK:
+				case collect.ChallengeCapacityExceeded:
+					w.Header().Set("Cache-Control", "no-store")
+					writeError(w, http.StatusServiceUnavailable, "report challenge capacity exceeded")
+					return
+				default:
 					tok, diff := h.ReportVerifier.Issue(ctx)
 					w.Header().Set("Content-Type", "application/json; charset=utf-8")
 					w.Header().Set("Cache-Control", "no-store")
