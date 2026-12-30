@@ -246,3 +246,138 @@ func TestEgressActivityIntervalsAndExpiry(t *testing.T) {
 		t.Fatalf("expired EgressStats: %+v err=%v", stats, err)
 	}
 }
+
+func TestAnchorRenewalTakeoverDualScopeLegacyAndExternal(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	const host, tenant, net = "a.com", "acme", "203.0.113.0"
+
+	t.Run("pre-upgrade undated dev:fp never becomes anchor", func(t *testing.T) {
+		s := memory.New()
+		fLegacy := makeFeatures("legacy-undated")
+		fDrift := makeFeatures("legacy-drift")
+		devID := "1111111111111111111111111111111111111111111111111111111111111111"
+		// Legacy StoreFingerprint leaves timestamp metadata unset.
+		if _, err := s.StoreFingerprint(ctx, host, "d-leg", devID, "t", fLegacy, net, nil, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: "d-leg", TTLMs: time.Hour.Milliseconds()}}, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", "d-leg", devID, "t", fDrift, net, nil, true, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.RecoverFingerprintViews(ctx, host, "", fLegacy, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(3*time.Minute))
+		if err != nil || res.Status != opentivec.RecoveryNone {
+			t.Fatalf("undated pre-upgrade dev:fp became anchor: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("entity merge takeover and dual site+tenant expiry preserve anchor", func(t *testing.T) {
+		s := memory.New()
+		f0 := makeFeatures("merge-f0")
+		f1 := makeFeatures("merge-f1")
+		devID := "2222222222222222222222222222222222222222222222222222222222222222"
+		devRef := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-merge", TTLMs: time.Hour.Milliseconds()}
+		subjRef := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "s-merge", TTLMs: (3 * time.Hour).Milliseconds()}
+
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, tenant, "d-merge", devID, "t", f0, net, nil, true, now); err != nil {
+			t.Fatal(err)
+		}
+		// Site ban E1 (1h), separate subject ban E2 (3h).
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant}, []opentivec.Identifier{devRef}, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant}, []opentivec.Identifier{subjRef}, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		// Drift F0 -> F1 under E1.
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, tenant, "d-merge", devID, "t", f1, net, nil, true, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		// Merge device from E1 into E2 via PutBan{subj, dev}.
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant}, []opentivec.Identifier{subjRef, devRef}, now.Add(3*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		resMerged, err := s.RecoverFingerprintViews(ctx, host, tenant, f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(4*time.Minute))
+		if err != nil || resMerged.Status != opentivec.RecoveryMatched || resMerged.Match.ID != devID || resMerged.Match.View != opentivec.RecoverViewAnchor {
+			t.Fatalf("anchor lost after PutBan takeover: res=%+v err=%v", resMerged, err)
+		}
+
+		// Add tenant ban (4h) while site ban (1h) is still live -> site expires at +1h05m, tenant still keeps anchor alive!
+		tenantDev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-merge", TTLMs: (4 * time.Hour).Milliseconds()}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host, Tenant: tenant, TenantScope: true}, []opentivec.Identifier{tenantDev}, now.Add(10*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		resAfterSiteExp, err := s.RecoverFingerprintViews(ctx, host, tenant, f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(2*time.Hour))
+		if err != nil || resAfterSiteExp.Status != opentivec.RecoveryMatched || resAfterSiteExp.Match.ID != devID || resAfterSiteExp.Match.View != opentivec.RecoverViewAnchor {
+			t.Fatalf("anchor lost after site ban expired while tenant ban active: res=%+v err=%v", resAfterSiteExp, err)
+		}
+	})
+
+	t.Run("external ban checker backs and invalidates anchor", func(t *testing.T) {
+		extActive := false
+		checker := func(_ context.Context, _, _, dev string, cur time.Time) ([]opentivec.ActiveBanRef, error) {
+			if !extActive || dev != "d-ext" {
+				return nil, nil
+			}
+			return []opentivec.ActiveBanRef{{
+				Scope:     "scored:a.com",
+				Entity:    "scored-ent-1",
+				SinceMs:   now.Add(time.Minute).UnixMilli(),
+				ExpiresMs: now.Add(2 * time.Hour).UnixMilli(),
+			}}, nil
+		}
+		s := memory.New(memory.WithExternalBanChecker(checker))
+		f0 := makeFeatures("ext-f0")
+		f1 := makeFeatures("ext-f1")
+		devID := "3333333333333333333333333333333333333333333333333333333333333333"
+
+		// Pre-ban baseline at T0 (before external ban starts at T+1m).
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", "d-ext", devID, "t", f0, net, nil, true, now); err != nil {
+			t.Fatal(err)
+		}
+		// External scored ban activates at T+1m, then post-ban drift at T+2m captures anchor.
+		extActive = true
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", "d-ext", devID, "t", f1, net, nil, true, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.RecoverFingerprintViews(ctx, host, "", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(3*time.Minute))
+		if err != nil || res.Status != opentivec.RecoveryMatched || res.Match.ID != devID || res.Match.View != opentivec.RecoverViewAnchor || res.FlaggedCandidates != 1 {
+			t.Fatalf("external ban anchor recovery: res=%+v err=%v", res, err)
+		}
+		// External ban lifted -> immediately invalid!
+		extActive = false
+		resLifted, err := s.RecoverFingerprintViews(ctx, host, "", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(4*time.Minute))
+		if err != nil || resLifted.Status != opentivec.RecoveryNone {
+			t.Fatalf("lifted external ban anchor still matched: res=%+v err=%v", resLifted, err)
+		}
+	})
+
+	t.Run("large office 200 devices activates EgressActivityStore", func(t *testing.T) {
+		s := memory.New()
+		step := 30 * time.Minute
+		win := 12 * time.Hour
+		for i := range 200 {
+			st, err := s.RecordEgressActivity(ctx, host, "ip-big", fmt.Sprintf("d-%03d", i), win, 5, 2, step, now.Add(time.Duration(i)*time.Second))
+			if err != nil || st.Busy {
+				t.Fatalf("bucket 0 dev %d: st=%+v err=%v", i, st, err)
+			}
+		}
+		t2 := now.Add(31 * time.Minute)
+		busy := false
+		for i := range 200 {
+			st, err := s.RecordEgressActivity(ctx, host, "ip-big", fmt.Sprintf("d-%03d", i), win, 5, 2, step, t2.Add(time.Duration(i)*time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Busy {
+				busy = true
+				break
+			}
+		}
+		if !busy {
+			t.Fatal("200-device fixed-order office did not activate BusyEgress in memory store")
+		}
+	})
+}

@@ -166,6 +166,21 @@ type EgressStats struct {
 	Busy          bool // whether the IP is currently flagged as a busy egress
 }
 
+// ActiveBanRef identifies one currently active (non-lifted, unexpired) ban backing a preserved
+// pre-ban fingerprint anchor.
+type ActiveBanRef struct {
+	Scope     string
+	Entity    string
+	SinceMs   int64 // when this device's ban began (Unix ms)
+	ExpiresMs int64 // when this ban expires (Unix ms)
+}
+
+// ExternalBanChecker optionally resolves additional active bans for a device (such as an upper
+// layer's scored-entity ban store outside opentivec's built-in ban:id pointers) so pre-ban
+// anchors can bind to and validate against external bans as well. Returned entries must already
+// exclude lifted or expired bans for (host, tenant) at now.
+type ExternalBanChecker func(ctx context.Context, host, tenant, deviceDigest string, now time.Time) ([]ActiveBanRef, error)
+
 // Signal is an anti-fingerprint or environment risk signal observed on a device/visitor.
 type Signal struct {
 	Name       string

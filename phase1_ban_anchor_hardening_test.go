@@ -702,4 +702,226 @@ func TestBusyEgressExcludesAdversarialAndFlaggedAndFingerprintlessDevices(t *tes
 	})
 }
 
+func TestBannedViewsBanRenewalMergeAndDualScopeKeepsAnchorAndTombstone(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("ban renewal keeps anchor and blocks post-ban overwrite", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		st := memory.New()
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:      "hardening-secret",
+			Store:       st,
+			BannedViews: true,
+			Now:         func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		f0 := distinctFeatures("renew-f0")
+		f1 := distinctFeatures("renew-f1")
+		f2 := distinctFeatures("renew-f2")
+
+		rec := httptest.NewRecorder()
+		_, claimsA, _, _, err := eng.ProcessFingerReport(rec, hardeningRequest("", nil), "", f0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cookieA := deviceCookie(rec)
+
+		// Ban 1h -> drift to f1 (anchor=f0) -> extend 3h at +49m -> past original 1h (+65m).
+		now = now.Add(time.Minute)
+		if _, err := eng.BanIdentifiers(ctx, opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(claimsA.DeviceID)}, false, false, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Minute)
+		if _, _, _, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), hardeningRequest("", cookieA), "", f1); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(47 * time.Minute) // +49m
+		if _, err := eng.BanIdentifiers(ctx, opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(claimsA.DeviceID)}, false, false, 3*time.Hour); err != nil {
+			t.Fatal(err)
+		}
+
+		// Past original 1h expiry (+65m), WITHOUT any new report: f0 must still recover via anchor!
+		now = now.Add(16 * time.Minute)
+		_, got, src, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), hardeningRequest("", nil), "", f0)
+		if err != nil || src != opentivec.SourceRecover || got.DeviceID != claimsA.DeviceID {
+			t.Fatalf("after ban renewal past original expiry: src=%q dev=%q err=%v, want recover %q", src, got.DeviceID, err, claimsA.DeviceID)
+		}
+
+		// Reporting f2 at +66m must NOT replace anchor f0 with post-ban f1!
+		now = now.Add(time.Minute)
+		if _, _, _, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), hardeningRequest("", cookieA), "", f2); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Minute)
+		_, gotF0, srcF0, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), hardeningRequest("", nil), "", f0)
+		if err != nil || srcF0 != opentivec.SourceRecover || gotF0.DeviceID != claimsA.DeviceID {
+			t.Fatalf("f0 after renewal + f2 overwrite: src=%q dev=%q err=%v", srcF0, gotF0.DeviceID, err)
+		}
+		_, gotF1, srcF1, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), hardeningRequest("", nil), "", f1)
+		if err != nil || srcF1 != opentivec.SourceFresh || gotF1.DeviceID == claimsA.DeviceID {
+			t.Fatalf("post-ban f1 must not have become anchor: src=%q dev=%q err=%v", srcF1, gotF1.DeviceID, err)
+		}
+	})
+
+	t.Run("ban renewal keeps empty tombstone locked", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		st := memory.New()
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:      "hardening-secret",
+			Store:       st,
+			BannedViews: true,
+			Now:         func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		bannedID := opentivec.NewDeviceID()
+		cookieA := issuedDeviceCookie(t, bannedID, now)
+		if _, err := eng.BanIdentifiers(ctx, opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(bannedID)}, false, false, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		f1 := distinctFeatures("tomb-renew-f1")
+		f2 := distinctFeatures("tomb-renew-f2")
+		now = now.Add(time.Minute)
+		if _, _, _, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), hardeningRequest("", cookieA), "", f1); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(48 * time.Minute)
+		if _, err := eng.BanIdentifiers(ctx, opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(bannedID)}, false, false, 3*time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(20 * time.Minute) // past original 1h expiry
+		if _, _, _, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), hardeningRequest("", cookieA), "", f2); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Minute)
+		_, got, src, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), hardeningRequest("", nil), "", f1)
+		if err != nil || src != opentivec.SourceFresh || got.DeviceID == bannedID {
+			t.Fatalf("post-ban f1 bypassed renewed tombstone: src=%q dev=%q err=%v", src, got.DeviceID, err)
+		}
+	})
+}
+
+func TestBusyEgressLargeOfficeAndContinuousIntervalsAndYoungFlagged(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("large office 200 devices activates BusyEgress with min=3", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		st := memory.New()
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:                     "hardening-secret",
+			Store:                      st,
+			BusyEgressThreshold:        5,
+			BusyEgressWindow:           6 * time.Hour,
+			BusyEgressDeviceAge:        time.Hour,
+			BusyEgressMinIntervals:     3,
+			BusyEgressActivityInterval: 30 * time.Minute,
+			Now:                        func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cookies := make([]*http.Cookie, 200)
+		for i := range cookies {
+			cookies[i] = issuedDeviceCookie(t, opentivec.NewDeviceID(), now.Add(-2*time.Hour))
+		}
+		activated := false
+		for round := range 4 {
+			for _, c := range cookies {
+				dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", c))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if dec.BusyEgress {
+					activated = true
+				}
+			}
+			now = now.Add(31 * time.Minute)
+			_ = round
+		}
+		if !activated {
+			t.Fatal("200-device office failed to activate BusyEgress with min=3")
+		}
+	})
+
+	t.Run("continuous activity stays busy when min=6 window=1h", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		st := memory.New()
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:                     "hardening-secret",
+			Store:                      st,
+			BusyEgressThreshold:        5,
+			BusyEgressWindow:           time.Hour,
+			BusyEgressDeviceAge:        time.Hour,
+			BusyEgressMinIntervals:     6,
+			BusyEgressActivityInterval: 5 * time.Minute,
+			Now:                        func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cookies := make([]*http.Cookie, 5)
+		for i := range cookies {
+			cookies[i] = issuedDeviceCookie(t, opentivec.NewDeviceID(), now.Add(-2*time.Hour))
+		}
+		seenBusy := false
+		for tick := range 40 {
+			for _, c := range cookies {
+				dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", c))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if dec.BusyEgress {
+					seenBusy = true
+				} else if seenBusy {
+					t.Fatalf("tick %d: BusyEgress lapsed under continuous activity", tick)
+				}
+			}
+			now = now.Add(5 * time.Minute)
+		}
+		if !seenBusy {
+			t.Fatal("never activated BusyEgress")
+		}
+	})
+
+	t.Run("2h-aged recently flagged devices excluded from BusyEgress", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		st := memory.New()
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:              "hardening-secret",
+			Store:               st,
+			BusyEgressThreshold: 5,
+			BusyEgressWindow:    24 * time.Hour,
+			BusyEgressDeviceAge: time.Hour,
+			Now:                 func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cookies := make([]*http.Cookie, 5)
+		for i := range cookies {
+			id := opentivec.NewDeviceID()
+			cookies[i] = issuedDeviceCookie(t, id, now.Add(-2*time.Hour))
+			if _, err := eng.BanIdentifiers(ctx, opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{deviceRef(id)}, false, false, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Let all 5 short bans expire -> devices are 2h old (< 6h Trust.MinDeviceAge) and 7d-flagged.
+		now = now.Add(2 * time.Minute)
+		for _, c := range cookies {
+			dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", c))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec.BusyEgress {
+				t.Fatalf("2h-aged flagged devices must not flip BusyEgress: %+v", dec)
+			}
+		}
+	})
+}
+
 var _ fingerprint.Features

@@ -93,7 +93,9 @@ type Config struct {
 	// BusyEgressMinIntervals requires a device to show activity in at least this many distinct
 	// BusyEgressActivityInterval buckets within BusyEgressWindow before counting toward
 	// BusyEgressThreshold. Values <= 1 preserve single-observation activation. Values >= 2 require
-	// a Store implementing EgressActivityStore and are capped at 64.
+	// a Store implementing EgressActivityStore and are capped at 64. Because buckets are aligned
+	// to fixed intervals, min=2 only guarantees crossing one bucket boundary; set >= 3 to require
+	// at least one full BusyEgressActivityInterval of elapsed activity.
 	BusyEgressMinIntervals int
 	// BusyEgressActivityInterval is the bucket width for cross-interval BusyEgress qualification
 	// when BusyEgressMinIntervals >= 2. Defaults to min(30m, BusyEgressWindow/(minIntervals+1)).
@@ -601,16 +603,13 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	if !busyEgress && sharedReason == "" && !twin && twinErr == nil && ip != "" &&
 		len(hits) > 0 && len(e.spareEstablishedDevices(true, deviceID, issued, hits, now)) == 0 &&
 		e.busyEgressEligible(dec, risk) {
-		devID := e.deviceIdentifier(deviceID)
-		if flagged, fErr := e.store.Flagged(ctx, r.Host, tenant, devID, now); fErr == nil && !flagged {
-			ipDigest := IdentityDigest(e.secret, KindIP, ClientNetwork(ip))
-			if e.recordBusyEgress(ctx, owner, devID.Digest, ipDigest, issued, now) {
-				busyEgress = true
-				sharedReason = SharedReasonBusyEgress
-				dec.SharedNetwork = true
-				dec.SharedReason = SharedReasonBusyEgress
-				dec.BusyEgress = true
-			}
+		ipDigest := IdentityDigest(e.secret, KindIP, ClientNetwork(ip))
+		if e.recordBusyEgress(ctx, r.Host, tenant, owner, e.deviceIdentifier(deviceID).Digest, ipDigest, issued, true, now) {
+			busyEgress = true
+			sharedReason = SharedReasonBusyEgress
+			dec.SharedNetwork = true
+			dec.SharedReason = SharedReasonBusyEgress
+			dec.BusyEgress = true
 		}
 	}
 
@@ -648,7 +647,11 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, ids, snap, risk, now, &dec)
 
 	if len(ids) > 0 {
-		e.recordObservations(ctx, owner, ids, issued, sharedReason, releasedMs, e.busyEgressEligible(dec, risk), now)
+		// assessRequestTrust skips Flagged when device age < TrustConfig.MinDeviceAge (default 6h),
+		// so devices aged between BusyEgressDeviceAge (1h) and MinDeviceAge still need a Flagged
+		// check on egressCache miss before activating BusyEgress.
+		needsFlagCheck := dec.Trust.Level == TrustNone && dec.Trust.VetoReason == "device_too_new"
+		e.recordObservations(ctx, r.Host, tenant, owner, ids, issued, sharedReason, releasedMs, e.busyEgressEligible(dec, risk), needsFlagCheck, now)
 	}
 	return dec, nil
 }
@@ -2131,7 +2134,7 @@ func (e *Engine) EgressStats(ctx context.Context, r *http.Request) (EgressStats,
 	return e.egressActivityStore.EgressStats(ctx, owner, ipDigest, e.busyEgressWindow, e.now())
 }
 
-func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Identifier, issued time.Time, sharedReason string, releasedMs int64, egressEligible bool, now time.Time) {
+func (e *Engine) recordObservations(ctx context.Context, host, tenant, owner string, ids []Identifier, issued time.Time, sharedReason string, releasedMs int64, egressEligible, needsFlagCheck bool, now time.Time) {
 	byKind := make(map[string][]Identifier, len(ids))
 	for _, id := range ids {
 		byKind[id.Kind] = append(byKind[id.Kind], id)
@@ -2173,7 +2176,7 @@ func (e *Engine) recordObservations(ctx context.Context, owner string, ids []Ide
 	devices := byKind[KindDevice]
 	ips := byKind[KindIP]
 	if egressEligible && len(devices) > 0 && len(ips) > 0 && (sharedReason == "" || sharedReason == SharedReasonBusyEgress) {
-		e.recordBusyEgress(ctx, owner, devices[0].Digest, ips[0].Digest, issued, now)
+		e.recordBusyEgress(ctx, host, tenant, owner, devices[0].Digest, ips[0].Digest, issued, needsFlagCheck, now)
 	}
 }
 
@@ -2191,7 +2194,7 @@ func cloneSpreadPolicy(p SpreadPolicy) SpreadPolicy {
 	}
 }
 
-func (e *Engine) recordBusyEgress(ctx context.Context, owner, deviceDigest, ipDigest string, issued, now time.Time) bool {
+func (e *Engine) recordBusyEgress(ctx context.Context, host, tenant, owner, deviceDigest, ipDigest string, issued time.Time, checkFlagged bool, now time.Time) bool {
 	if issued.IsZero() || now.Sub(issued) < e.busyEgressDeviceAge {
 		return false
 	}
@@ -2200,6 +2203,15 @@ func (e *Engine) recordBusyEgress(ctx context.Context, owner, deviceDigest, ipDi
 		return false
 	}
 	dedupTTL := min(egressDedupWindow, e.busyEgressWindow/2)
+	if checkFlagged {
+		flagged, err := e.store.Flagged(ctx, host, tenant, Identifier{Kind: KindDevice, Digest: deviceDigest}, now)
+		if err != nil || flagged {
+			if err == nil && flagged {
+				e.egressCache.set(key, now, min(time.Minute, dedupTTL))
+			}
+			return false
+		}
+	}
 	if e.busyEgressMinIntervals >= 2 && e.egressActivityStore != nil {
 		stats, err := e.egressActivityStore.RecordEgressActivity(
 			ctx, owner, ipDigest, deviceDigest,
@@ -2210,7 +2222,7 @@ func (e *Engine) recordBusyEgress(ctx context.Context, owner, deviceDigest, ipDi
 		if err != nil {
 			return false
 		}
-		if !stats.DeviceActive && e.busyEgressActivityInterval > 0 {
+		if e.busyEgressActivityInterval > 0 {
 			stepMs := e.busyEgressActivityInterval.Milliseconds()
 			if stepMs > 0 {
 				nextBucketMs := (now.UnixMilli()/stepMs + 1) * stepMs

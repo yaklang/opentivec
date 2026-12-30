@@ -45,27 +45,28 @@ import (
 )
 
 const (
-	defaultPrefix          = "otv:"
-	defaultReleaseSegment  = "release"
-	defaultTimeout         = 150 * time.Millisecond
-	historyWindow          = 7 * 24 * time.Hour
-	maxBan                 = 7 * 24 * time.Hour
-	minBanMs               = int64(1000)
-	releaseTTL             = 10 * time.Minute
-	maxEdges               = 64
-	maxClaimScan           = 1000
-	fingerprintTTL         = 30 * 24 * time.Hour
-	networkTTL             = 7 * 24 * time.Hour
-	churnWindow            = 24 * time.Hour
-	maxPerNetwork          = 200
-	twinWatch              = 7 * 24 * time.Hour
-	maxProbationsPerDevice = 16
-	minEgressTracked       = 64
-	maxChurnEvents         = 64
-	maxAnchorBytes         = 8192
-	maxEgressIntervals     = 64
-	pendingPoll            = 2 * time.Millisecond
-	baselineAttempts       = 16
+	defaultPrefix           = "otv:"
+	defaultReleaseSegment   = "release"
+	defaultTimeout          = 150 * time.Millisecond
+	historyWindow           = 7 * 24 * time.Hour
+	maxBan                  = 7 * 24 * time.Hour
+	minBanMs                = int64(1000)
+	releaseTTL              = 10 * time.Minute
+	maxEdges                = 64
+	maxClaimScan            = 1000
+	fingerprintTTL          = 30 * 24 * time.Hour
+	networkTTL              = 7 * 24 * time.Hour
+	churnWindow             = 24 * time.Hour
+	maxPerNetwork           = 200
+	twinWatch               = 7 * 24 * time.Hour
+	maxProbationsPerDevice  = 16
+	minEgressTracked        = 64
+	minEgressBucketsTracked = 1024
+	maxChurnEvents          = 64
+	maxAnchorBytes          = 8192
+	maxEgressIntervals      = 64
+	pendingPoll             = 2 * time.Millisecond
+	baselineAttempts        = 16
 )
 
 var (
@@ -133,6 +134,15 @@ func WithIDGenerator(fn func() string) Option {
 	}
 }
 
+// WithExternalBanChecker attaches an optional external active-ban resolver (such as a scored
+// entity ban store outside opentivec's built-in ban:id pointers) used by pre-ban anchors and
+// recovery lookups.
+func WithExternalBanChecker(fn opentivec.ExternalBanChecker) Option {
+	return func(s *Store) {
+		s.externalBanChecker = fn
+	}
+}
+
 // Store is a Redis-backed opentivec.Store.
 type Store struct {
 	client             goredis.UniversalClient
@@ -142,6 +152,7 @@ type Store struct {
 	strictClusterSlots bool
 	releaseSegment     string
 	newIDFn            func() string
+	externalBanChecker opentivec.ExternalBanChecker
 }
 
 // New creates a Redis-backed Store with the given client and options.
@@ -297,6 +308,10 @@ func (s *Store) fpKey(owner, deviceDigest string) string {
 	return s.prefix + "dev:fp:" + s.tag(owner+":"+deviceDigest)
 }
 
+func (s *Store) fpMetaKey(owner, deviceDigest string) string {
+	return s.prefix + "dev:fpm:" + s.tag(owner+":"+deviceDigest)
+}
+
 func (s *Store) fpViewKey(owner, deviceDigest string) string {
 	return s.prefix + "dev:fpv:" + s.tag(owner+":"+deviceDigest)
 }
@@ -361,6 +376,11 @@ func (s *Store) egressBusyKey(owner, ipDigest string) string {
 	return s.prefix + "egress:busy:" + s.tag(owner+":"+ipDigest)
 }
 
+type banSyncInfo struct {
+	deviceTTLMs map[string]int64
+	prevEntity  map[string]string
+}
+
 // PutBan records or extends a ban entity for ids.
 func (s *Store) PutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.Identifier, now time.Time) (string, error) {
 	if s.client == nil {
@@ -376,10 +396,11 @@ func (s *Store) PutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.I
 	// extensions of an entity that already existed, or that is gone again, stay rejected.
 	lostCreate, joined := false, ""
 	for {
-		entity, target, err := s.tryPutBan(ctx, ban, ids, now, joined)
+		entity, target, syncInfo, err := s.tryPutBan(ctx, ban, ids, now, joined)
 		if !errors.Is(err, goredis.TxFailedErr) {
 			if err == nil && entity != "" {
 				s.indexBannedDevices(ctx, ban.Scope(), ids, now)
+				s.syncDeviceAnchorsOnBan(ctx, ban.Host, ban.Tenant, ban.Scope(), entity, syncInfo, now)
 			}
 			return entity, err
 		}
@@ -392,7 +413,7 @@ func (s *Store) PutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.I
 
 // tryPutBan makes one attempt at PutBan. It also returns the active entity it found, or ""
 // if it had to create one. A non-empty joined rejects any other outcome than extending it.
-func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.Identifier, now time.Time, joined string) (string, string, error) {
+func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentivec.Identifier, now time.Time, joined string) (string, string, banSyncInfo, error) {
 	localIDs := uniqueIdentifiers(ids)
 	scope := ban.Scope()
 	host := opentivec.SiteScope(ban.Host)
@@ -401,7 +422,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 
 	graceKeys := s.graceKeys(ban)
 	if active, err := graceActive(ctx, s.client, graceKeys); err != nil || active {
-		return "", "", err
+		return "", "", banSyncInfo{}, err
 	}
 
 	pointers := make([]string, len(localIDs))
@@ -412,7 +433,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	}
 	pointed, lasts, lastOwners, err := readPointersAndOwners(ctx, s.client, pointers, ownerKeys)
 	if err != nil {
-		return "", "", err
+		return "", "", banSyncInfo{}, err
 	}
 	entities := distinctEntities(pointed)
 	// Pointers can outlive their entity, so join the first one that is still active.
@@ -421,7 +442,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	for _, candidate := range entities {
 		found, err := s.readActiveBan(ctx, candidate, nowMs)
 		if err != nil {
-			return "", "", err
+			return "", "", banSyncInfo{}, err
 		}
 		if found.leftMs <= 0 {
 			continue
@@ -439,10 +460,10 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	since := make(map[string]int64)
 	if entity != "" {
 		if err := json.Unmarshal([]byte(fields["ids"]), &known); err != nil {
-			return "", "", err
+			return "", "", banSyncInfo{}, err
 		}
 		if recorded, err = entityOwners(fields); err != nil {
-			return "", "", err
+			return "", "", banSyncInfo{}, err
 		}
 		createdMs, _ = strconv.ParseInt(fields["created_ms"], 10, 64)
 		maps.Copy(since, active[entity].since)
@@ -458,7 +479,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 
 	target := entity
 	if joined != "" && target != joined {
-		return "", target, goredis.TxFailedErr
+		return "", target, banSyncInfo{}, goredis.TxFailedErr
 	}
 	var history []string
 	if target == "" {
@@ -471,7 +492,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 			history = append(history, s.historyKey(owner, id))
 		}
 		if level, err = nextLevel(ctx, s.client.Pipeline(), history); err != nil {
-			return "", "", err
+			return "", "", banSyncInfo{}, err
 		}
 	}
 	if level < 1 {
@@ -483,6 +504,10 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	sources := make(map[string]activeBan)
 	moved := make(map[string][]opentivec.Identifier)      // Active entity -> identifiers leaving it.
 	staleMoved := make(map[string][]opentivec.Identifier) // Older entity -> expired identifiers leaving it.
+	syncInfo := banSyncInfo{
+		deviceTTLMs: make(map[string]int64),
+		prevEntity:  make(map[string]string),
+	}
 	for i := range localIDs {
 		localIDs[i].TTLMs = scaleTTL(localIDs[i].TTLMs, level)
 		source, _ := pointed[i].(string)
@@ -490,13 +515,19 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 		setSince(since, localIDs[i], current.bannedSince(localIDs[i], nowMs), createdMs)
 		localIDs[i].TTLMs = max(localIDs[i].TTLMs, current.pointerLeftMs(lasts[i]))
 		limits[i] = max(lasts[i], time.Duration(localIDs[i].TTLMs)*time.Millisecond)
+		if localIDs[i].Kind == opentivec.KindDevice && localIDs[i].Digest != "" {
+			syncInfo.deviceTTLMs[localIDs[i].Digest] = localIDs[i].TTLMs
+			if current.leftMs > 0 {
+				syncInfo.prevEntity[localIDs[i].Digest] = source
+			}
+		}
 		key := memberKey(localIDs[i])
 		owners[key] = addOwners(owners[key], []string{owner})
 		if current.leftMs > 0 && source != target {
 			limits[i] = lasts[i] // Any extension changes the entity being left.
 			others, err := entityOwners(current.fields)
 			if err != nil {
-				return "", "", err
+				return "", "", banSyncInfo{}, err
 			}
 			owners[key] = addOwners(owners[key], others.of(localIDs[i]))
 			sources[source] = current
@@ -548,9 +579,9 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 
 	if target == "" {
 		if err := s.createBan(ctx, entity, graceKeys, pointers, entities, history, level, staleMoved, setEntity, setPointers); err != nil {
-			return "", "", err
+			return "", "", banSyncInfo{}, err
 		}
-		return entity, "", nil
+		return entity, "", syncInfo, nil
 	}
 	for _, id := range added {
 		if id.Kind == opentivec.KindSubject {
@@ -572,7 +603,7 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 			s.queueRemoval(ctx, refs, prev, nil, 0, gone)
 		}
 	})
-	return entity, target, err
+	return entity, target, syncInfo, err
 }
 
 // activeBan holds an entity's stored fields and remaining time. The zero value is an inactive entity.
@@ -1691,6 +1722,16 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 			return err
 		}
 		s.indexBannedDevices(ctx, scope, []opentivec.Identifier{to}, now)
+		if to.Kind == opentivec.KindDevice && to.Digest != "" {
+			info := banSyncInfo{
+				deviceTTLMs: map[string]int64{to.Digest: leftMs},
+				prevEntity:  map[string]string{},
+			}
+			if source != "" && current.leftMs > 0 {
+				info.prevEntity[to.Digest] = source
+			}
+			s.syncDeviceAnchorsOnBan(ctx, host, tenant, scope, entity, info, now)
+		}
 	}
 	return nil
 }
@@ -2415,20 +2456,43 @@ func (s *Store) StoreFingerprintWithAnchor(ctx context.Context, host, tenant, de
 	return s.storeFingerprint(ctx, host, tenant, opentivec.Owner(host, tenant), deviceDigest, deviceID, tokenDigest, features, network, matcher, preserveAnchor, now)
 }
 
-type anchorPayload struct {
-	Scope     string               `json:"scope"`
-	Entity    string               `json:"entity"`
-	ID        string               `json:"id,omitempty"`
-	AtMs      int64                `json:"at_ms"`
-	ExpiresMs int64                `json:"exp_ms"`
-	Empty     bool                 `json:"empty,omitempty"`
-	Features  fingerprint.Features `json:"features,omitempty"`
+type anchorBinding struct {
+	Scope  string `json:"scope"`
+	Entity string `json:"entity"`
 }
 
-type activeBanRef struct {
-	scope     string
-	entity    string
-	expiresMs int64
+type anchorPayload struct {
+	Bindings []anchorBinding      `json:"bindings"`
+	ID       string               `json:"id,omitempty"`
+	AtMs     int64                `json:"at_ms"`
+	Empty    bool                 `json:"empty,omitempty"`
+	Features fingerprint.Features `json:"features,omitempty"`
+}
+
+func mergeBindings(existing []anchorBinding, add ...anchorBinding) []anchorBinding {
+	out := slices.Clone(existing)
+	for _, b := range add {
+		if b.Scope == "" || b.Entity == "" {
+			continue
+		}
+		if !slices.Contains(out, b) {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func decodeFPMeta(raw string) (firstMs, lastMs int64, ok bool) {
+	a, b, sep := strings.Cut(raw, "|")
+	if !sep {
+		return 0, 0, false
+	}
+	f, err1 := strconv.ParseInt(a, 10, 64)
+	l, err2 := strconv.ParseInt(b, 10, 64)
+	if err1 != nil || err2 != nil || f <= 0 || l <= 0 {
+		return 0, 0, false
+	}
+	return f, l, true
 }
 
 func banScopes(host, tenant string) []string {
@@ -2442,63 +2506,226 @@ func banScopes(host, tenant string) []string {
 	return scopes
 }
 
-func (s *Store) activeDeviceBans(ctx context.Context, scopes []string, deviceDigest string, now time.Time) ([]activeBanRef, error) {
-	if len(scopes) == 0 || deviceDigest == "" {
-		return nil, nil
+var rebindAnchorScript = goredis.NewScript(`
+local cur = redis.call("HGET", KEYS[1], "a")
+if cur ~= ARGV[1] then
+	return 0
+end
+redis.call("HSET", KEYS[1], "a", ARGV[2])
+local ttl = tonumber(ARGV[3])
+local curTTL = tonumber(redis.call("PTTL", KEYS[1]))
+if ttl > 0 and (curTTL < 0 or ttl > curTTL) then
+	redis.call("PEXPIRE", KEYS[1], ttl)
+end
+return 1
+`)
+
+func (s *Store) bindingLiveOnStore(ctx context.Context, host, deviceDigest string, b anchorBinding, now time.Time) bool {
+	if b.Scope == "" || b.Entity == "" {
+		return false
 	}
 	id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: deviceDigest}
+	ent, err := s.client.Get(ctx, s.idKey(b.Scope, id)).Result()
+	if err != nil || ent != b.Entity {
+		return false
+	}
 	pipe := s.client.Pipeline()
-	ptrCmds := make([]*goredis.StringCmd, len(scopes))
-	for i, scope := range scopes {
-		ptrCmds[i] = pipe.Get(ctx, s.idKey(scope, id))
+	expCmd := pipe.HGet(ctx, s.entityKey(b.Entity), "expires_ms")
+	var liftedCmd *goredis.IntCmd
+	liftedHost := host
+	if !isTenantScope(b.Scope) {
+		liftedHost = strings.TrimPrefix(b.Scope, "site/")
+	}
+	if liftedHost != "" {
+		liftedCmd = pipe.Exists(ctx, s.liftedKey(liftedHost, b.Entity))
 	}
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
-		return nil, err
+		return false
 	}
-	type scopeEntity struct {
-		scope  string
-		entity string
+	expMs, err := expCmd.Int64()
+	if err != nil || expMs <= now.UnixMilli() {
+		return false
 	}
-	var pairs []scopeEntity
-	for i, cmd := range ptrCmds {
-		ent, err := cmd.Result()
-		if errors.Is(err, goredis.Nil) || ent == "" {
+	if liftedCmd != nil && liftedCmd.Val() > 0 {
+		return false
+	}
+	return true
+}
+
+// syncDeviceAnchorsOnBan extends or rebinds any currently-live anchor on banned devices after
+// PutBan or InheritBan commits. Dead or lifted anchors are never rebound or resurrected.
+func (s *Store) syncDeviceAnchorsOnBan(ctx context.Context, host, tenant, scope, entity string, info banSyncInfo, now time.Time) {
+	if len(info.deviceTTLMs) == 0 || scope == "" || entity == "" {
+		return
+	}
+	baseOwners := make([]string, 0, 2)
+	if host != "" || tenant != "" {
+		if o := opentivec.Owner(host, tenant); o != "" && banApplies(scope, o) {
+			baseOwners = append(baseOwners, o)
+		}
+	}
+	if host != "" {
+		if o := opentivec.Owner(host, ""); o != "" && banApplies(scope, o) && !slices.Contains(baseOwners, o) {
+			baseOwners = append(baseOwners, o)
+		}
+	}
+	if !slices.Contains(baseOwners, scope) {
+		baseOwners = append(baseOwners, scope)
+	}
+
+	for devDigest, ttlMs := range info.deviceTTLMs {
+		if devDigest == "" || ttlMs <= 0 {
 			continue
 		}
-		if err != nil {
-			return nil, err
+		owners := slices.Clone(baseOwners)
+		if observed, err := s.client.HGetAll(ctx, s.deviceNetworksKey(devDigest)).Result(); err == nil {
+			for o := range observed {
+				if banApplies(scope, o) && !slices.Contains(owners, o) {
+					owners = append(owners, o)
+				}
+			}
 		}
-		pairs = append(pairs, scopeEntity{scope: scopes[i], entity: ent})
+		prevEnt := info.prevEntity[devDigest]
+		for _, owner := range owners {
+			viewKey := s.fpViewKey(owner, devDigest)
+			for range 4 {
+				raw, err := s.client.HGet(ctx, viewKey, "a").Result()
+				if err != nil || raw == "" {
+					break
+				}
+				var a anchorPayload
+				if json.Unmarshal([]byte(raw), &a) != nil || len(a.Bindings) == 0 {
+					break
+				}
+				live := false
+				for _, b := range a.Bindings {
+					if b.Scope == scope && (b.Entity == entity || (prevEnt != "" && b.Entity == prevEnt)) {
+						live = true
+						break
+					}
+					if b.Scope != scope && s.bindingLiveOnStore(ctx, host, devDigest, b, now) {
+						live = true
+						break
+					}
+				}
+				if !live {
+					break
+				}
+				a.Bindings = mergeBindings(a.Bindings, anchorBinding{Scope: scope, Entity: entity})
+				updated, mErr := json.Marshal(a)
+				if mErr != nil || len(updated) > maxAnchorBytes {
+					break
+				}
+				ok, rErr := rebindAnchorScript.Run(ctx, s.client, []string{viewKey}, raw, string(updated), ttlMs).Int()
+				if rErr != nil || ok == 1 {
+					break
+				}
+			}
+		}
 	}
-	if len(pairs) == 0 {
+}
+
+func (s *Store) activeDeviceBans(ctx context.Context, host, tenant, deviceDigest string, now time.Time) ([]opentivec.ActiveBanRef, error) {
+	if deviceDigest == "" {
 		return nil, nil
 	}
-	pipe = s.client.Pipeline()
-	expCmds := make([]*goredis.StringCmd, len(pairs))
-	for i, p := range pairs {
-		expCmds[i] = pipe.HGet(ctx, s.entityKey(p.entity), "expires_ms")
-	}
-	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
-		return nil, err
-	}
+	scopes := banScopes(host, tenant)
 	nowMs := now.UnixMilli()
-	var out []activeBanRef
-	for i, cmd := range expCmds {
-		expMs, err := cmd.Int64()
-		if errors.Is(err, goredis.Nil) {
-			continue
+	var out []opentivec.ActiveBanRef
+	if len(scopes) > 0 {
+		id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: deviceDigest}
+		pipe := s.client.Pipeline()
+		ptrCmds := make([]*goredis.StringCmd, len(scopes))
+		for i, scope := range scopes {
+			ptrCmds[i] = pipe.Get(ctx, s.idKey(scope, id))
 		}
+		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+			return nil, err
+		}
+		type scopeEntity struct {
+			scope  string
+			entity string
+		}
+		var pairs []scopeEntity
+		for i, cmd := range ptrCmds {
+			ent, err := cmd.Result()
+			if errors.Is(err, goredis.Nil) || ent == "" {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			pairs = append(pairs, scopeEntity{scope: scopes[i], entity: ent})
+		}
+		if len(pairs) > 0 {
+			pipe = s.client.Pipeline()
+			entCmds := make([]*goredis.MapStringStringCmd, len(pairs))
+			var liftedCmds []*goredis.IntCmd
+			if host != "" {
+				liftedCmds = make([]*goredis.IntCmd, len(pairs))
+			}
+			for i, p := range pairs {
+				entCmds[i] = pipe.HGetAll(ctx, s.entityKey(p.entity))
+				if liftedCmds != nil {
+					liftedCmds[i] = pipe.Exists(ctx, s.liftedKey(host, p.entity))
+				}
+			}
+			if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+				return nil, err
+			}
+			for i, cmd := range entCmds {
+				fields, err := cmd.Result()
+				if err != nil {
+					return nil, err
+				}
+				if len(fields) == 0 {
+					continue
+				}
+				if liftedCmds != nil && liftedCmds[i].Val() > 0 {
+					continue
+				}
+				expMs, _ := strconv.ParseInt(fields["expires_ms"], 10, 64)
+				if expMs <= nowMs {
+					continue
+				}
+				sinceMap, _ := entitySince(fields)
+				sinceMs := earliestSince(fields, sinceMap, id)
+				out = append(out, opentivec.ActiveBanRef{
+					Scope:     pairs[i].scope,
+					Entity:    pairs[i].entity,
+					SinceMs:   sinceMs,
+					ExpiresMs: expMs,
+				})
+			}
+		}
+	}
+
+	if s.externalBanChecker != nil {
+		extBans, err := s.externalBanChecker(ctx, host, tenant, deviceDigest, now)
 		if err != nil {
 			return nil, err
 		}
-		if expMs <= nowMs {
-			continue
+		for _, ext := range extBans {
+			if ext.Scope == "" || ext.Entity == "" || ext.ExpiresMs <= nowMs {
+				continue
+			}
+			dup := false
+			for i := range out {
+				if out[i].Scope == ext.Scope && out[i].Entity == ext.Entity {
+					if ext.ExpiresMs > out[i].ExpiresMs {
+						out[i].ExpiresMs = ext.ExpiresMs
+					}
+					if ext.SinceMs > 0 && (out[i].SinceMs == 0 || ext.SinceMs < out[i].SinceMs) {
+						out[i].SinceMs = ext.SinceMs
+					}
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out = append(out, ext)
+			}
 		}
-		out = append(out, activeBanRef{
-			scope:     pairs[i].scope,
-			entity:    pairs[i].entity,
-			expiresMs: expMs,
-		})
 	}
 	return out, nil
 }
@@ -2542,15 +2769,14 @@ func (s *Store) storeFingerprint(ctx context.Context, host, tenant, owner, devic
 	var churn int
 	var err error
 	if preserveAnchor {
-		activeBans, banErr := s.activeDeviceBans(ctx, banScopes(host, tenant), deviceDigest, now)
+		activeBans, banErr := s.activeDeviceBans(ctx, host, tenant, deviceDigest, now)
 		if banErr != nil {
 			return 0, false, banErr
 		}
-		if len(activeBans) > 0 {
-			churn, err = s.replaceFeaturesWithAnchor(ctx, fpk, s.churnKey(owner, deviceDigest), s.fpViewKey(owner, deviceDigest), deviceID, features, fingerprintTTL, activeBans, now, matcher)
-		} else {
-			churn, err = s.replaceFeatures(ctx, fpk, "", s.churnKey(owner, deviceDigest), deviceID, features, fingerprintTTL, now, matcher)
-		}
+		churn, err = s.replaceFeaturesWithAnchor(
+			ctx, fpk, s.churnKey(owner, deviceDigest), s.fpMetaKey(owner, deviceDigest), s.fpViewKey(owner, deviceDigest),
+			deviceID, features, fingerprintTTL, activeBans, now, matcher,
+		)
 	} else {
 		churn, err = s.replaceFeatures(ctx, fpk, "", s.churnKey(owner, deviceDigest), deviceID, features, fingerprintTTL, now, matcher)
 	}
@@ -2774,7 +3000,7 @@ func (s *Store) RecoverFingerprint(ctx context.Context, owner string, features f
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
-	matches, _, _, err := s.matchFingerprints(ctx, owner, nil, features, network, accountDevices, matcher, false, now)
+	matches, _, _, err := s.matchFingerprints(ctx, "", "", owner, nil, features, network, accountDevices, matcher, false, now)
 	if err != nil || len(matches) != 1 {
 		return opentivec.RecoverMatch{}, err
 	}
@@ -2803,7 +3029,7 @@ func (s *Store) RecoverFingerprintViews(ctx context.Context, host, tenant string
 
 	owner := opentivec.Owner(host, tenant)
 	scopes := banScopes(host, tenant)
-	matches, seenAt, truncated, err := s.matchFingerprints(ctx, owner, scopes, features, network, accountDevices, matcher, opts.IncludeBannedAnchors, now)
+	matches, seenAt, truncated, err := s.matchFingerprints(ctx, host, tenant, owner, scopes, features, network, accountDevices, matcher, opts.IncludeBannedAnchors, now)
 	if err != nil {
 		return opentivec.RecoveryResult{}, err
 	}
@@ -2869,7 +3095,7 @@ func (s *Store) matchBanAndFlagStatus(ctx context.Context, host, tenant, owner s
 	var toCheck []opentivec.RecoverMatch
 	for _, m := range matches {
 		if m.View == opentivec.RecoverViewAnchor {
-			// Live active-ban pointer and entity expiry were already verified for anchor matches.
+			// Live active-ban pointer, entity expiry, and site lift were already verified.
 			banned[m.Device] = true
 			flagged[m.Device] = true
 			continue
@@ -2883,12 +3109,31 @@ func (s *Store) matchBanAndFlagStatus(ctx context.Context, host, tenant, owner s
 	if err != nil {
 		return nil, nil, err
 	}
+	nowMs := now.UnixMilli()
 	var checkHistory []string
 	for _, m := range toCheck {
 		if activeBanned[m.Device] {
 			banned[m.Device] = true
 			flagged[m.Device] = true
 			continue
+		}
+		if s.externalBanChecker != nil {
+			extBans, extErr := s.externalBanChecker(ctx, host, tenant, m.Device, now)
+			if extErr != nil {
+				return nil, nil, extErr
+			}
+			extActive := false
+			for _, eb := range extBans {
+				if eb.ExpiresMs > nowMs {
+					extActive = true
+					break
+				}
+			}
+			if extActive {
+				banned[m.Device] = true
+				flagged[m.Device] = true
+				continue
+			}
 		}
 		checkHistory = append(checkHistory, m.Device)
 	}
@@ -2911,7 +3156,7 @@ func (s *Store) matchBanAndFlagStatus(ctx context.Context, host, tenant, owner s
 	return banned, flagged, nil
 }
 
-// bannedDevices returns the matched devices with an active ban on the site or tenant.
+// bannedDevices returns the matched devices with an active (non-lifted, unexpired) ban on the site or tenant.
 func (s *Store) bannedDevices(ctx context.Context, host, tenant string, matches []opentivec.RecoverMatch, now time.Time) (map[string]bool, error) {
 	scopes := banScopes(host, tenant)
 	if len(scopes) == 0 || len(matches) == 0 {
@@ -2927,14 +3172,24 @@ func (s *Store) bannedDevices(ctx context.Context, host, tenant string, matches 
 	}
 	pipe := s.client.Pipeline()
 	cmds := make([]*goredis.StringCmd, len(entities))
+	var liftedCmds []*goredis.IntCmd
+	if host != "" {
+		liftedCmds = make([]*goredis.IntCmd, len(entities))
+	}
 	for i, entity := range entities {
 		cmds[i] = pipe.HGet(ctx, s.entityKey(entity), "expires_ms")
+		if liftedCmds != nil {
+			liftedCmds[i] = pipe.Exists(ctx, s.liftedKey(host, entity))
+		}
 	}
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
 		return nil, err
 	}
 	banned := make(map[string]bool)
 	for i, entity := range entities {
+		if liftedCmds != nil && liftedCmds[i].Val() > 0 {
+			continue
+		}
 		expiresMs, err := cmds[i].Int64()
 		if errors.Is(err, goredis.Nil) {
 			continue
@@ -2958,67 +3213,127 @@ type pendingAnchorMatch struct {
 	anchor  anchorPayload
 }
 
-func (s *Store) verifyAnchorMatches(ctx context.Context, pending []pendingAnchorMatch, now time.Time) ([]opentivec.RecoverMatch, error) {
+func (s *Store) verifyAnchorMatches(ctx context.Context, host, tenant string, scopes []string, pending []pendingAnchorMatch, now time.Time) ([]opentivec.RecoverMatch, error) {
 	if len(pending) == 0 {
 		return nil, nil
 	}
-	pipe := s.client.Pipeline()
-	ptrCmds := make([]*goredis.StringCmd, len(pending))
-	for i, p := range pending {
-		id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: p.device}
-		ptrCmds[i] = pipe.Get(ctx, s.idKey(p.anchor.Scope, id))
+	type bindingCheck struct {
+		pendingIdx int
+		binding    anchorBinding
+		cmd        *goredis.StringCmd
 	}
-	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
-		return nil, err
+	var checks []bindingCheck
+	if len(scopes) > 0 {
+		pipe := s.client.Pipeline()
+		for idx, p := range pending {
+			id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: p.device}
+			for _, b := range p.anchor.Bindings {
+				if b.Scope == "" || b.Entity == "" || !slices.Contains(scopes, b.Scope) {
+					continue
+				}
+				checks = append(checks, bindingCheck{
+					pendingIdx: idx,
+					binding:    b,
+					cmd:        pipe.Get(ctx, s.idKey(b.Scope, id)),
+				})
+			}
+		}
+		if len(checks) > 0 {
+			if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+				return nil, err
+			}
+		}
 	}
-	var ptrMatched []pendingAnchorMatch
+
+	var matchedChecks []bindingCheck
 	entitySeen := make(map[string]bool)
 	var entities []string
-	for i, cmd := range ptrCmds {
-		ent, err := cmd.Result()
+	for _, c := range checks {
+		ent, err := c.cmd.Result()
 		if errors.Is(err, goredis.Nil) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		if ent != pending[i].anchor.Entity {
+		if ent != c.binding.Entity {
 			continue
 		}
-		ptrMatched = append(ptrMatched, pending[i])
+		matchedChecks = append(matchedChecks, c)
 		if !entitySeen[ent] {
 			entitySeen[ent] = true
 			entities = append(entities, ent)
 		}
 	}
-	if len(ptrMatched) == 0 {
-		return nil, nil
-	}
-	pipe = s.client.Pipeline()
-	expCmds := make([]*goredis.StringCmd, len(entities))
-	for i, ent := range entities {
-		expCmds[i] = pipe.HGet(ctx, s.entityKey(ent), "expires_ms")
-	}
-	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
-		return nil, err
-	}
+
 	nowMs := now.UnixMilli()
 	liveEntities := make(map[string]bool, len(entities))
-	for i, cmd := range expCmds {
-		expMs, err := cmd.Int64()
-		if errors.Is(err, goredis.Nil) {
-			continue
+	if len(entities) > 0 {
+		pipe := s.client.Pipeline()
+		expCmds := make([]*goredis.StringCmd, len(entities))
+		var liftedCmds []*goredis.IntCmd
+		if host != "" {
+			liftedCmds = make([]*goredis.IntCmd, len(entities))
 		}
-		if err != nil {
+		for i, ent := range entities {
+			expCmds[i] = pipe.HGet(ctx, s.entityKey(ent), "expires_ms")
+			if liftedCmds != nil {
+				liftedCmds[i] = pipe.Exists(ctx, s.liftedKey(host, ent))
+			}
+		}
+		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
 			return nil, err
 		}
-		if expMs > nowMs {
-			liveEntities[entities[i]] = true
+		for i, cmd := range expCmds {
+			if liftedCmds != nil && liftedCmds[i].Val() > 0 {
+				continue
+			}
+			expMs, err := cmd.Int64()
+			if errors.Is(err, goredis.Nil) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if expMs > nowMs {
+				liveEntities[entities[i]] = true
+			}
 		}
 	}
+
+	verified := make([]bool, len(pending))
+	for _, c := range matchedChecks {
+		if liveEntities[c.binding.Entity] {
+			verified[c.pendingIdx] = true
+		}
+	}
+
+	if s.externalBanChecker != nil {
+		for idx, p := range pending {
+			if verified[idx] {
+				continue
+			}
+			extBans, err := s.externalBanChecker(ctx, host, tenant, p.device, now)
+			if err != nil {
+				return nil, err
+			}
+			for _, b := range p.anchor.Bindings {
+				for _, eb := range extBans {
+					if eb.Scope == b.Scope && eb.Entity == b.Entity && eb.ExpiresMs > nowMs {
+						verified[idx] = true
+						break
+					}
+				}
+				if verified[idx] {
+					break
+				}
+			}
+		}
+	}
+
 	var out []opentivec.RecoverMatch
-	for _, p := range ptrMatched {
-		if !liveEntities[p.anchor.Entity] {
+	for idx, p := range pending {
+		if !verified[idx] {
 			continue
 		}
 		out = append(out, opentivec.RecoverMatch{
@@ -3035,7 +3350,7 @@ func (s *Store) verifyAnchorMatches(ctx context.Context, pending []pendingAnchor
 // matchFingerprints returns the devices among accountDevices and the recent ones on network whose
 // baseline (or live active-ban anchor when includeAnchors is true) matches features, when each
 // device was last seen on network, and whether a network index reached maxPerNetwork.
-func (s *Store) matchFingerprints(ctx context.Context, owner string, scopes []string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, includeAnchors bool, now time.Time) ([]opentivec.RecoverMatch, map[string]float64, bool, error) {
+func (s *Store) matchFingerprints(ctx context.Context, host, tenant, owner string, scopes []string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, includeAnchors bool, now time.Time) ([]opentivec.RecoverMatch, map[string]float64, bool, error) {
 	if len(features) == 0 {
 		return nil, nil, false, nil
 	}
@@ -3097,7 +3412,7 @@ func (s *Store) matchFingerprints(ctx context.Context, owner string, scopes []st
 	pipe := s.client.Pipeline()
 	cmds := make([]*goredis.MapStringStringCmd, len(unique))
 	var viewCmds []*goredis.StringCmd
-	if includeAnchors && len(scopes) > 0 {
+	if includeAnchors && (len(scopes) > 0 || s.externalBanChecker != nil) {
 		viewCmds = make([]*goredis.StringCmd, len(unique))
 	}
 	for i, dev := range unique {
@@ -3110,7 +3425,6 @@ func (s *Store) matchFingerprints(ctx context.Context, owner string, scopes []st
 		return nil, nil, truncated, err
 	}
 
-	nowMs := now.UnixMilli()
 	var matches []opentivec.RecoverMatch
 	var unconfirmed []string
 	var pendingAnchors []pendingAnchorMatch
@@ -3149,13 +3463,7 @@ func (s *Store) matchFingerprints(ctx context.Context, owner string, scopes []st
 		if json.Unmarshal([]byte(raw), &a) != nil {
 			continue
 		}
-		if a.Empty || len(a.Features) == 0 || a.ID == "" || a.Scope == "" || a.Entity == "" {
-			continue
-		}
-		if a.ExpiresMs > 0 && a.ExpiresMs <= nowMs {
-			continue
-		}
-		if !slices.Contains(scopes, a.Scope) {
+		if a.Empty || len(a.Features) == 0 || a.ID == "" || len(a.Bindings) == 0 {
 			continue
 		}
 		if id != "" && id != a.ID {
@@ -3175,7 +3483,7 @@ func (s *Store) matchFingerprints(ctx context.Context, owner string, scopes []st
 	if err != nil {
 		return nil, nil, truncated, err
 	}
-	anchorMatches, err := s.verifyAnchorMatches(ctx, pendingAnchors, now)
+	anchorMatches, err := s.verifyAnchorMatches(ctx, host, tenant, scopes, pendingAnchors, now)
 	if err != nil {
 		return nil, nil, truncated, err
 	}
@@ -3516,8 +3824,9 @@ func (s *Store) replaceFeatures(ctx context.Context, key, fallback, churnKey, de
 	}
 }
 
-// replaceFeaturesWithAnchorScript atomically preserves the pre-overwrite baseline in KEYS[3]
-// (dev:fpv, same cluster slot as KEYS[1] and KEYS[2]) while replacing KEYS[1] and updating churn.
+// replaceFeaturesWithAnchorScript atomically updates dev:fp (KEYS[1]), dev:churnlog (KEYS[2]),
+// dev:fpm (KEYS[3], baseline first|last write timestamps), and optionally dev:fpv (KEYS[4],
+// single-slot pre-ban anchor). All keys share the owner:deviceDigest cluster hash tag.
 var replaceFeaturesWithAnchorScript = goredis.NewScript(`
 local function matchesHash(key, startIdx, count)
 	local current = {}
@@ -3543,13 +3852,15 @@ local cutoffMs = ARGV[4]
 local churnMember = ARGV[5]
 local maxChurn = tonumber(ARGV[6])
 local churnTTLMs = ARGV[7]
-local writeAnchor = tonumber(ARGV[8])
-local expectedAnchor = ARGV[9]
-local anchorValue = ARGV[10]
-local anchorTTLMs = ARGV[11]
-local expCount = tonumber(ARGV[12])
+local expectedMeta = ARGV[8]
+local newMeta = ARGV[9]
+local writeAnchor = tonumber(ARGV[10])
+local expectedAnchor = ARGV[11]
+local anchorValue = ARGV[12]
+local anchorTTLMs = tonumber(ARGV[13])
+local expCount = tonumber(ARGV[14])
 
-local expStart = 13
+local expStart = 15
 local newStart = expStart + 2 * expCount
 
 if recordChurn == 1 then
@@ -3563,16 +3874,24 @@ if not matchesHash(KEYS[1], expStart, expCount) then
 	return -1
 end
 
+local curMeta = redis.call("GET", KEYS[3])
+if curMeta == false then
+	curMeta = ""
+end
+if curMeta ~= expectedMeta then
+	return -1
+end
+
 if writeAnchor == 1 then
-	local curAnchor = redis.call("HGET", KEYS[3], "a")
+	local curAnchor = redis.call("HGET", KEYS[4], "a")
 	if curAnchor == false then
 		curAnchor = ""
 	end
 	if curAnchor ~= expectedAnchor then
 		return -1
 	end
-	redis.call("HSET", KEYS[3], "a", anchorValue)
-	redis.call("PEXPIRE", KEYS[3], anchorTTLMs)
+	redis.call("HSET", KEYS[4], "a", anchorValue)
+	redis.call("PEXPIRE", KEYS[4], anchorTTLMs)
 end
 
 redis.call("DEL", KEYS[1])
@@ -3580,6 +3899,7 @@ for i = newStart, #ARGV, 2 do
 	redis.call("HSET", KEYS[1], ARGV[i], ARGV[i + 1])
 end
 redis.call("PEXPIRE", KEYS[1], ttlMs)
+redis.call("SET", KEYS[3], newMeta, "PX", ttlMs)
 
 if recordChurn == 1 then
 	redis.call("ZREMRANGEBYSCORE", KEYS[2], "-inf", cutoffMs)
@@ -3591,19 +3911,31 @@ end
 return 0
 `)
 
-func (s *Store) replaceFeaturesWithAnchor(ctx context.Context, key, churnKey, viewKey, deviceID string, features fingerprint.Features, ttl time.Duration, activeBans []activeBanRef, now time.Time, matcher fingerprint.Matcher) (int, error) {
+func (s *Store) replaceFeaturesWithAnchor(ctx context.Context, key, churnKey, metaKey, viewKey, deviceID string, features fingerprint.Features, ttl time.Duration, activeBans []opentivec.ActiveBanRef, now time.Time, matcher fingerprint.Matcher) (int, error) {
 	ms := now.UnixMilli()
 	cutoff := ms - churnWindow.Milliseconds()
-	target := activeBans[0]
-	for _, ab := range activeBans[1:] {
-		if ab.expiresMs > target.expiresMs {
-			target = ab
+	var maxExpMs, minSinceMs int64
+	var activeBindings []anchorBinding
+	for _, ab := range activeBans {
+		if ab.ExpiresMs > maxExpMs {
+			maxExpMs = ab.ExpiresMs
 		}
+		if ab.SinceMs > 0 && (minSinceMs == 0 || ab.SinceMs < minSinceMs) {
+			minSinceMs = ab.SinceMs
+		}
+		activeBindings = mergeBindings(activeBindings, anchorBinding{Scope: ab.Scope, Entity: ab.Entity})
 	}
+
 	for {
 		pipe := s.client.Pipeline()
 		fpCmd := pipe.HGetAll(ctx, key)
-		viewCmd := pipe.HGet(ctx, viewKey, "a")
+		metaCmd := pipe.Get(ctx, metaKey)
+		var viewCmd *goredis.StringCmd
+		var pttlCmd *goredis.DurationCmd
+		if len(activeBans) > 0 && maxExpMs > ms {
+			viewCmd = pipe.HGet(ctx, viewKey, "a")
+			pttlCmd = pipe.PTTL(ctx, viewKey)
+		}
 		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
 			return 0, err
 		}
@@ -3615,52 +3947,91 @@ func (s *Store) replaceFeaturesWithAnchor(ctx context.Context, key, churnKey, vi
 		delete(fields, "_id")
 		stored := fingerprint.Features(fields)
 
-		rawAnchor, err := viewCmd.Result()
+		rawMeta, err := metaCmd.Result()
 		if errors.Is(err, goredis.Nil) {
-			rawAnchor = ""
+			rawMeta = ""
 		} else if err != nil {
 			return 0, err
 		}
-
-		anchorValid := false
-		if rawAnchor != "" {
-			var existing anchorPayload
-			if json.Unmarshal([]byte(rawAnchor), &existing) == nil && (existing.ExpiresMs == 0 || existing.ExpiresMs > ms) {
-				for _, ab := range activeBans {
-					if ab.scope == existing.Scope && ab.entity == existing.Entity {
-						anchorValid = true
-						break
-					}
-				}
-			}
+		prevFirstMs, prevLastMs, hasMeta := decodeFPMeta(rawMeta)
+		firstMs := ms
+		if len(stored) > 0 && hasMeta {
+			firstMs = prevFirstMs
 		}
+		lastMs := ms
+		if len(stored) > 0 && hasMeta && prevLastMs > lastMs {
+			lastMs = prevLastMs
+		}
+		newMeta := strconv.FormatInt(firstMs, 10) + "|" + strconv.FormatInt(lastMs, 10)
 
 		writeAnchor := 0
 		expectedAnchor := ""
 		anchorValue := ""
 		var anchorTTLMs int64
-		keys := []string{key, churnKey}
-		if !anchorValid {
-			anchorExpMs := min(now.Add(fingerprintTTL).UnixMilli(), target.expiresMs)
-			if anchorExpMs > ms {
-				payload := anchorPayload{
-					Scope:     target.scope,
-					Entity:    target.entity,
-					AtMs:      ms,
-					ExpiresMs: anchorExpMs,
+		keys := []string{key, churnKey, metaKey}
+
+		if viewCmd != nil {
+			rawAnchor, err := viewCmd.Result()
+			if errors.Is(err, goredis.Nil) {
+				rawAnchor = ""
+			} else if err != nil {
+				return 0, err
+			}
+			curPTTL, err := pttlCmd.Result()
+			if err != nil && !errors.Is(err, goredis.Nil) {
+				return 0, err
+			}
+			wantTTLMs := maxExpMs - ms
+
+			anchorLive := false
+			var existing anchorPayload
+			if rawAnchor != "" && json.Unmarshal([]byte(rawAnchor), &existing) == nil && len(existing.Bindings) > 0 {
+				for _, b := range existing.Bindings {
+					for _, ab := range activeBans {
+						if b.Scope == ab.Scope && b.Entity == ab.Entity {
+							anchorLive = true
+							break
+						}
+					}
+					if anchorLive {
+						break
+					}
 				}
-				if len(stored) > 0 {
+			}
+
+			if anchorLive {
+				merged := mergeBindings(existing.Bindings, activeBindings...)
+				needBindingUpdate := len(merged) != len(existing.Bindings)
+				needTTLUpdate := curPTTL < 0 || curPTTL.Milliseconds()+1000 < wantTTLMs
+				if needBindingUpdate || needTTLUpdate {
+					existing.Bindings = merged
+					if raw, mErr := json.Marshal(existing); mErr == nil && len(raw) <= maxAnchorBytes {
+						writeAnchor = 1
+						expectedAnchor = rawAnchor
+						anchorValue = string(raw)
+						anchorTTLMs = max(wantTTLMs, curPTTL.Milliseconds())
+						keys = append(keys, viewKey)
+					}
+				}
+			} else {
+				// Only a baseline whose recorded write timestamp strictly predates the active ban
+				// can become a feature anchor; empty, pre-upgrade (missing meta), or post-ban
+				// baselines record an empty marker instead.
+				payload := anchorPayload{
+					Bindings: activeBindings,
+					AtMs:     ms,
+				}
+				if len(stored) > 0 && hasMeta && (minSinceMs == 0 || prevLastMs < minSinceMs) {
 					payload.ID = cmp.Or(oldDeviceID, deviceID)
 					payload.Features = stored
 				} else {
 					payload.Empty = true
 				}
-				raw, mErr := json.Marshal(payload)
-				if mErr == nil && len(raw) <= maxAnchorBytes {
+				if raw, mErr := json.Marshal(payload); mErr == nil && len(raw) <= maxAnchorBytes {
 					writeAnchor = 1
 					expectedAnchor = rawAnchor
 					anchorValue = string(raw)
-					anchorTTLMs = anchorExpMs - ms
+					anchorTTLMs = wantTTLMs
 					keys = append(keys, viewKey)
 				}
 			}
@@ -3674,7 +4045,7 @@ func (s *Store) replaceFeaturesWithAnchor(ctx context.Context, key, churnKey, vi
 			churnMember = rand.Text()
 		}
 
-		args := make([]any, 0, 12+2*len(stored)+2*(len(features)+1))
+		args := make([]any, 0, 14+2*len(stored)+2*(len(features)+1))
 		args = append(args,
 			ttl.Milliseconds(),
 			recordChurn,
@@ -3683,6 +4054,8 @@ func (s *Store) replaceFeaturesWithAnchor(ctx context.Context, key, churnKey, vi
 			churnMember,
 			maxChurnEvents,
 			churnWindow.Milliseconds(),
+			rawMeta,
+			newMeta,
 			writeAnchor,
 			expectedAnchor,
 			anchorValue,
@@ -3841,6 +4214,9 @@ func (s *Store) IsBusyEgress(ctx context.Context, owner, ipDigest string, _ time
 
 // recordEgressActivityScript atomically updates raw devices, per-device distinct activity
 // intervals, qualified active devices, and the busy-egress flag in one cluster hash slot.
+// Bucket tracking (bktKey) is decoupled from devKey's 64-entry cap and admits up to maxBktKeep
+// live devices without evicting in-progress devices, so large offices (>64 devices) reliably
+// accumulate cross-interval activity.
 var recordEgressActivityScript = goredis.NewScript(`
 local devKey = KEYS[1]
 local actKey = KEYS[2]
@@ -3855,30 +4231,52 @@ local maxKeep = tonumber(ARGV[5])
 local threshold = tonumber(ARGV[6])
 local minIntervals = tonumber(ARGV[7])
 local bucketID = tonumber(ARGV[8])
+local maxBktKeep = tonumber(ARGV[9])
+local stepMs = tonumber(ARGV[10])
 
 local prevRaw = tonumber(redis.call("ZSCORE", devKey, dev))
 if not prevRaw or nowMs > prevRaw then
 	redis.call("ZADD", devKey, nowMs, dev)
 end
-local expired = redis.call("ZRANGEBYSCORE", devKey, "-inf", cutoffMs)
-if #expired > 0 then
-	redis.call("ZREMRANGEBYSCORE", devKey, "-inf", cutoffMs)
-	for i = 1, #expired do
-		redis.call("HDEL", bktKey, expired[i])
+redis.call("ZREMRANGEBYSCORE", devKey, "-inf", cutoffMs)
+redis.call("ZREMRANGEBYRANK", devKey, 0, -(maxKeep + 1))
+
+local rawBkt = redis.call("HGET", bktKey, dev)
+local tracked = (rawBkt ~= false and rawBkt ~= "")
+if not tracked then
+	local curLen = tonumber(redis.call("HLEN", bktKey))
+	local lastSweep = tonumber(redis.call("HGET", bktKey, "_s")) or 0
+	if lastSweep > 0 then
+		curLen = curLen - 1
 	end
-end
-local card = tonumber(redis.call("ZCARD", devKey))
-if card > maxKeep then
-	local evicted = redis.call("ZRANGE", devKey, 0, card - maxKeep - 1)
-	redis.call("ZREMRANGEBYRANK", devKey, 0, card - maxKeep - 1)
-	for i = 1, #evicted do
-		redis.call("HDEL", bktKey, evicted[i])
+	if curLen >= maxBktKeep and (lastSweep == 0 or nowMs - lastSweep >= stepMs) then
+		local all = redis.call("HGETALL", bktKey)
+		for i = 1, #all, 2 do
+			local f = all[i]
+			if f ~= "_s" then
+				local hasLive = false
+				for _, tsStr in string.gmatch(all[i + 1], "(%d+):(%d+)") do
+					local ts = tonumber(tsStr)
+					if ts and ts > cutoffMs then
+						hasLive = true
+						break
+					end
+				end
+				if not hasLive then
+					redis.call("HDEL", bktKey, f)
+					curLen = curLen - 1
+				end
+			end
+		end
+		redis.call("HSET", bktKey, "_s", string.format("%.0f", nowMs))
+	end
+	if curLen < maxBktKeep then
+		tracked = true
 	end
 end
 
 local deviceActive = 0
-if redis.call("ZSCORE", devKey, dev) then
-	local rawBkt = redis.call("HGET", bktKey, dev)
+if tracked then
 	local buckets = {}
 	if rawBkt and rawBkt ~= "" then
 		for bStr, tsStr in string.gmatch(rawBkt, "(%d+):(%d+)") do
@@ -3977,6 +4375,7 @@ func (s *Store) RecordEgressActivity(ctx context.Context, owner, ipDigest, devic
 	cutoffMs := now.Add(-window).UnixMilli()
 	bucketID := nowMs / stepMs
 	maxKeep := max(minEgressTracked, threshold)
+	maxBktKeep := max(minEgressBucketsTracked, threshold*4)
 
 	keys := []string{
 		s.egressDevKey(owner, ipDigest),
@@ -3985,7 +4384,7 @@ func (s *Store) RecordEgressActivity(ctx context.Context, owner, ipDigest, devic
 		s.egressBusyKey(owner, ipDigest),
 	}
 	vals, err := recordEgressActivityScript.Run(ctx, s.client, keys,
-		deviceDigest, nowMs, cutoffMs, window.Milliseconds(), maxKeep, threshold, minIntervals, bucketID,
+		deviceDigest, nowMs, cutoffMs, window.Milliseconds(), maxKeep, threshold, minIntervals, bucketID, maxBktKeep, stepMs,
 	).Int64Slice()
 	if err != nil {
 		return opentivec.EgressStats{}, err
