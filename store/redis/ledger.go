@@ -21,13 +21,19 @@ import (
 //go:embed ledger_commit.lua
 var ledgerCommitLua string
 
+//go:embed ledger_q24.lua
+var ledgerQ24Lua string
+
 //go:embed isolated_ban.lua
 var isolatedBanLua string
 
 var (
-	ledgerCommitScript = goredis.NewScript(ledgerCommitLua)
+	ledgerCommitScript = goredis.NewScript(ledgerQ24Lua + ledgerCommitLua)
 	isolatedBanScript  = goredis.NewScript(isolatedBanLua)
 )
+
+// The set and its index must be read atomically.
+var countQ24Lua = ledgerQ24Lua + "return inspectQ24(KEYS[1], KEYS[2], tonumber(ARGV[1])).count"
 
 const (
 	defaultIsolatedBanSource = "entity_scoring"
@@ -62,6 +68,17 @@ func (s *Store) ProfileKey(owner, kind, digest string) string {
 // QuotaKey24h returns the Redis key for an entity's 24-hour distinct shape set.
 func (s *Store) QuotaKey24h(owner, kind, digest string) string {
 	return s.prefix + "entity:q24:" + s.tag(owner) + ":" + kind + ":" + digest
+}
+
+// quotaKey24hIndex returns the key of the hash holding when each member of
+// QuotaKey24h was last seen. Both keys always share a cluster hash slot.
+func (s *Store) quotaKey24hIndex(owner, kind, digest string) string {
+	key := s.QuotaKey24h(owner, kind, digest)
+	index := s.prefix + "entity:q24t:" + s.tag(owner) + ":" + kind + ":" + digest
+	if redisHashSlot(index) != redisHashSlot(key) {
+		index = s.prefix + "entity:q24t:{" + key + "}"
+	}
+	return index
 }
 
 // QuotaKey10m returns the Redis key for an entity's 10-minute scoped value hash.
@@ -232,8 +249,8 @@ func validateCommitInputs(req LedgerCommitRequest) error {
 }
 
 func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cfg ledger.PolicyParams) ([]string, []any) {
-	keys := make([]string, 0, len(req.PreCheckKeys)+len(req.Targets)*5)
-	args := make([]any, 0, 36+len(req.PreCheckKeys)*3+len(req.Targets)*14)
+	keys := make([]string, 0, len(req.PreCheckKeys)+len(req.Targets)*6)
+	args := make([]any, 0, 37+len(req.PreCheckKeys)*3+len(req.Targets)*14)
 
 	args = append(args, len(req.PreCheckKeys))
 	for _, pc := range req.PreCheckKeys {
@@ -244,6 +261,7 @@ func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cf
 	useHold := boolToInt(req.SiteScope != "")
 	args = append(args,
 		now.Unix(),
+		now.UnixMilli(),
 		useHold,
 		formatExactFloat(cfg.HalfLifeLowRisk.Seconds()),
 		formatExactFloat(cfg.HalfLifeHighRisk.Seconds()),
@@ -285,6 +303,7 @@ func (s *Store) buildLedgerCommitArgs(req LedgerCommitRequest, now time.Time, cf
 			s.QuotaKey10m(req.Owner, t.ID.Kind, t.ID.Digest),
 			s.SlowLedgerKey(req.Owner, t.ID.Kind, t.ID.Digest),
 			holdKey,
+			s.quotaKey24hIndex(req.Owner, t.ID.Kind, t.ID.Digest),
 		)
 		args = append(args, buildTargetCommitArgs(t, now)...)
 	}
@@ -726,7 +745,7 @@ type LedgerPipelineResult struct {
 }
 
 type pipelineQuotaCmds struct {
-	q24    *goredis.IntCmd
+	q24    *goredis.Cmd
 	q10    *goredis.MapStringStringCmd
 	slow24 *goredis.IntCmd
 	slow7d *goredis.IntCmd
@@ -781,7 +800,7 @@ func (s *Store) EvalLookupLedgerPipeline(ctx context.Context, req LedgerPipeline
 	if hasScoringPipelineErr(cmds) {
 		res.ScoringErr = ErrScoringRead
 	} else {
-		populateLedgerResults(&res, cmds, cfg)
+		populateLedgerResults(&res, cmds, now, cfg)
 	}
 	if extraStart < len(allCmds) {
 		res.ExtraHookErr = firstNonNilCmdErr(allCmds[extraStart:])
@@ -851,11 +870,13 @@ func (s *Store) queueLedgerPipeline(ctx context.Context, pipe goredis.Pipeliner,
 		nowSec := now.Unix()
 		min24 := strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.ShapeQuota24hTTL), 10)
 		min7d := strconv.FormatInt(nowSec-ledger.CeilSeconds(cfg.SlowLedger7dTTL), 10)
+		q24Cutoff := quotaCutoffMs(now, cfg.ShapeQuota24hTTL)
 		c.quotas = make(map[string]pipelineQuotaCmds, len(targets))
 		for _, t := range targets {
+			q24Keys := []string{s.QuotaKey24h(owner, t.Kind, t.Digest), s.quotaKey24hIndex(owner, t.Kind, t.Digest)}
 			qsKey := s.SlowLedgerKey(owner, t.Kind, t.Digest)
 			c.quotas[t.Kind+":"+t.Digest] = pipelineQuotaCmds{
-				q24:    pipe.SCard(ctx, s.QuotaKey24h(owner, t.Kind, t.Digest)),
+				q24:    pipe.Eval(ctx, countQ24Lua, q24Keys, q24Cutoff),
 				q10:    pipe.HGetAll(ctx, s.QuotaKey10m(owner, t.Kind, t.Digest)),
 				slow24: pipe.ZCount(ctx, qsKey, min24, "+inf"),
 				slow7d: pipe.ZCount(ctx, qsKey, min7d, "+inf"),
@@ -941,11 +962,11 @@ func decodeBanPointers(c ledgerPipelineCmds) ([]string, map[string][]opentivec.I
 	return entities, matched, releasedMs
 }
 
-func populateLedgerResults(res *LedgerPipelineResult, c ledgerPipelineCmds, cfg ledger.PolicyParams) {
+func populateLedgerResults(res *LedgerPipelineResult, c ledgerPipelineCmds, now time.Time, cfg ledger.PolicyParams) {
 	if !decodePipelineProfiles(res, c.profiles, cfg) ||
 		!decodePipelineProbations(res, c.probations) ||
 		!decodePipelineHolds(res, c.holds) ||
-		!decodePipelineQuotas(res, c.quotas) {
+		!decodePipelineQuotas(res, c.quotas, now, cfg) {
 		markIncompleteLedger(res)
 	}
 }
@@ -1021,26 +1042,30 @@ func decodePipelineHolds(res *LedgerPipelineResult, cmds map[string]*goredis.Map
 	return true
 }
 
-func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuotaCmds) bool {
+func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuotaCmds, now time.Time, cfg ledger.PolicyParams) bool {
 	if len(cmds) == 0 {
 		return true
 	}
+	q10Cutoff := quotaCutoffMs(now, cfg.ScopedValueQuota10mTTL)
 	quotas := make(map[string]ledger.QuotaSnapshot, len(cmds))
 	for k, grp := range cmds {
-		q24 := int(grp.q24.Val())
-		q10Raw := grp.q10.Val()
-		s24 := int(grp.slow24.Val())
-		s7d := int(grp.slow7d.Val())
-		if !validScopedValues10m(q10Raw) {
+		q24, err := grp.q24.Int()
+		if err != nil {
 			return false
 		}
-		if q24 <= 0 && len(q10Raw) == 0 && s24 <= 0 && s7d <= 0 {
+		q10Active, ok := filterScopedValues10m(grp.q10.Val(), q10Cutoff)
+		if !ok {
+			return false
+		}
+		s24 := int(grp.slow24.Val())
+		s7d := int(grp.slow7d.Val())
+		if q24 <= 0 && len(q10Active) == 0 && s24 <= 0 && s7d <= 0 {
 			continue
 		}
 		quotas[k] = ledger.QuotaSnapshot{
-			ShapeFields:     q10Raw,
+			ShapeFields:     q10Active,
 			Shapes24h:       q24,
-			ScopedValues10m: ledger.ParseScopedValues10m(q10Raw),
+			ScopedValues10m: ledger.ParseScopedValues10m(q10Active),
 			Slow24h:         s24,
 			Slow7d:          s7d,
 		}
@@ -1049,6 +1074,11 @@ func decodePipelineQuotas(res *LedgerPipelineResult, cmds map[string]pipelineQuo
 		res.Quotas = quotas
 	}
 	return true
+}
+
+// quotaCutoffMs returns the millisecond timestamp at or before which quota members have expired.
+func quotaCutoffMs(now time.Time, window time.Duration) int64 {
+	return now.UnixMilli() - ledger.CeilSeconds(window)*1000
 }
 
 func validProbationEntry(raw string) bool {
@@ -1062,14 +1092,27 @@ func validProbationEntry(raw string) bool {
 	return err1 == nil && err2 == nil && err3 == nil && seq >= 0
 }
 
-func validScopedValues10m(raw map[string]string) bool {
-	for k := range raw {
+const maxSafeUnixMs = (1 << 53) - 1
+
+func filterScopedValues10m(raw map[string]string, cutoff int64) (map[string]string, bool) {
+	active := make(map[string]string, len(raw))
+	for k, v := range raw {
 		idx := strings.LastIndexByte(k, '|')
 		if idx <= 0 || idx >= len(k)-1 {
-			return false
+			return nil, false
 		}
+		if v != "1" {
+			ts, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || ts <= 0 || ts > maxSafeUnixMs || strconv.FormatInt(ts, 10) != v {
+				return nil, false
+			}
+			if ts <= cutoff {
+				continue
+			}
+		}
+		active[k] = v
 	}
-	return true
+	return active, true
 }
 
 func markIncompleteLedger(res *LedgerPipelineResult) {

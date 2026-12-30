@@ -127,24 +127,178 @@ local function nextRiskKeys(stored, dedupKey, nowSec, maxKeys, winSec)
   return string.format('%d', start) .. ':' .. table.concat(kept, ','), false
 end
 
-local function chargeQuota(q24, q10, qs, nowSec, cfg, q24CSV, q10CSV, recSlow, slowMem)
-  if q24CSV ~= '' then
-    local card = redis.call('SCARD', q24)
-    for item in string.gmatch(q24CSV, '[^,]+') do
-      if card < cfg.maxQuotaMem then
-        card = card + redis.call('SADD', q24, item)
+local function inspectQ10(q10Key, nowMs, ttlMs)
+  local raw = redis.call('HGETALL', q10Key)
+  local cutoff = nowMs - ttlMs
+  local active = {}
+  local activeCount = 0
+  local expired = {}
+  local legacy = {}
+  for j = 1, #raw, 2 do
+    local k = raw[j]
+    local v = raw[j + 1]
+    if v == '1' then
+      active[k] = v
+      activeCount = activeCount + 1
+      table.insert(legacy, k)
+    else
+      local ok, ts = parseOptionalUint64(v, MAX_SAFE_INT)
+      if not ok or ts <= 0 then
+        return nil
+      end
+      if ts > cutoff then
+        active[k] = v
+        activeCount = activeCount + 1
+      else
+        table.insert(expired, k)
       end
     end
-    redis.call('EXPIRE', q24, math.max(1, cfg.q24TTL))
+  end
+  return { active = active, count = activeCount, expired = expired, legacy = legacy }
+end
+
+local function matchActiveQ10(info, pairsList)
+  if info.count ~= #pairsList then
+    return false
+  end
+  for j = 1, #pairsList do
+    if info.active[pairsList[j][1]] ~= pairsList[j][2] then
+      return false
+    end
+  end
+  return true
+end
+
+local function fmtMs(ms)
+  return string.format('%.0f', ms)
+end
+
+-- Time of the last write that refreshed a key's TTL to a full window. A commit
+-- may reach Redis late, so the remaining TTL is measured from Redis's own clock;
+-- a request clock ahead of it is kept, so that skew never shortens a lifetime.
+local function lastWriteMs(pttl, nowMs, ttlMs)
+  if pttl == -1 then
+    return nowMs
+  end
+  local t = redis.call('TIME')
+  local now = math.max(nowMs, tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000))
+  return math.min(now, now + pttl - ttlMs)
+end
+
+-- Remaining key lifetime: until the newest member expires. Without a newer
+-- member, the current lifetime is never extended.
+local function quotaPTTL(newest, prevNewest, pttl, nowMs, ttlMs)
+  local ttl = math.min(ttlMs, newest + ttlMs - nowMs)
+  if prevNewest ~= nil and newest <= prevNewest and pttl > 0 then
+    ttl = math.min(ttl, pttl)
+  end
+  return math.max(1, ttl)
+end
+
+local function newestMs(active)
+  local newest = nil
+  for _, v in pairs(active) do
+    local ts = tonumber(v)
+    if newest == nil or ts > newest then
+      newest = ts
+    end
+  end
+  return newest
+end
+
+local function chargeQ24(q24, index, csv, nowMs, ttlMs, maxMembers)
+  local info = inspectQ24(q24, index, nowMs - ttlMs)
+  local active, count, lastWrite = info.active, info.count, nil
+  for name, ts in pairs(active) do
+    if info.olderWrite or ts == 0 then
+      lastWrite = lastWrite or lastWriteMs(info.pttl, nowMs, ttlMs)
+      active[name] = math.max(ts, lastWrite)
+    end
+  end
+  -- Before adding: an expired member may be written again by this commit.
+  for _, name in ipairs(info.expired) do
+    redis.call('SREM', q24, name)
+  end
+  local prevNewest = newestMs(active)
+  for name in string.gmatch(csv, '[^,]+') do
+    if active[name] ~= nil then
+      active[name] = math.max(nowMs, active[name])
+    elseif count < maxMembers then
+      active[name] = nowMs
+      count = count + 1
+      redis.call('SADD', q24, name)
+    end
+  end
+  local newest = newestMs(active)
+  if newest == nil then
+    redis.call('DEL', q24, index)
+    return
+  end
+  for name in pairs(info.stamps) do
+    if active[name] == nil then
+      redis.call('HDEL', index, name)
+    end
+  end
+  for name, ts in pairs(active) do
+    if info.stamps[name] ~= ts then
+      redis.call('HSET', index, name, fmtMs(ts))
+    end
+  end
+  -- Set first, so that it never outlives the index, and short of a full window,
+  -- so that any later write by an older instance does outlive it: see inspectQ24.
+  -- Redis keeps a key through its last millisecond, so no member is lost early.
+  local ttl = fmtMs(math.min(ttlMs - 1, quotaPTTL(newest, prevNewest, info.pttl, nowMs, ttlMs)))
+  redis.call('PEXPIRE', q24, ttl)
+  redis.call('PEXPIRE', index, ttl)
+end
+
+local function chargeQ10(q10, csv, info, nowMs, ttlMs, maxMembers)
+  local pttl = redis.call('PTTL', q10)
+  local active, count = info.active, info.count
+  for _, k in ipairs(info.expired) do
+    redis.call('HDEL', q10, k)
+  end
+  if #info.legacy > 0 then
+    local lastWrite = lastWriteMs(pttl, nowMs, ttlMs)
+    for _, k in ipairs(info.legacy) do
+      if lastWrite > nowMs - ttlMs then
+        -- '1' marks members written by older instances.
+        active[k] = fmtMs(math.max(2, lastWrite))
+        redis.call('HSET', q10, k, active[k])
+      else
+        active[k] = nil
+        count = count - 1
+        redis.call('HDEL', q10, k)
+      end
+    end
+  end
+  local prevNewest = newestMs(active)
+  local ts = math.max(2, nowMs)
+  for item in string.gmatch(csv, '[^,]+') do
+    local existing = active[item]
+    if existing == nil and count < maxMembers then
+      count = count + 1
+      active[item] = fmtMs(ts)
+      redis.call('HSET', q10, item, active[item])
+    elseif existing ~= nil and ts > tonumber(existing) then
+      active[item] = fmtMs(ts)
+      redis.call('HSET', q10, item, active[item])
+    end
+  end
+  local newest = newestMs(active)
+  if newest == nil then
+    redis.call('DEL', q10)
+    return
+  end
+  redis.call('PEXPIRE', q10, fmtMs(quotaPTTL(newest, prevNewest, pttl, nowMs, ttlMs)))
+end
+
+local function chargeQuota(q24, q24Index, q10, qs, nowSec, nowMs, cfg, q24CSV, q10CSV, recSlow, slowMem, q10Info)
+  if q24CSV ~= '' then
+    chargeQ24(q24, q24Index, q24CSV, nowMs, cfg.q24TTL * 1000, cfg.maxQuotaMem)
   end
   if q10CSV ~= '' then
-    local hlen = redis.call('HLEN', q10)
-    for item in string.gmatch(q10CSV, '[^,]+') do
-      if hlen < cfg.maxQuotaMem then
-        hlen = hlen + redis.call('HSETNX', q10, item, '1')
-      end
-    end
-    redis.call('EXPIRE', q10, math.max(1, cfg.q10TTL))
+    chargeQ10(q10, q10CSV, q10Info, nowMs, cfg.q10TTL * 1000, cfg.maxQuotaMem)
   end
   if recSlow == 1 then
     redis.call('ZREMRANGEBYSCORE', qs, '-inf', nowSec - cfg.qsTTL)
@@ -154,8 +308,8 @@ local function chargeQuota(q24, q10, qs, nowSec, cfg, q24CSV, q10CSV, recSlow, s
   end
 end
 
-local function checkQuotaTypes(q24, q10, qs)
-  return keyTypeOK(q24, 'set') and keyTypeOK(q10, 'hash') and keyTypeOK(qs, 'zset')
+local function checkQuotaTypes(q24, q24Index, q10, qs)
+  return keyTypeOK(q24, 'set') and keyTypeOK(q24Index, 'hash') and keyTypeOK(q10, 'hash') and keyTypeOK(qs, 'zset')
 end
 
 local function advanceHold(holdKey, netHundredths, nowSec, cfg)
@@ -306,6 +460,7 @@ if not preOK then
 end
 
 local nowSec = tonumber(nextArg())
+local nowMs = tonumber(nextArg())
 local useHold = tonumber(nextArg())
 local cfg = {
   hlLow = tonumber(nextArg()),
@@ -342,12 +497,13 @@ local numTargets = tonumber(nextArg())
 local seenProfiles = {}
 local plan = {}
 for t = 0, numTargets - 1 do
-  local base = numPre + t * 5
+  local base = numPre + t * 6
   local pKey = KEYS[base + 1]
   local q24Key = KEYS[base + 2]
   local q10Key = KEYS[base + 3]
   local qsKey = KEYS[base + 4]
   local holdKey = KEYS[base + 5]
+  local q24IndexKey = KEYS[base + 6]
   if seenProfiles[pKey] then
     return { 'DUPLICATE_TARGET' }
   end
@@ -393,18 +549,27 @@ for t = 0, numTargets - 1 do
   if useHold == 1 and not keyTypeOK(holdKey, 'hash') then
     return redis.error_reply('WRONGTYPE entity hold ledger')
   end
-  if (inp.hasQuota == 1 or hasExpQuota == 1) and not checkQuotaTypes(q24Key, q10Key, qsKey) then
+  if (inp.hasQuota == 1 or hasExpQuota == 1) and not checkQuotaTypes(q24Key, q24IndexKey, q10Key, qsKey) then
     return redis.error_reply('WRONGTYPE entity quota ledger')
+  end
+
+  local q10Info = nil
+  if hasExpQ10 == 1 or (inp.hasQuota == 1 and inp.q10CSV ~= '') then
+    q10Info = inspectQ10(q10Key, nowMs, cfg.q10TTL * 1000)
+    if not q10Info then
+      return redis.error_reply('ERR invalid persisted q10 timestamp')
+    end
   end
 
   if hasExpProf == 1 and not matchHashPairs(pKey, expProfPairs) then
     return { 'CONFLICT' }
   end
   if hasExpQuota == 1 then
-    if hasExpQ10 == 1 and not matchHashPairs(q10Key, expQ10Pairs) then
+    if hasExpQ10 == 1 and not matchActiveQ10(q10Info, expQ10Pairs) then
       return { 'CONFLICT' }
     end
-    if redis.call('SCARD', q24Key) ~= expQ24 or
+    local q24Count = inspectQ24(q24Key, q24IndexKey, nowMs - cfg.q24TTL * 1000).count
+    if q24Count ~= expQ24 or
        redis.call('ZCOUNT', qsKey, nowSec - cfg.q24TTL, '+inf') ~= expS24 or
        redis.call('ZCOUNT', qsKey, nowSec - cfg.qsTTL, '+inf') ~= expS7d then
       return { 'CONFLICT' }
@@ -422,7 +587,7 @@ for t = 0, numTargets - 1 do
       return { 'HOLD_INVALID' }
     end
   end
-  table.insert(plan, { pKey = pKey, q24Key = q24Key, q10Key = q10Key, qsKey = qsKey, holdKey = holdKey, inp = inp, rk = rk, hd = hd })
+  table.insert(plan, { pKey = pKey, q24Key = q24Key, q24IndexKey = q24IndexKey, q10Key = q10Key, qsKey = qsKey, holdKey = holdKey, inp = inp, rk = rk, hd = hd, q10Info = q10Info })
 end
 
 local out = { 'OK' }
@@ -445,7 +610,7 @@ for _, item in ipairs(plan) do
     redis.call('EXPIRE', item.pKey, cfg.profileTTL)
   end
   if inp.hasQuota == 1 then
-    chargeQuota(item.q24Key, item.q10Key, item.qsKey, nowSec, cfg, inp.q24CSV, inp.q10CSV, inp.recSlow, inp.slowMem)
+    chargeQuota(item.q24Key, item.q24IndexKey, item.q10Key, item.qsKey, nowSec, nowMs, cfg, inp.q24CSV, inp.q10CSV, inp.recSlow, inp.slowMem, item.q10Info)
   end
   if useHold == 1 then
     if hd.level > 0 then

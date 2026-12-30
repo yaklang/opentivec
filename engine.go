@@ -984,7 +984,9 @@ func (e *Engine) recordFingerprintClaimsWithSnap(ctx context.Context, r *http.Re
 		netDigest = IdentityDigest(e.secret, "network", clientNet)
 	}
 	network := clientNet
-	if e.sharedNetworkReason(ctx, r, owner, ip, now) != "" {
+	if sharedReason, sharedErr := e.lookupSharedNetworkReason(ctx, r, owner, ip, now); sharedErr != nil {
+		return 0, sharedErr
+	} else if sharedReason != "" {
 		network = ""
 	}
 
@@ -1499,30 +1501,42 @@ func (e *Engine) buildIdentifiers(r *http.Request, subject, deviceID, sessionID,
 	return ids
 }
 
-func (e *Engine) sharedNetworkReason(ctx context.Context, r *http.Request, owner, ip string, now time.Time) string {
+func (e *Engine) lookupSharedNetworkReason(ctx context.Context, r *http.Request, owner, ip string, now time.Time) (string, error) {
 	if ip == "" {
-		return ""
+		return "", nil
 	}
 	if IsCGNAT(ip) {
-		return SharedReasonCGNAT
+		return SharedReasonCGNAT, nil
 	}
 	if !e.privateIPsIndividual && IsPrivateIP(ip) {
-		return SharedReasonPrivate
+		return SharedReasonPrivate, nil
 	}
 	if InPrefixes(ip, e.sharedPrefixes) {
-		return SharedReasonConfiguredCIDR
+		return SharedReasonConfiguredCIDR, nil
 	}
 	for _, fn := range e.sharedClassifiers {
 		if reason := fn(r, ip); reason != "" {
-			return reason
+			return reason, nil
 		}
 	}
 	ipDigest := IdentityDigest(e.secret, KindIP, ClientNetwork(ip))
-	// An unknown state counts as busy, so that a failed lookup cannot expose established devices to IP bans.
-	if busy, err := e.store.IsBusyEgress(ctx, owner, ipDigest, now); err != nil || busy {
+	busy, err := e.store.IsBusyEgress(ctx, owner, ipDigest, now)
+	if err != nil {
+		return "", err
+	}
+	if busy {
+		return SharedReasonBusyEgress, nil
+	}
+	return "", nil
+}
+
+func (e *Engine) sharedNetworkReason(ctx context.Context, r *http.Request, owner, ip string, now time.Time) string {
+	reason, err := e.lookupSharedNetworkReason(ctx, r, owner, ip, now)
+	if err != nil {
+		// An unknown state counts as busy, so that a failed lookup cannot expose established devices to IP bans.
 		return SharedReasonBusyEgress
 	}
-	return ""
+	return reason
 }
 
 func (e *Engine) spareEstablishedDevices(busyEgress bool, deviceID string, issued time.Time, hits []Hit, now time.Time) []Hit {
@@ -1861,8 +1875,14 @@ func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner 
 		}
 	}
 	network := ""
-	if ip := e.clientIP(r); ip != "" && e.sharedNetworkReason(ctx, r, owner, ip, now) == "" {
-		network = RecoveryNetwork(ip)
+	if ip := e.clientIP(r); ip != "" {
+		sharedReason, err := e.lookupSharedNetworkReason(ctx, r, owner, ip, now)
+		if err != nil {
+			return RecoverMatch{}, err
+		}
+		if sharedReason == "" {
+			network = RecoveryNetwork(ip)
+		}
 	}
 	match, err := e.store.RecoverFingerprint(ctx, owner, features, network, accountDevices, fpMatcher, now)
 	if err != nil {
