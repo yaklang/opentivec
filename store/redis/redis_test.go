@@ -5728,6 +5728,27 @@ func TestRecoverBannedFingerprint(t *testing.T) {
 	}
 }
 
+func TestCustomIdentifierRanksAboveIP(t *testing.T) {
+	s, _ := newTestStore(t)
+	ctx, now := t.Context(), time.Now()
+	const host = "example.com"
+	ids := []opentivec.Identifier{
+		{Kind: opentivec.KindIP, Digest: "ip1", TTLMs: 60000},
+		{Kind: "api_key", Digest: "key1", TTLMs: 60000},
+	}
+	if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, ids, now); err != nil {
+		t.Fatal(err)
+	}
+	hits, _, err := s.LookupBans(ctx, host, "", ids, now)
+	if err != nil || len(hits) != 1 || hits[0].MatchedKind != "api_key" {
+		t.Errorf("LookupBans hits=%+v err=%v, want a custom identifier match", hits, err)
+	}
+	res, err := s.EvalLookupLedgerPipeline(ctx, redis.LedgerPipelineRequest{Host: host, IDs: ids, Now: now})
+	if err != nil || len(res.Hits) != 1 || res.Hits[0].MatchedKind != "api_key" {
+		t.Errorf("EvalLookupLedgerPipeline hits=%+v err=%v, want a custom identifier match", res.Hits, err)
+	}
+}
+
 // A lift must not read every active ban of a busy scope, or it can never finish within the
 // store timeout. Reassignments written by this version are still honored.
 func TestLiftEntityDoesNotReadEveryBanInBusyScope(t *testing.T) {
