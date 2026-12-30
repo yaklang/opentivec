@@ -181,7 +181,7 @@ func buildReport(v visit, all []visit) report {
 	dossierEntries, linked, hasNetBuild := dossierWithLinkedCount(v, all)
 
 	r := report{
-		Headline:   headline(v, seen, linked, best),
+		Headline:   headline(v, seen, linked, best, hasNetBuild),
 		Dossier:    dossierEntries,
 		Identity:   identityBlocks(v),
 		Similarity: buildSimilarity(v, past, last, best, hasNetBuild),
@@ -202,31 +202,32 @@ func buildReport(v visit, all []visit) report {
 	for _, d := range vec.AllDimSpecs() {
 		r.Vector = append(r.Vector, dimension{d.Name, d.Summary, string(d.Interp), vector[d.Index]})
 	}
-	r.Conclusion = conclusion(v, prediction, mismatch, seen, linked, best)
+	r.Conclusion = conclusion(v, prediction, mismatch, seen, linked, best, hasNetBuild)
 	r.Prompt = prompt(v, r)
 	return r
 }
 
-func headline(v visit, seen, linked int, best *match) string {
+func headline(v visit, seen, linked int, best *match, hasNetBuild bool) string {
 	total := seen + linked + 1
+	hasPeer := len(v.peers) > 0 || hasNetBuild
 	switch {
-	case seen > 0 && linked > 0 && len(v.peers) > 0:
+	case seen > 0 && linked > 0 && hasPeer:
 		return fmt.Sprintf("可能是第 %d 次见到你，这台机器好像还有别的编号", total)
 	case seen > 0 && linked > 0:
 		return fmt.Sprintf("可能是第 %d 次见到你（含关联来访）", total)
-	case seen > 0 && len(v.peers) > 0:
+	case seen > 0 && hasPeer:
 		return fmt.Sprintf("第 %d 次见到你，这台机器好像还有别的编号", seen+1)
 	case seen > 0:
 		return fmt.Sprintf("第 %d 次见到你", seen+1)
 	case linked > 0 && (v.source == opentivec.SourceRecover || (best != nil && best.same)):
 		return fmt.Sprintf("可能是第 %d 次见到你，编号换了但好像见过你", total)
-	case linked > 0 && len(v.peers) > 0:
+	case linked > 0 && hasPeer:
 		return fmt.Sprintf("可能是第 %d 次见到你，换了个浏览器？这台机器好像来过", total)
 	case linked > 0:
 		return fmt.Sprintf("可能是第 %d 次见到你（含关联来访）", total)
 	case best != nil && best.same: // the same browser without its cookies
 		return "编号换了，但好像见过你"
-	case len(v.peers) > 0:
+	case hasPeer:
 		return "换了个浏览器？这台机器好像来过"
 	case best != nil && best.bySame:
 		return "你很像一位旧访客"
@@ -408,7 +409,7 @@ func findings(v visit, mismatch bool) []finding {
 	return out
 }
 
-func conclusion(v visit, p vec.Prediction, mismatch bool, seen, linked int, best *match) string {
+func conclusion(v visit, p vec.Prediction, mismatch bool, seen, linked int, best *match, hasNetBuild bool) string {
 	var b strings.Builder
 	device := osName(v.obs.UA)
 	if v.obs.UA.BrowserFamily != "" {
@@ -444,7 +445,7 @@ func conclusion(v visit, p vec.Prediction, mismatch bool, seen, linked int, best
 	default:
 		b.WriteString("这个浏览器看起来是第一次来。")
 	}
-	if len(v.peers) > 0 {
+	if len(v.peers) > 0 || hasNetBuild {
 		b.WriteString("这台机器可能还用别的浏览器来过，或者清过 Cookie。")
 	}
 	fmt.Fprintf(&b, "综合来看，最像%s（%.0f%%）", entityNames[p.Label], p.Confidence*100)
