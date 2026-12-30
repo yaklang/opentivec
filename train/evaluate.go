@@ -1,6 +1,8 @@
 package train
 
 import (
+	"math"
+
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/infer"
 )
@@ -82,19 +84,71 @@ func sufficientPositives(ds *Dataset, minPositives int) bool {
 	return total+1e-9 >= float64(minPositives)
 }
 
-// HardNegativeDevices counts the devices that contributed hard negatives, so repeated
-// recoveries of one device do not add up to sufficient evidence.
+// HardNegativeDevices counts the distinct devices that contributed hard negatives, bounding
+// each recovered device, candidate fingerprint, and current fingerprint to at most one so
+// repeated recoveries of one device or fingerprint do not add up to sufficient evidence.
 func (ds *Dataset) HardNegativeDevices() int {
 	if ds == nil {
 		return 0
 	}
-	devices := make(map[[2]string]struct{})
+	type hardNegKeys struct {
+		oldKey  string
+		candKey string
+		currKey string
+	}
+	var items []hardNegKeys
 	for _, s := range ds.Samples {
-		if s.Kind == PairHardNegative {
-			devices[[2]string{s.Owner, s.DeviceDigest}] = struct{}{}
+		if s.Kind != PairHardNegative {
+			continue
+		}
+		candFP := featuresFingerprint(s.A)
+		if candFP == "" {
+			candFP = "dev:" + s.DeviceDigest
+		}
+		currFP := featuresFingerprint(s.B)
+		if currFP == "" {
+			currFP = "dev:" + s.DeviceDigest
+		}
+		items = append(items, hardNegKeys{
+			oldKey:  s.Owner + "\x00" + s.DeviceDigest,
+			candKey: s.Owner + "\x00" + candFP,
+			currKey: s.Owner + "\x00" + currFP,
+		})
+	}
+	if len(items) == 0 {
+		return 0
+	}
+	weights := make([]float64, len(items))
+	for i := range weights {
+		weights[i] = 1.0
+	}
+	capBy := func(keyFn func(hardNegKeys) string) {
+		groups := make(map[string][]int)
+		for i, it := range items {
+			k := keyFn(it)
+			groups[k] = append(groups[k], i)
+		}
+		for _, idxs := range groups {
+			var total float64
+			for _, idx := range idxs {
+				total += weights[idx]
+			}
+			if total > 1.0 {
+				scale := 1.0 / total
+				for _, idx := range idxs {
+					weights[idx] *= scale
+				}
+			}
 		}
 	}
-	return len(devices)
+	capBy(func(it hardNegKeys) string { return it.oldKey })
+	capBy(func(it hardNegKeys) string { return it.candKey })
+	capBy(func(it hardNegKeys) string { return it.currKey })
+	var total float64
+	for _, w := range weights {
+		total += w
+	}
+	return int(math.Floor(total + 1e-9))
 }
 
 // EvaluateMatcherGate compares a learned candidate matcher against the calibrated profile-threshold

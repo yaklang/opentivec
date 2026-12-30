@@ -717,7 +717,6 @@ func TestHardNegativesHaveBoundedWeightPerDevice(t *testing.T) {
 
 func TestRepeatedHardNegativesOfOneDeviceAreNotSufficientEvidence(t *testing.T) {
 	ts := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
-	before, after := makeTestFP("repeated", nil), makeTestFP("repeated", map[string]string{"sc": "s", "tz": "t", "lg": "l"})
 	build := func(devices, repeats int) *train.Dataset {
 		var events []telemetry.Event
 		for i := range 20 {
@@ -733,6 +732,8 @@ func TestRepeatedHardNegativesOfOneDeviceAreNotSufficientEvidence(t *testing.T) 
 		}
 		for i := range devices * repeats {
 			dev, tok := fmt.Sprintf("split-%02d", i%devices), fmt.Sprintf("tok-%02d", i)
+			before := makeTestFP(dev, nil)
+			after := makeTestFP(dev, map[string]string{"sc": "s", "tz": "t", "lg": "l"})
 			events = append(events,
 				telemetry.Event{Kind: telemetry.KindRecover, Time: ts, Owner: "example.com", Recover: &telemetry.RecoverEvent{
 					DeviceDigest: dev, TokenDigest: tok, Candidate: before, Current: after,
@@ -854,4 +855,144 @@ func TestRepeatedPositivesOfOneDeviceAreNotSufficientEvidence(t *testing.T) {
 			t.Errorf("%d devices with %d reports, limit %v: gate = %q, want %q", tc.devices, tc.reports, tc.limit, report.Gate.Reason, tc.reason)
 		}
 	}
+}
+
+func TestRepeatedFingerprintHardNegativesAcrossDevicesAreBounded(t *testing.T) {
+	ts := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
+	target := makeTestFP("shared-target", nil)
+
+	makePositives := func(n int) []telemetry.Event {
+		var events []telemetry.Event
+		for i := range n {
+			dev := fmt.Sprintf("norm-%02d", i)
+			for j := range 2 {
+				events = append(events, telemetry.Event{
+					Kind: telemetry.KindFinger, Time: ts.Add(time.Duration(j) * time.Minute), Owner: "example.com",
+					Finger: &telemetry.FingerEvent{
+						DeviceDigest: dev, TokenDigest: dev, Source: "cookie",
+						Features: makeTestFP(dev, map[string]string{"sc": fmt.Sprint(j)}),
+					},
+				})
+			}
+		}
+		return events
+	}
+
+	splitEvs := func(dev, tok string, cand, curr fingerprint.Features) []telemetry.Event {
+		return []telemetry.Event{
+			{Kind: telemetry.KindRecover, Time: ts, Owner: "example.com", Recover: &telemetry.RecoverEvent{
+				DeviceDigest: dev, TokenDigest: tok, Candidate: cand, Current: curr,
+			}},
+			{Kind: telemetry.KindTwinSplit, Time: ts.Add(time.Minute), Owner: "example.com", TwinSplit: &telemetry.TwinSplitEvent{
+				OldDeviceDigest: dev, OldTokenDigest: tok,
+			}},
+		}
+	}
+
+	t.Run("same self-pair across many old devices", func(t *testing.T) {
+		events := makePositives(20)
+		for i := range 10 {
+			dev := fmt.Sprintf("old-%02d", i)
+			events = append(events, splitEvs(dev, "tok-"+dev, target, target)...)
+		}
+		ds := train.BuildDataset(events, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		var totalWeight float64
+		for _, s := range ds.Samples {
+			if s.Kind == train.PairHardNegative {
+				totalWeight += s.Weight
+			}
+		}
+		if math.Abs(totalWeight-train.DefaultMaxEntityHardNegativeWeight) > 1e-9 {
+			t.Errorf("hard-negative total weight = %v, want %v", totalWeight, train.DefaultMaxEntityHardNegativeWeight)
+		}
+		if got := ds.HardNegativeDevices(); got != 1 {
+			t.Errorf("HardNegativeDevices() = %d, want 1", got)
+		}
+		report, err := train.TrainMatcher(ds, train.MatcherTrainConfig{MinHardNegatives: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.Model.Learned || report.Gate.Reason != "insufficient_hard_negatives" {
+			t.Fatalf("learned=%t reason=%q, want unlearned with insufficient_hard_negatives", report.Model.Learned, report.Gate.Reason)
+		}
+		m, err := infer.NewMatcher(report.Model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m.Same(target, target) {
+			t.Fatal("Same(target, target) = false, want true")
+		}
+	})
+
+	t.Run("same current fingerprint across distinct candidates", func(t *testing.T) {
+		events := makePositives(20)
+		for i := range 10 {
+			dev := fmt.Sprintf("old-cur-%02d", i)
+			cand := makeTestFP("shared-target", map[string]string{"sc": fmt.Sprintf("c-%02d", i)})
+			events = append(events, splitEvs(dev, "tok-"+dev, cand, target)...)
+		}
+		ds := train.BuildDataset(events, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		var totalWeight float64
+		for _, s := range ds.Samples {
+			if s.Kind == train.PairHardNegative {
+				totalWeight += s.Weight
+			}
+		}
+		if math.Abs(totalWeight-train.DefaultMaxEntityHardNegativeWeight) > 1e-9 {
+			t.Errorf("hard-negative total weight = %v, want %v", totalWeight, train.DefaultMaxEntityHardNegativeWeight)
+		}
+		if got := ds.HardNegativeDevices(); got != 1 {
+			t.Errorf("HardNegativeDevices() = %d, want 1", got)
+		}
+	})
+
+	t.Run("repeated self-pair alongside distinct devices stays bounded", func(t *testing.T) {
+		events := makePositives(20)
+		for i := range 20 {
+			dev := fmt.Sprintf("legit-%02d", i)
+			events = append(events, splitEvs(dev, "tok-"+dev,
+				makeTestFP(dev, nil),
+				makeTestFP(dev, map[string]string{"pf": "p", "tz": "t", "vo": "v"}),
+			)...)
+		}
+		for i := range 20 {
+			dev := fmt.Sprintf("dup-%02d", i)
+			events = append(events, splitEvs(dev, "tok-"+dev, target, target)...)
+		}
+		ds := train.BuildDataset(events, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		var dupWeight, legitWeight float64
+		for _, s := range ds.Samples {
+			if s.Kind != train.PairHardNegative {
+				continue
+			}
+			if strings.HasPrefix(s.DeviceDigest, "dup-") {
+				dupWeight += s.Weight
+			} else {
+				legitWeight += s.Weight
+			}
+		}
+		if math.Abs(dupWeight-1.0) > 1e-9 || math.Abs(legitWeight-20.0) > 1e-9 {
+			t.Errorf("weights: dup=%v legit=%v, want 1 and 20", dupWeight, legitWeight)
+		}
+		if got := ds.HardNegativeDevices(); got != 21 {
+			t.Errorf("HardNegativeDevices() = %d, want 21", got)
+		}
+		report, err := train.TrainMatcher(ds, train.MatcherTrainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := infer.NewMatcher(report.Model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m.Model().Learned || !m.Same(target, target) {
+			t.Fatalf("learned=%t same(target,target)=%t, want true, true", m.Model().Learned, m.Same(target, target))
+		}
+	})
 }

@@ -2,6 +2,9 @@ package train
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"hash/fnv"
 	"io"
 	"maps"
@@ -92,7 +95,8 @@ type DatasetOptions struct {
 	// by a single (Owner, DeviceDigest). 0 means unlimited.
 	MaxEntityPositiveWeight float64
 	// MaxEntityHardNegativeWeight caps the total PairHardNegative sample weight contributed
-	// by a single (Owner, DeviceDigest). 0 means unlimited.
+	// by a single (Owner, DeviceDigest) or by a repeated candidate or current fingerprint
+	// within an owner. 0 means unlimited.
 	MaxEntityHardNegativeWeight float64
 	// ReadOnlyFeatures indicates input Event feature maps are already immutable and need not be cloned.
 	ReadOnlyFeatures bool
@@ -397,6 +401,8 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 	}
 	slices.SortFunc(recKeys, compareCredKeys)
 	negIndicesByDevice := make(map[string][]int)
+	negIndicesByCandidate := make(map[string][]int)
+	negIndicesByCurrent := make(map[string][]int)
 
 	for _, k := range recKeys {
 		rec := recovers[k]
@@ -413,8 +419,17 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 			continue
 		}
 		if rec.split {
+			sampleIdx := len(ds.Samples)
 			devKey := k.owner + "\x00" + k.device
-			negIndicesByDevice[devKey] = append(negIndicesByDevice[devKey], len(ds.Samples))
+			negIndicesByDevice[devKey] = append(negIndicesByDevice[devKey], sampleIdx)
+			if fp := featuresFingerprint(rPayload.Candidate); fp != "" {
+				candKey := k.owner + "\x00" + fp
+				negIndicesByCandidate[candKey] = append(negIndicesByCandidate[candKey], sampleIdx)
+			}
+			if fp := featuresFingerprint(rPayload.Current); fp != "" {
+				currKey := k.owner + "\x00" + fp
+				negIndicesByCurrent[currKey] = append(negIndicesByCurrent[currKey], sampleIdx)
+			}
 			ds.Samples = append(ds.Samples, PairSample{
 				Owner:        k.owner,
 				DeviceDigest: k.device,
@@ -517,9 +532,11 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 		}
 	}
 
-	// Optional anti-poisoning caps on total sample weight per (Owner, DeviceDigest).
+	// Optional anti-poisoning caps on total sample weight per device and per repeated fingerprint.
 	capEntityWeight(ds.Samples, posIndicesByDevice, opts.MaxEntityPositiveWeight)
 	capEntityWeight(ds.Samples, negIndicesByDevice, opts.MaxEntityHardNegativeWeight)
+	capEntityWeight(ds.Samples, negIndicesByCandidate, opts.MaxEntityHardNegativeWeight)
+	capEntityWeight(ds.Samples, negIndicesByCurrent, opts.MaxEntityHardNegativeWeight)
 
 	// Pass 4: Optional deterministic cross-device weak negative sampling when configured.
 	if opts.MaxWeakNegatives > 0 && len(anchorReps) >= 2 {
@@ -558,6 +575,37 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 	}
 
 	return ds
+}
+
+// featuresFingerprint returns a deterministic digest of the non-empty entries in f, or "" if none.
+func featuresFingerprint(f fingerprint.Features) string {
+	if len(f) == 0 {
+		return ""
+	}
+	codes := make([]string, 0, len(f))
+	for code, val := range f {
+		if val != "" {
+			codes = append(codes, code)
+		}
+	}
+	if len(codes) == 0 {
+		return ""
+	}
+	slices.Sort(codes)
+	h := sha256.New()
+	var lenBuf [8]byte
+	for _, code := range codes {
+		val := f[code]
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(code)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(code))
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(val)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(val))
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:16])
 }
 
 // capEntityWeight scales down each device's samples whose total weight exceeds limit.
