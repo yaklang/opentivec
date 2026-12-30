@@ -726,3 +726,24 @@ func TestDualScreenShellAndNoSTUNFallback(t *testing.T) {
 		t.Fatal("must not link when another visit of the peer had a contradicting TCP SYN OS")
 	}
 }
+
+func TestGPUBucketizedWording(t *testing.T) {
+	ffNvidia := "Google Inc. (NVIDIA)|ANGLE (NVIDIA, NVIDIA GeForce GTX 980 Direct3D11 vs_5_0 ps_5_0), or similar"
+	if got := gpuShort(ffNvidia); got != "NVIDIA 系列（浏览器隐藏了具体型号）" {
+		t.Fatalf("gpuShort(firefox nvidia) = %q", got)
+	}
+	if note := gpuNote(ffNvidia); !strings.Contains(note, "隐藏了真实型号") {
+		t.Fatalf("gpuNote(firefox nvidia) = %q", note)
+	}
+	ffIntel := "Google Inc. (Intel)|ANGLE (Intel, Intel(R) HD Graphics 400 Direct3D11 vs_5_0 ps_5_0), or similar"
+	if got := gpuShort(ffIntel); got != "Intel 系列（浏览器隐藏了具体型号）" {
+		t.Fatalf("gpuShort(firefox intel) = %q", got)
+	}
+	real4070 := "Google Inc. (NVIDIA)|ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+	if got := gpuShort(real4070); got != "NVIDIA GeForce RTX 4070" {
+		t.Fatalf("gpuShort(real 4070) = %q", got)
+	}
+	if note := gpuNote(real4070); !strings.Contains(note, "独立显卡") {
+		t.Fatalf("gpuNote(real 4070) = %q", note)
+	}
+}
