@@ -92,6 +92,16 @@ func WithTimeout(d time.Duration) Option {
 	}
 }
 
+// WithMachineNetworkLimit sets the maximum number of networks remembered per owner.
+// Nonpositive values leave the default (opentivec.DefaultMaxMachineNetworks) unchanged.
+func WithMachineNetworkLimit(limit int) Option {
+	return func(s *Store) {
+		if limit > 0 {
+			s.maxMachineNets = limit
+		}
+	}
+}
+
 // WithClusterHashTags enables or disables Redis Cluster hash-tag key layouts (default false).
 func WithClusterHashTags(enabled bool) Option {
 	return func(s *Store) {
@@ -134,6 +144,7 @@ type Store struct {
 	timeout            time.Duration
 	clusterHashTags    bool
 	strictClusterSlots bool
+	maxMachineNets     int
 	releaseSegment     string
 	newIDFn            func() string
 }
@@ -146,6 +157,7 @@ func New(client goredis.UniversalClient, opts ...Option) *Store {
 		timeout:        defaultTimeout,
 		releaseSegment: defaultReleaseSegment,
 		newIDFn:        newID,
+		maxMachineNets: opentivec.DefaultMaxMachineNetworks,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -2827,8 +2839,19 @@ func (s *Store) matchFingerprints(ctx context.Context, owner string, features fi
 var recordMachineScript = goredis.NewScript(`
 local id, now, features, retention, max = ARGV[1], tonumber(ARGV[2]), ARGV[3], tonumber(ARGV[4]), tonumber(ARGV[5])
 local function seen_at(value) return tonumber(string.match(value, '^(%d+)|') or 0) end
+local network, limit, prefix = ARGV[6], tonumber(ARGV[7]), ARGV[8]
 local current = redis.call('HGET', KEYS[1], id)
 if current and seen_at(current) > now then return {} end
+-- Import the old per-network hash only on a successful write.
+for i = 9, #ARGV, 2 do
+  if ARGV[i] == id and seen_at(ARGV[i+1]) > now then return {} end
+end
+for i = 9, #ARGV, 2 do
+  local prev = redis.call('HGET', KEYS[1], ARGV[i])
+  if not prev or seen_at(prev) < seen_at(ARGV[i+1]) then
+    redis.call('HSET', KEYS[1], ARGV[i], ARGV[i+1])
+  end
+end
 redis.call('HSET', KEYS[1], id, ARGV[2] .. '|' .. features)
 redis.call('PEXPIRE', KEYS[1], retention)
 local all, live = redis.call('HGETALL', KEYS[1]), {}
@@ -2844,6 +2867,18 @@ table.sort(live, function(a, b)
   if a.at ~= b.at then return a.at > b.at end
   return a.id < b.id
 end)
+-- Remove the current member first so ties evict an existing network.
+-- If the configured limit shrinks, retire at most two per write.
+redis.call('ZREM', KEYS[2], network)
+local excess = redis.call('ZCARD', KEYS[2]) - limit + 1
+if excess > 0 then
+  for _, victim in ipairs(redis.call('ZRANGE', KEYS[2], 0, math.min(excess, 2) - 1)) do
+    redis.call('ZREM', KEYS[2], victim)
+    redis.call('DEL', prefix .. victim)
+  end
+end
+redis.call('ZADD', KEYS[2], live[1].at, network)
+redis.call('PEXPIRE', KEYS[2], retention)
 local out = {}
 for i, entry in ipairs(live) do
   if i > max then
@@ -2854,6 +2889,17 @@ for i, entry in ipairs(live) do
   end
 end
 return out
+`)
+
+// A legacy hash can occupy a different cluster slot. Remove only values
+// successfully copied and still unchanged if an older writer is active.
+var retireMachineScript = goredis.NewScript(`
+for i = 1, #ARGV, 2 do
+  if redis.call('HGET', KEYS[1], ARGV[i]) == ARGV[i+1] then
+    redis.call('HDEL', KEYS[1], ARGV[i])
+  end
+end
+return 1
 `)
 
 // RecordMachine implements opentivec.MachineStore.
@@ -2867,10 +2913,40 @@ func (s *Store) RecordMachine(ctx context.Context, owner, network string, m open
 	if err != nil {
 		return nil, err
 	}
-	kept, err := recordMachineScript.Run(ctx, s.client, []string{s.prefix + "machine:" + s.tag(owner+":"+network)},
-		m.DeviceID, m.SeenAt.UnixMilli(), features, opentivec.MachineRetention.Milliseconds(), opentivec.MaxMachineSightings).StringSlice()
+	prefix := s.prefix + "machine:" + owner + ":"
+	index := s.prefix + "machine-networks:" + owner
+	args := []any{m.DeviceID, m.SeenAt.UnixMilli(), features, opentivec.MachineRetention.Milliseconds(), opentivec.MaxMachineSightings, network, s.maxMachineNets}
+	var legacy string
+	_, cluster := s.client.(*goredis.ClusterClient)
+	if s.clusterHashTags || cluster || s.strictClusterSlots {
+		// All new hashes and the eviction index share the owner's slot.
+		tag := "{o" + hex.EncodeToString([]byte(owner)) + "}"
+		prefix = s.prefix + "machine-v2:" + tag + ":"
+		index = s.prefix + "machine-networks:" + tag
+		legacy = s.prefix + "machine:" + s.tag(owner+":"+network)
+	}
+	args = append(args, prefix)
+	if legacy != "" {
+		old, err := s.client.HGetAll(ctx, legacy).Result()
+		if err != nil {
+			return nil, err
+		}
+		for id, value := range old {
+			args = append(args, id, value)
+		}
+	}
+	keys := []string{prefix + network, index}
+	if err := s.checkSingleSlot(keys); err != nil {
+		return nil, err
+	}
+	kept, err := recordMachineScript.Run(ctx, s.client, keys, args...).StringSlice()
 	if err != nil {
 		return nil, err
+	}
+	if len(kept) > 0 && len(args) > 8 {
+		if err := retireMachineScript.Run(ctx, s.client, []string{legacy}, args[8:]...).Err(); err != nil {
+			return nil, err
+		}
 	}
 	out := make([]opentivec.MachineSighting, 0, len(kept)/2)
 	for pair := range slices.Chunk(kept, 2) {
