@@ -183,33 +183,43 @@
   const earlierDigest = (f) => (!f.previous.hidden ? f.previous.digest : f.state === "same" ? f.digest : "");
   const isSomebodyElse = (features) => features.some((f) => f.previous.hidden);
 
-  function renderSimilarity(sim) {
-    const pct = Math.round(sim.score * 100);
+  function simPct(sim) {
     const thr = Math.round((sim.threshold || 0.82) * 100);
-    const strong = !sim.coarse && (sim.score >= (sim.threshold || 0.82) || sim.hardwareCore || sim.target === "self");
+    const pct = Math.round(sim.score * 100);
+    if (!sim.coarse && !sim.meetsScore && pct >= thr) return Math.floor(sim.score * 100);
+    return pct;
+  }
+
+  function renderSimilarity(sim) {
+    const thr = Math.round((sim.threshold || 0.82) * 100);
+    const hasScore = typeof sim.score === "number";
+    const pct = hasScore ? simPct(sim) : 0;
+    const strong = hasScore && !sim.coarse && (sim.meetsScore || sim.hardwareCore || sim.target === "self");
     const fill = el("div", strong ? "sim-fill on" : "sim-fill");
     fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
     const mark = el("i", "sim-mark");
     mark.style.left = `${thr}%`;
     mark.title = `关联阈值 ${thr}%`;
     const bar = el("div", "sim-bar", fill, mark);
-    const head = el("div", "sim-head", el("span", "", sim.label), el("b", "mono", sim.coarse ? `约 ${pct}%` : `${pct}%`));
+    const badge = !hasScore ? "—" : sim.coarse ? `约 ${pct}%` : `${pct}%`;
+    const head = el("div", "sim-head", el("span", "", sim.label), el("b", "mono", badge));
     const body = el("div", "sim-box", head, bar);
-    if (sim.coarse) {
-      const note = pct >= thr
-        ? `核心硬件存在差异，未触发关联（阈值 ${thr}%）`
-        : `低于 ${thr}% 关联阈值，按独立设备处理`;
+    if (!hasScore) {
+      body.append(el("div", "soft", `未达到 ${thr}% 加权阈值或核心硬件一致条件，按独立设备处理`));
+    } else if (sim.coarse || !sim.detail) {
+      const note = sim.target === "machine"
+        ? (sim.meetsScore ? "未满足全部指纹关联条件，靠出口与环境关联" : "跨浏览器指纹差异大，靠出口与环境关联")
+        : (sim.meetsScore ? `未满足其他关联条件（阈值 ${thr}%）` : `低于 ${thr}% 关联阈值，按独立设备处理`);
       body.append(el("div", "soft", note));
     } else {
-      body.append(el("div", "soft", `${sim.equal}/${sim.common} 项相同 · 权重 ${sim.weightEqual}/${sim.weightTotal}`));
-      if (sim.tiers?.length === 3) {
-        const [[hEq, hAll], [mEq, mAll], [lEq, lAll]] = sim.tiers;
+      const d = sim.detail;
+      body.append(el("div", "soft", `${d.equal}/${d.common} 项相同 · 权重 ${d.weightEqual}/${d.weightTotal}`));
+      if (d.tiers?.length === 3) {
+        const [[hEq, hAll], [mEq, mAll], [lEq, lAll]] = d.tiers;
         body.append(el("div", "soft sim-tiers", `硬件 ${hEq}/${hAll} · 渲染 ${mEq}/${mAll} · 设置 ${lEq}/${lAll}`));
       }
-      if (sim.hardwareCore && pct < thr) {
+      if (sim.hardwareCore && !sim.meetsScore) {
         body.append(el("div", "note", "核心硬件与音频一致"));
-      } else if (sim.target === "machine" && !sim.hardwareCore && pct < thr) {
-        body.append(el("div", "note", "跨浏览器指纹差异大，靠出口与环境关联"));
       }
     }
     return body;
@@ -277,7 +287,8 @@
     const present = features.filter((f) => f.digest).length;
     const changed = features.filter((f) => f.state === "changed").length;
     const compared = features.some((f) => f.state);
-    const simNote = compared && sim && !sim.coarse ? `，加权相似度 ${Math.round(sim.score * 100)}%（权重 ${sim.weightEqual}/${sim.weightTotal}）` : "";
+    const aligned = compared && sim && (sim.target === "self" || sim.target === "alike") && typeof sim.score === "number" && sim.detail;
+    const simNote = aligned ? `，加权相似度 ${simPct(sim)}%（权重 ${sim.detail.weightEqual}/${sim.detail.weightTotal}）` : "";
     const groups = [[3, "最可靠"], [2, "较可靠"], [1, "容易变"]];
     return el("section", "",
       el("h2", "", "26 项特征"),

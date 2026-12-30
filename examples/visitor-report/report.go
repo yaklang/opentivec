@@ -96,18 +96,23 @@ type dimension struct {
 	Value   float32 `json:"value"`
 }
 
+type similarityDetail struct {
+	Equal       int      `json:"equal"`
+	Common      int      `json:"common"`
+	WeightEqual int      `json:"weightEqual"`
+	WeightTotal int      `json:"weightTotal"`
+	Tiers       [][2]int `json:"tiers"`
+}
+
 type similarity struct {
-	Target       string   `json:"target"`
-	Label        string   `json:"label"`
-	Score        float64  `json:"score"`
-	Threshold    float64  `json:"threshold"`
-	Equal        int      `json:"equal,omitempty"`
-	Common       int      `json:"common,omitempty"`
-	WeightEqual  int      `json:"weightEqual,omitempty"`
-	WeightTotal  int      `json:"weightTotal,omitempty"`
-	Tiers        [][2]int `json:"tiers,omitempty"`
-	HardwareCore bool     `json:"hardwareCore,omitempty"`
-	Coarse       bool     `json:"coarse,omitempty"`
+	Target       string            `json:"target"`
+	Label        string            `json:"label"`
+	Score        *float64          `json:"score,omitempty"`
+	Threshold    float64           `json:"threshold"`
+	MeetsScore   bool              `json:"meetsScore,omitempty"`
+	Detail       *similarityDetail `json:"detail,omitempty"`
+	HardwareCore bool              `json:"hardwareCore,omitempty"`
+	Coarse       bool              `json:"coarse,omitempty"`
 }
 
 type report struct {
@@ -180,7 +185,7 @@ func buildReport(v visit, all []visit) report {
 		Headline:   headline(v, seen, linked, best),
 		Dossier:    dossierEntries,
 		Identity:   identityBlocks(v),
-		Similarity: buildSimilarity(v, past, last, best, nearest),
+		Similarity: buildSimilarity(v, past, last, best),
 		Sections:   []section{connectionSection(v, mismatch), browserSection(v), behaviorSection(v), verdictSection(v, prediction)},
 		Features:   features(v, compared),
 		Findings:   findings(v, mismatch),
@@ -477,12 +482,18 @@ func prompt(v visit, r report) string {
 		line("["+e.Level+"] "+e.Title, e.Text)
 	}
 	if s := r.Similarity; s != nil {
-		if s.Coarse {
-			line("指纹相似度", fmt.Sprintf("%s 约 %.0f%%（关联阈值 %.0f%%）", s.Label, s.Score*100, s.Threshold*100))
-		} else {
-			line("指纹相似度", fmt.Sprintf("%s %.0f%%（%d/%d 项相同，权重 %d/%d，硬件 %d/%d · 渲染 %d/%d · 设置 %d/%d）",
-				s.Label, s.Score*100, s.Equal, s.Common, s.WeightEqual, s.WeightTotal,
-				s.Tiers[0][0], s.Tiers[0][1], s.Tiers[1][0], s.Tiers[1][1], s.Tiers[2][0], s.Tiers[2][1]))
+		thr := int(math.Round(s.Threshold * 100))
+		switch {
+		case s.Score == nil:
+			line("指纹相似度", fmt.Sprintf("%s（未达到 %d%% 关联阈值或核心硬件一致条件）", s.Label, thr))
+		case s.Coarse || s.Detail == nil:
+			line("指纹相似度", fmt.Sprintf("%s 约 %d%%（关联阈值 %d%%）", s.Label, int(math.Round(*s.Score*100)), thr))
+		default:
+			d := s.Detail
+			pct := displaySimPct(*s.Score, s.Threshold, s.MeetsScore)
+			line("指纹相似度", fmt.Sprintf("%s %d%%（%d/%d 项相同，权重 %d/%d，硬件 %d/%d · 渲染 %d/%d · 设置 %d/%d）",
+				s.Label, pct, d.Equal, d.Common, d.WeightEqual, d.WeightTotal,
+				d.Tiers[0][0], d.Tiers[0][1], d.Tiers[1][0], d.Tiers[1][1], d.Tiers[2][0], d.Tiers[2][1]))
 		}
 	}
 	b.WriteString("\n## 规则发现\n")
@@ -512,32 +523,54 @@ func sameDevice(v visit, past []visit) (int, *visit) {
 	return count, last
 }
 
-func buildSimilarity(v visit, past []visit, last *visit, best, nearest *match) *similarity {
+func displaySimPct(score, threshold float64, meets bool) int {
+	pct := int(math.Round(score * 100))
+	thr := int(math.Round(threshold * 100))
+	if !meets && pct >= thr {
+		return int(math.Floor(score * 100))
+	}
+	return pct
+}
+
+// buildSimilarity summarizes the weighted fingerprint score for the UI.
+// Priority matches `compared` (self -> alike) so the sidebar card, small fingerprint, and
+// feature table always describe the same visit. Cross-browser machine peers (when no alike
+// visit exists) return only a 5%-rounded score once at least MinCommon features overlap, and
+// unlinked visitors receive no numeric score at all to prevent feature-probing oracles.
+func buildSimilarity(v visit, past []visit, last *visit, best *match) *similarity {
 	if len(v.features) == 0 {
 		return nil
 	}
 	if last != nil && len(last.features) > 0 {
-		return detailedSimilarity("self", "与上次的你", v.features, last.features)
-	}
-	if peer := linkedMachinePeer(v, past); peer != nil {
-		return detailedSimilarity("machine", "与同机关联来访", v.features, peer.features)
+		if s := detailedSimilarity("self", "与上次的你", v.features, last.features); s != nil {
+			return s
+		}
+		return &similarity{Target: "none", Label: "暂无法比对", Threshold: fingerprint.SameThreshold}
 	}
 	if best != nil && len(best.visit.features) > 0 {
-		return detailedSimilarity("alike", "与相近旧访客", v.features, best.visit.features)
-	}
-	if nearest != nil && nearest.common > 0 {
-		// Round to 5% steps and omit per-feature/tier counts so unlinked visitors cannot probe
-		// another visitor's features bit by bit.
-		coarse := math.Round(nearest.share*20) / 20
-		return &similarity{
-			Target:    "nearest",
-			Label:     "与站内其他设备最高",
-			Score:     coarse,
-			Threshold: fingerprint.SameThreshold,
-			Coarse:    true,
+		if s := detailedSimilarity("alike", "与相近旧访客", v.features, best.visit.features); s != nil {
+			return s
 		}
 	}
-	return nil
+	if peer := linkedMachinePeer(v, past); peer != nil {
+		share, _, common := fingerprint.Similarity(v.features, peer.features)
+		if common >= fingerprint.MinCommon {
+			coarse := math.Round(share*20) / 20
+			return &similarity{
+				Target:     "machine",
+				Label:      "与同机关联来访",
+				Score:      &coarse,
+				Threshold:  fingerprint.SameThreshold,
+				MeetsScore: share >= fingerprint.SameThreshold,
+				Coarse:     true,
+			}
+		}
+	}
+	return &similarity{
+		Target:    "none",
+		Label:     "未命中历史记录",
+		Threshold: fingerprint.SameThreshold,
+	}
 }
 
 func detailedSimilarity(target, label string, a, b fingerprint.Features) *similarity {
@@ -568,16 +601,20 @@ func detailedSimilarity(target, label string, a, b fingerprint.Features) *simila
 	if wTotal == 0 {
 		return nil
 	}
+	share := float64(wEqual) / float64(wTotal)
 	return &similarity{
-		Target:       target,
-		Label:        label,
-		Score:        float64(wEqual) / float64(wTotal),
-		Threshold:    fingerprint.SameThreshold,
-		Equal:        equal,
-		Common:       common,
-		WeightEqual:  wEqual,
-		WeightTotal:  wTotal,
-		Tiers:        tiers,
+		Target:     target,
+		Label:      label,
+		Score:      &share,
+		Threshold:  fingerprint.SameThreshold,
+		MeetsScore: share >= fingerprint.SameThreshold,
+		Detail: &similarityDetail{
+			Equal:       equal,
+			Common:      common,
+			WeightEqual: wEqual,
+			WeightTotal: wTotal,
+			Tiers:       tiers,
+		},
 		HardwareCore: fingerprint.SameHardware(a, b),
 	}
 }

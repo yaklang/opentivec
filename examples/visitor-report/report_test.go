@@ -215,11 +215,19 @@ func TestWebRTCReportRequiresVerifiedProof(t *testing.T) {
 		t.Fatalf("finger resp = %s err=%v", fBody, err)
 	}
 
-	// Repeating finger for the same visit must not issue a second STUN challenge.
-	_, fBody2 := postJSON("/collect/"+visitID, `{"type":"finger","data":{"f":"`+feat+`"}}`, fResp.Cookies())
+	// Repeating finger for the same visit must not issue a second STUN challenge or overwrite features.
+	_, fBody2 := postJSON("/collect/"+visitID, `{"type":"finger","data":{"f":"gl:deadbeef"}}`, fResp.Cookies())
 	var issued2 map[string]string
 	if err := json.Unmarshal([]byte(fBody2), &issued2); err != nil || issued2["su"] != "" || issued2["sp"] != "" {
 		t.Fatalf("second finger issued another STUN challenge: %s", fBody2)
+	}
+	vLocked := s.find(visitID)
+	s.mu.Lock()
+	_, mutatedGL := vLocked.features["gl"]
+	origPF := vLocked.features["pf"]
+	s.mu.Unlock()
+	if mutatedGL || origPF == "" {
+		t.Fatalf("second finger mutated visit features: gl=%v pf=%q", mutatedGL, origPF)
 	}
 
 	// Self-reported external address without a UDP-verified proof must not enter v.stun or link peers.
@@ -371,10 +379,11 @@ func TestSimilaritySummaryAndPrivacy(t *testing.T) {
 		"cd": "cd1", "pr": "pr2", "tp": "tp2", "pt": "pt2", "lg": "lg1", "sq": "sq2",
 	}
 
-	// 1. First visitor ever: no similarity card.
+	// 1. First visitor ever: threshold-only "none" summary with no numeric score.
 	v1 := visit{id: "v1", at: now, ip: exit, device: "d1", credential: "c1", stun: []string{exit}, features: pc}
-	if r := buildReport(v1, []visit{v1}); r.Similarity != nil {
-		t.Fatalf("first visit should have nil similarity, got %+v", r.Similarity)
+	rFirst := buildReport(v1, []visit{v1})
+	if rFirst.Similarity == nil || rFirst.Similarity.Target != "none" || rFirst.Similarity.Score != nil || rFirst.Similarity.Detail != nil {
+		t.Fatalf("first visit similarity mismatch: %+v", rFirst.Similarity)
 	}
 
 	// 2. Same browser revisit: exact self similarity with full tier breakdown.
@@ -382,32 +391,70 @@ func TestSimilaritySummaryAndPrivacy(t *testing.T) {
 	pcMinor["sq"] = "sq2"
 	v2 := visit{id: "v2", at: now.Add(time.Minute), ip: exit, device: "d1", credential: "c1", stun: []string{exit}, features: pcMinor}
 	rSelf := buildReport(v2, []visit{v1, v2})
-	if rSelf.Similarity == nil || rSelf.Similarity.Target != "self" || rSelf.Similarity.Coarse ||
-		rSelf.Similarity.Equal != 23 || rSelf.Similarity.Common != 24 ||
-		rSelf.Similarity.WeightEqual != 48 || rSelf.Similarity.WeightTotal != 49 ||
-		rSelf.Similarity.Tiers[0] != [2]int{9, 9} || rSelf.Similarity.Tiers[2] != [2]int{7, 8} {
+	if rSelf.Similarity == nil || rSelf.Similarity.Target != "self" || rSelf.Similarity.Coarse || !rSelf.Similarity.MeetsScore ||
+		rSelf.Similarity.Detail == nil || rSelf.Similarity.Detail.Equal != 23 || rSelf.Similarity.Detail.Common != 24 ||
+		rSelf.Similarity.Detail.WeightEqual != 48 || rSelf.Similarity.Detail.WeightTotal != 49 ||
+		rSelf.Similarity.Detail.Tiers[0] != [2]int{9, 9} || rSelf.Similarity.Detail.Tiers[2] != [2]int{7, 8} {
 		t.Fatalf("self similarity mismatch: %+v", rSelf.Similarity)
 	}
 
-	// 3. Cross-browser same machine: detailed machine similarity without exposing raw values.
-	ff := maps.Clone(phone)
-	ff["pf"], ff["tz"], ff["sc"], ff["pr"] = "pf1", "tz1", "sc1", "pr1"
-	vFF := visit{id: "vff", at: now.Add(2 * time.Minute), ip: exit, device: "dff", credential: "cff", stun: []string{exit}, peers: []string{"d1"}, features: ff}
-	rMach := buildReport(vFF, []visit{v1, vFF})
-	if rMach.Similarity == nil || rMach.Similarity.Target != "machine" || rMach.Similarity.Coarse || rMach.Similarity.Common != 24 {
-		t.Fatalf("machine similarity mismatch: %+v", rMach.Similarity)
+	// 2b. Same credential with 0/24 features matching (e.g. anti-detect reset): 0 values must serialize explicitly.
+	allDiff := fingerprint.Features{}
+	for k, val := range pc {
+		allDiff[k] = val + "_diff"
+	}
+	vZero := visit{id: "vz", at: now.Add(2 * time.Minute), ip: exit, device: "d1", credential: "c1", features: allDiff}
+	rZero := buildReport(vZero, []visit{v1, vZero})
+	rawZero, _ := json.Marshal(rZero.Similarity)
+	for _, want := range []string{`"score":0`, `"equal":0`, `"weightEqual":0`, `"common":24`, `"weightTotal":49`} {
+		if !strings.Contains(string(rawZero), want) {
+			t.Errorf("zero-match self similarity missing %s: %s", want, rawZero)
+		}
 	}
 
-	// 4. Unrelated device (phone on same Wi-Fi): coarse 5%-stepped score only, no per-feature counts or tiers in JSON.
-	vPhone := visit{id: "vp", at: now.Add(3 * time.Minute), ip: exit, device: "dp", credential: "cp", features: phone}
-	rPhone := buildReport(vPhone, []visit{v1, vPhone})
-	if rPhone.Similarity == nil || rPhone.Similarity.Target != "nearest" || !rPhone.Similarity.Coarse {
-		t.Fatalf("nearest coarse similarity mismatch: %+v", rPhone.Similarity)
+	// 3. Cross-browser same machine (no alike visit): coarse score only once common >= MinCommon, no detail counts.
+	ff := maps.Clone(phone)
+	ff["pf"], ff["tz"], ff["sc"], ff["pr"] = "pf1", "tz1", "sc1", "pr1"
+	vFF := visit{id: "vff", at: now.Add(3 * time.Minute), ip: exit, device: "dff", credential: "cff", stun: []string{exit}, peers: []string{"d1"}, features: ff}
+	rMach := buildReport(vFF, []visit{v1, vFF})
+	if rMach.Similarity == nil || rMach.Similarity.Target != "machine" || !rMach.Similarity.Coarse || rMach.Similarity.Score == nil || rMach.Similarity.Detail != nil || rMach.Compared != "" {
+		t.Fatalf("machine similarity mismatch: sim=%+v compared=%q", rMach.Similarity, rMach.Compared)
 	}
-	raw, _ := json.Marshal(rPhone.Similarity)
-	for _, forbidden := range []string{`"equal"`, `"common"`, `"weightEqual"`, `"weightTotal"`, `"tiers"`} {
-		if strings.Contains(string(raw), forbidden) {
-			t.Errorf("coarse similarity leaked %s: %s", forbidden, raw)
-		}
+	rawMach, _ := json.Marshal(rMach.Similarity)
+	if strings.Contains(string(rawMach), `"detail"`) || strings.Contains(string(rawMach), `"tiers"`) {
+		t.Errorf("machine similarity leaked detail: %s", rawMach)
+	}
+
+	// 3b. Linked machine peer with single-feature probe (< MinCommon): must NOT leak a score.
+	vMachProbe := visit{id: "vmp", at: now.Add(4 * time.Minute), ip: exit, device: "dmp", credential: "cmp", stun: []string{exit}, peers: []string{"d1"}, features: fingerprint.Features{"gl": "g1"}}
+	rMachProbe := buildReport(vMachProbe, []visit{v1, vMachProbe})
+	if rMachProbe.Similarity == nil || rMachProbe.Similarity.Target != "none" || rMachProbe.Similarity.Score != nil {
+		t.Fatalf("single-feature machine probe leaked score: %+v", rMachProbe.Similarity)
+	}
+
+	// 3c. Consistency when both an alike visitor AND a cross-engine machine peer exist:
+	// similarity and compared must refer to the same visit (alike), never mix alike compared with machine score.
+	vAlike := visit{id: "va", at: now.Add(5 * time.Minute), ip: "203.0.113.9", device: "da", credential: "ca", features: ff}
+	vFF2 := visit{id: "vff2", at: now.Add(6 * time.Minute), ip: exit, device: "dff2", credential: "cff2", stun: []string{exit}, peers: []string{"d1"}, features: ff}
+	rBoth := buildReport(vFF2, []visit{v1, vAlike, vFF2})
+	if rBoth.Compared == "" || rBoth.Similarity == nil || rBoth.Similarity.Target != "alike" || rBoth.Similarity.Score == nil || *rBoth.Similarity.Score != 1 {
+		t.Fatalf("compared/similarity target mismatch: compared=%q sim=%+v", rBoth.Compared, rBoth.Similarity)
+	}
+
+	// 4. Unrelated device & single-feature probing oracle test:
+	// matching and non-matching unlinked probes must produce byte-identical JSON with no score.
+	vPhone := visit{id: "vp", at: now.Add(7 * time.Minute), ip: exit, device: "dp", credential: "cp", features: phone}
+	vProbeHit := visit{id: "vph", at: now.Add(8 * time.Minute), ip: "203.0.113.10", device: "dph", credential: "cph", features: fingerprint.Features{"gl": "g1"}}
+	vProbeMiss := visit{id: "vpm", at: now.Add(9 * time.Minute), ip: "203.0.113.11", device: "dpm", credential: "cpm", features: fingerprint.Features{"gl": "wrong"}}
+	rawPhone, _ := json.Marshal(buildReport(vPhone, []visit{v1, vPhone}).Similarity)
+	rawHit, _ := json.Marshal(buildReport(vProbeHit, []visit{v1, vProbeHit}).Similarity)
+	rawMiss, _ := json.Marshal(buildReport(vProbeMiss, []visit{v1, vProbeMiss}).Similarity)
+	if string(rawHit) != string(rawMiss) || string(rawPhone) != string(rawHit) || strings.Contains(string(rawHit), `"score"`) {
+		t.Fatalf("unlinked similarity oracle detected: phone=%s hit=%s miss=%s", rawPhone, rawHit, rawMiss)
+	}
+
+	// 5. Boundary rounding: 40/49 = 0.8163 (< 0.82) must NOT report MeetsScore=true or display 82%.
+	if got := displaySimPct(40.0/49.0, fingerprint.SameThreshold, false); got != 81 {
+		t.Fatalf("displaySimPct(40/49, false) = %d, want 81", got)
 	}
 }
