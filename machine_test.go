@@ -205,11 +205,12 @@ func TestLinkMachinesSameEngineDifferentShellsAndNATIsolation(t *testing.T) {
 		return r
 	}
 
-	// Real-world Windows PC: Chrome 159 (dm=32, 26 features) + WeChat XWeb (dm=8, au/vo/lg/sq differ,
-	// first visit without wg/sv -> 40/49 = 81.63% < 82%) + Firefox 162 (different sr).
+	// Real-world Windows PC: Chrome 159 (dm=32, V8 159 mp, 26 features) + WeChat XWeb Chr144
+	// (dm=8, V8 144 mp, au/vo/lg/sq differ, 25 features with cached wg -> 39/51 = 76.47% and
+	// 2 stable mismatches -> Same=false) + Firefox 162 (different sr).
 	pcAChrome := with(laptopChrome, fingerprint.Features{"pf": "win32", "dm": "dm32", "wg": "wg-a", "sv": "sv-a"})
 	pcAWeChat := with(pcAChrome, fingerprint.Features{
-		"dm": "dm8", "au": "au-w", "vo": "vo-ms", "lg": "zh", "sq": "sq-w", "wg": "", "sv": "",
+		"dm": "dm8", "mp": "mp-chr144", "au": "au-w", "vo": "vo-ms", "lg": "zh", "sq": "sq-w", "sv": "",
 	})
 	pcAEdge := with(pcAChrome, fingerprint.Features{
 		"au": "au-e", "vo": "vo-edge", "lg": "zh", "sq": "sq-e", "mc": "mc-e",

@@ -336,17 +336,17 @@ func TestSameMachineBuild(t *testing.T) {
 		"sc": "2560x1440", "sa": "2560x1392", "cd": "24", "pr": "1.5", "tp": "10", "pt": "101",
 		"lg": "en_zh", "sq": "33",
 	}
-	// Real-world embedded Chromium shell (e.g. WeChat XWeb on first visit without wg/sv):
-	// dm cap 8 vs 32, different audio stack, cloud voices, Intl/languages (English Chrome vs Chinese WeChat),
-	// and storage quota -> 38/49 < 82%.
+	// Real-world embedded Chromium shell (e.g. WeChat XWeb Chr144 vs Chrome 159):
+	// dm cap 8 vs 32, V8 Math.expm1 1-ULP shift on mp (2 stable mismatches -> Same=false even with wg),
+	// plus different audio stack, cloud voices, Intl/languages, and storage quota.
 	wechat := dropFeatures(override(chrome, map[string]string{
-		"dm": "dm8", "au": "au_wechat", "vo": "vo_ms", "it": "it_zh", "lg": "zh", "sq": "40",
-	}), "wg", "sv")
+		"dm": "dm8", "mp": "mp_v8_144", "au": "au_wechat", "vo": "vo_ms", "it": "it_zh", "lg": "zh", "sq": "40",
+	}), "sv")
 	if Same(chrome, wechat) {
-		t.Fatal("precondition: Chrome vs WeChat should fall below SameThreshold")
+		t.Fatal("precondition: Chrome 159 vs WeChat Chr144 (dm+mp mismatch) should fail Same")
 	}
 	if !SameMachineBuild(chrome, wechat) {
-		t.Fatal("expected SameMachineBuild=true for same-PC Chrome and WeChat Chromium shell")
+		t.Fatal("expected SameMachineBuild=true for same-PC Chrome 159 and WeChat Chr144")
 	}
 
 	// Another PC on the same NAT with the same screen/OS/tz but different GPU, CPU, fonts, or OS version (sv) must be rejected.
@@ -355,7 +355,6 @@ func TestSameMachineBuild(t *testing.T) {
 		{"hc": "hc8"},
 		{"ft": "ft_other"},
 		{"gx": "gx_other"},
-		{"mp": "mp_other"},
 		{"sc": "1920x1080"},
 		{"sr": "gecko"},
 		{"tp": "0"},
