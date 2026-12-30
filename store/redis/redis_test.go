@@ -62,6 +62,9 @@ func TestNilClientUnavailable(t *testing.T) {
 	if _, err := s.IsBusyEgress(ctx, "a.com", "ip1", now); !errors.Is(err, opentivec.ErrStoreUnavailable) {
 		t.Fatalf("expected ErrStoreUnavailable, got %v", err)
 	}
+	if _, err := s.RecoverBannedFingerprint(ctx, "a.com", "", nil, "", nil, nil, now); !errors.Is(err, opentivec.ErrStoreUnavailable) {
+		t.Fatalf("expected ErrStoreUnavailable, got %v", err)
+	}
 }
 
 func TestCustomPrefixAndPutLookupJoin(t *testing.T) {

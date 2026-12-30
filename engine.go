@@ -1899,9 +1899,10 @@ func (e *Engine) recoverDeviceMatch(ctx context.Context, r *http.Request, owner 
 			network = RecoveryNetwork(ip)
 		}
 	}
+	// Several matches stay ambiguous if the account's devices are unknown, since one could be among them.
 	var match RecoverMatch
 	var err error
-	if e.bannedRecovery != nil {
+	if e.bannedRecovery != nil && linkErr == nil {
 		match, err = e.bannedRecovery.RecoverBannedFingerprint(ctx, r.Host, e.tenant(r), features, network, accountDevices, fpMatcher, now)
 	} else {
 		match, err = e.store.RecoverFingerprint(ctx, owner, features, network, accountDevices, fpMatcher, now)
