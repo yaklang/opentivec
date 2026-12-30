@@ -96,3 +96,60 @@ func TestRestoreMergesBucketsWithTheSameID(t *testing.T) {
 			len(w.decisionReservoir.buckets), w.residentDecCount)
 	}
 }
+
+func TestRestoreCandidateLossesAtNamespaceLimit(t *testing.T) {
+	l, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	at := time.Unix(1_800_000_000, 0)
+	decision := telemetry.Event{ID: "old", Owner: "site", Kind: telemetry.KindDecision, Time: at,
+		Decision: &telemetry.DecisionEvent{DeviceDigest: "d", Allowed: true}}
+	ban := telemetry.Event{ID: "ban", Owner: "site", Kind: telemetry.KindBan, Time: at.Add(time.Minute),
+		Ban: &telemetry.BanEvent{Scope: "site", EntityID: "e", Identifiers: []telemetry.DigestRef{{Kind: "device", Digest: "d"}}}}
+	control := telemetry.Event{ID: "control", Owner: "0", Kind: telemetry.KindBan, Time: at,
+		Ban: &telemetry.BanEvent{Scope: "0", EntityID: "control", Trigger: &telemetry.RiskFeatures{}}}
+	l.Ingest(decision, "")
+	l.Ingest(ban, "")
+	l.Ingest(control, "")
+	base := l.Checkpoint()
+	base.Window.RiskNamespaces = nil
+	base.Window.OverflowCandidates = []telemetry.Event{decision}
+	lost := at.Add(30 * time.Second)
+	for _, mode := range []string{"legacy", "rebin"} {
+		t.Run(mode, func(t *testing.T) {
+			cp := base
+			switch mode {
+			case "legacy":
+				spans := []telTimeRange{{Start: lost, End: lost}}
+				cp.Window.ScopedCandidateLosses = map[string][]telTimeRange{"site\x00device\x00d": spans}
+				for i := range maxRiskNamespaces {
+					cp.Window.ScopedCandidateLosses[fmt.Sprint(i)+ownerWildcard] = spans
+				}
+			case "rebin":
+				cp.Window.RiskNamespaces = make(map[string]riskNamespace)
+				for i := range maxRiskNamespaces {
+					cp.Window.RiskNamespaces[fmt.Sprint(i)] = riskNamespace{LastSeen: at}
+				}
+				newer := decision
+				newer.ID, newer.Time = "new", lost
+				cp.Window.DecisionBuckets = []DecisionBucketSnapshot{{Items: []ReservoirEntrySnapshot{{Event: decision}, {Event: newer}}}}
+			}
+			resumed, err := FromCheckpoint(cp, Config{MaxDecisionEvents: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resumed.Close()
+			if resumed.window.residentDecCount[telemetry.EventKey(decision)] != 0 {
+				t.Error("restored a decision for an untracked owner")
+			}
+			now := at.Add(time.Hour)
+			_, events := resumed.ExportWindowEvents(now)
+			ds := BuildRiskDataset(events, resumed.ExportRiskDatasetOptions(now))
+			if ds.Positives != 1 || len(ds.Samples) != 1 || ds.Samples[0].Owner != "0" {
+				t.Fatalf("expected only the unaffected owner, got %+v", ds.Samples)
+			}
+		})
+	}
+}

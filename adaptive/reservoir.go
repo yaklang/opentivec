@@ -417,12 +417,15 @@ func (b *decisionBucket) add(ev telEvent, key, entityKey string, h uint64) (adde
 	return true, worst, true
 }
 
-func (b *decisionBucket) restoreItems(entries []ReservoirEntrySnapshot, onInsert func(string, telEvent)) {
+func (b *decisionBucket) restoreItems(entries []ReservoirEntrySnapshot, admit func(telEvent) bool, onInsert func(string, telEvent)) {
 	b.items = make([]reservoirItem, 0, len(entries))
 	b.heap = make([]int, 0, len(entries))
 	b.posInHeap = make([]int, 0, len(entries))
 	b.entityCounts = make(map[string]int)
 	for _, e := range entries {
+		if !admit(e.Event) {
+			continue
+		}
 		k := e.eventKey()
 		slot := len(b.items)
 		b.items = append(b.items, reservoirItem{
@@ -519,7 +522,7 @@ func (r *decisionReservoir) bucketID(ts time.Time) int64 {
 
 // A bucket ID only has meaning at the width that produced it. Preserve the
 // original slot order and ordinals whenever they fit the current layout.
-func (r *decisionReservoir) restoreBuckets(saved []DecisionBucketSnapshot, retain func(string, telEvent)) (rebinned bool) {
+func (r *decisionReservoir) restoreBuckets(saved []DecisionBucketSnapshot, admit func(telEvent) bool, retain func(string, telEvent)) (rebinned bool) {
 	seen := make(map[int64]bool, len(saved))
 	rebinned = len(saved) > r.maxActiveBuckets || slices.ContainsFunc(saved, func(b DecisionBucketSnapshot) bool {
 		duplicate := seen[b.ID]
@@ -531,7 +534,7 @@ func (r *decisionReservoir) restoreBuckets(saved []DecisionBucketSnapshot, retai
 	if !rebinned {
 		for _, bs := range saved {
 			b := newDecisionBucket(bs.ID, r.bucketCap)
-			b.restoreItems(bs.Items, retain)
+			b.restoreItems(bs.Items, admit, retain)
 			r.buckets[bs.ID] = b
 		}
 		return false
@@ -541,7 +544,9 @@ func (r *decisionReservoir) restoreBuckets(saved []DecisionBucketSnapshot, retai
 	// Only final survivors hold a reference after the resize.
 	for _, bs := range saved {
 		for _, item := range bs.Items {
-			r.add(cloneEventImmutable(item.Event), item.eventKey(), nil)
+			if admit(item.Event) {
+				r.add(cloneEventImmutable(item.Event), item.eventKey(), nil)
+			}
 		}
 	}
 	for _, b := range r.buckets {

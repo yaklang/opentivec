@@ -1314,7 +1314,12 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 	}
 	trimCredentials(w.knownRecovered, w.maxCredentials)
 	trimCredentials(w.knownSplit, w.maxCredentials)
-	rebinned := w.decisionReservoir.restoreBuckets(snap.DecisionBuckets, func(key string, _ telemetry.Event) {
+	// Legacy snapshots can have more owners than we can track losses for.
+	// Apply live admission to every restored copy, including bucket replays.
+	admit := func(ev telemetry.Event) bool {
+		return validWindowEvent(ev) && w.admitRiskEvent(ev)
+	}
+	rebinned := w.decisionReservoir.restoreBuckets(snap.DecisionBuckets, admit, func(key string, _ telemetry.Event) {
 		w.retainDecisionRef(key)
 	})
 	if len(snap.DecisionBuckets) > 0 {
@@ -1327,6 +1332,9 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 		}
 	} else {
 		for _, ev := range snap.DecisionEvents {
+			if !admit(ev) {
+				continue
+			}
 			k := telemetry.EventKey(ev)
 			if seedSeenFromEvents {
 				w.markSeen(k)
@@ -1339,6 +1347,9 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 		}
 	}
 	for _, ev := range snap.TriggerDecisions {
+		if !admit(ev) {
+			continue
+		}
 		k := telemetry.EventKey(ev)
 		if seedSeenFromEvents {
 			w.markSeen(k)
@@ -1350,6 +1361,9 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 		}
 	}
 	for _, ev := range snap.OverflowCandidates {
+		if !admit(ev) {
+			continue
+		}
 		k := telemetry.EventKey(ev)
 		if seedSeenFromEvents {
 			w.markSeen(k)
@@ -1367,6 +1381,9 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 	candCap := w.candidateCap()
 	if len(snap.RiskEntries) > 0 {
 		for _, re := range snap.RiskEntries {
+			if !admit(re.Event) {
+				continue
+			}
 			if seedSeenFromEvents {
 				w.markSeen(telemetry.EventKey(re.Event))
 			}
@@ -1380,6 +1397,9 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 			entry := &RiskFeedbackEntry{Event: clonedEv, MissingKey: re.MissingKey, MissingAt: re.MissingAt}
 			entry.recordLegacyMissing(snap.RotationLosses, w.triggerWindow)
 			for _, c := range re.Candidates {
+				if !admit(c) {
+					continue
+				}
 				ck := telemetry.EventKey(c)
 				if seedSeenFromEvents {
 					w.markSeen(ck)
@@ -1390,6 +1410,9 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 		}
 	} else {
 		for _, ev := range snap.RiskFeedback {
+			if !admit(ev) {
+				continue
+			}
 			if seedSeenFromEvents {
 				w.markSeen(telemetry.EventKey(ev))
 			}
