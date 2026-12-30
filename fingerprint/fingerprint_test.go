@@ -1,6 +1,7 @@
 package fingerprint
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"maps"
 	"strings"
@@ -28,6 +29,27 @@ func TestParseAndScopeIsolation(t *testing.T) {
 	}
 	if a["gl"] == b["gl"] {
 		t.Fatalf("expected different digests across scopes")
+	}
+}
+
+func TestParseRepeatedFeatures(t *testing.T) {
+	scope := strings.Repeat("tenant", 31)
+	const unique = "gl:89ABCDEF,hc:12345678"
+	const repeated = "gl:01234567," + unique + ",gl:invalid!"
+	want := Features{}
+	for code, digest := range map[string]string{"gl": "89ABCDEF", "hc": "12345678"} {
+		sum := sha256.Sum256([]byte(scope + "\x00" + code + "\x00" + digest))
+		want[code] = fmt.Sprintf("%x", sum[:8])
+	}
+	if got := Parse(repeated, scope); !maps.Equal(got, want) {
+		t.Fatalf("got %v, want the last valid digest for each code: %v", got, want)
+	}
+
+	allocs := func(raw string) float64 {
+		return testing.AllocsPerRun(10, func() { Parse(raw, scope) })
+	}
+	if got, base := allocs(repeated), allocs(unique); got > base {
+		t.Errorf("repeated features took %.0f allocations, unique features took %.0f", got, base)
 	}
 }
 

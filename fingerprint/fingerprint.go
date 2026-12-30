@@ -5,6 +5,7 @@ package fingerprint
 
 import (
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"maps"
 	"strings"
@@ -127,16 +128,35 @@ func (p *Profile) normalized() *Profile {
 func (p *Profile) Parse(raw, scope string) Features {
 	cfg := p.normalized()
 	out := Features{}
-	for _, item := range strings.Split(raw, ",") {
+	var buf []byte
+	for item := range strings.SplitSeq(raw, ",") {
 		code, digest, ok := strings.Cut(item, ":")
 		if !ok || cfg.Weights[code] <= 0 || len(digest) != cfg.FeatureHexChars {
 			continue
 		}
-		if _, err := hex.DecodeString(digest); err != nil {
-			continue
+		var err error
+		buf, err = hex.AppendDecode(buf[:0], []byte(digest))
+		if err == nil {
+			out[code] = digest // Last valid value wins.
 		}
-		sum := sha256.Sum256([]byte(scope + "\x00" + code + "\x00" + digest))
-		out[code] = hex.EncodeToString(sum[:])[:16]
+	}
+
+	// Reuse the hash state after a long scope without changing the scoped digest.
+	h := sha256.New()
+	var prefix []byte
+	if len(out) > 1 && len(scope) >= sha256.BlockSize {
+		h.Write([]byte(scope))
+		prefix, _ = h.(encoding.BinaryMarshaler).MarshalBinary()
+	}
+	for code, digest := range out {
+		var sum [sha256.Size]byte
+		if prefix != nil && h.(encoding.BinaryUnmarshaler).UnmarshalBinary(prefix) == nil {
+			h.Write([]byte("\x00" + code + "\x00" + digest))
+			h.Sum(sum[:0])
+		} else {
+			sum = sha256.Sum256([]byte(scope + "\x00" + code + "\x00" + digest))
+		}
+		out[code] = hex.EncodeToString(sum[:8])
 	}
 	return out
 }
