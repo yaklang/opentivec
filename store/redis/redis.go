@@ -46,24 +46,25 @@ import (
 )
 
 const (
-	defaultPrefix          = "otv:"
-	defaultReleaseSegment  = "release"
-	defaultTimeout         = 150 * time.Millisecond
-	historyWindow          = 7 * 24 * time.Hour
-	maxBan                 = 7 * 24 * time.Hour
-	minBanMs               = int64(1000)
-	releaseTTL             = 10 * time.Minute
-	maxEdges               = 64
-	fingerprintTTL         = 30 * 24 * time.Hour
-	networkTTL             = 7 * 24 * time.Hour
-	churnWindow            = 24 * time.Hour
-	maxPerNetwork          = 200
-	twinWatch              = 7 * 24 * time.Hour
-	maxProbationsPerDevice = 16
-	minEgressTracked       = 64
-	maxChurnEvents         = 64
+	defaultPrefix            = "otv:"
+	defaultReleaseSegment    = "release"
+	defaultTimeout           = 150 * time.Millisecond
+	historyWindow            = 7 * 24 * time.Hour
+	maxBan                   = 7 * 24 * time.Hour
+	minBanMs                 = int64(1000)
+	releaseTTL               = 10 * time.Minute
+	maxEdges                 = 64
+	fingerprintTTL           = 30 * 24 * time.Hour
+	networkTTL               = 7 * 24 * time.Hour
+	churnWindow              = 24 * time.Hour
+	maxPerNetwork            = 200
+	twinWatch                = 7 * 24 * time.Hour
+	maxProbationsPerDevice   = 16
+	minEgressTracked         = 64
+	maxChurnEvents           = 64
 	pendingPoll              = 2 * time.Millisecond
 	baselineAttempts         = 16
+	baselineMigrationLeaseMs = int64(2000)
 	maxBaselineKeyPart       = 128
 	maxLegacyBaselineKeyPart = 4096
 )
@@ -1700,6 +1701,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 //   - its live pointer is gone and, for regular bans (ARGV[5] == "1"), its last-owner key
 //     (KEYS[2]) is absent, references the lifted entity, or carries a strictly older claim
 //     timestamp than ARGV[6].
+//
 // When a regular ban releases an identifier, KEYS[2] is updated to ARGV[1]:ARGV[6] with
 // at least ARGV[7] ms TTL so stale records are healed, older entities lifted later still
 // see the reassignment, and retried lifts remain idempotent.
@@ -1749,10 +1751,53 @@ end
 return 1
 `)
 
-// reassignedWithoutOwnerKey returns indices of ids whose pointer and idowner keys are both
-// absent (e.g. pre-upgrade entities) yet another active regular entity in scope claimed the
-// same identifier more recently.
-func (s *Store) reassignedWithoutOwnerKey(ctx context.Context, scope, entityID string, fields map[string]string, since map[string]int64, ids []opentivec.Identifier, now time.Time) (map[int]bool, error) {
+type memberClaim struct {
+	entityID   string
+	activePtr  bool
+	exactOwner bool
+	claimedMs  int64
+}
+
+// eligibleMemberClaim evaluates an active regular entity's claim on a member given its
+// current live pointer and idowner record. When the live pointer is absent, an entity
+// whose claim timestamp is strictly newer than a stale idowner record remains eligible
+// to supersede it.
+func eligibleMemberClaim(entityID, currentPtr, rawOwner string, claimedMs int64) (memberClaim, bool) {
+	if currentPtr == entityID {
+		return memberClaim{entityID: entityID, activePtr: true, claimedMs: claimedMs}, true
+	}
+	if currentPtr != "" {
+		return memberClaim{}, false
+	}
+	lastOwner, lastMs, hasMs := parseIDOwner(rawOwner)
+	if lastOwner != "" && lastOwner != entityID && (!hasMs || lastMs >= claimedMs) {
+		return memberClaim{}, false
+	}
+	return memberClaim{
+		entityID:   entityID,
+		exactOwner: lastOwner == entityID,
+		claimedMs:  claimedMs,
+	}, true
+}
+
+func betterMemberClaim(a, b memberClaim) bool {
+	if a.activePtr != b.activePtr {
+		return a.activePtr
+	}
+	if a.claimedMs != b.claimedMs {
+		return a.claimedMs > b.claimedMs
+	}
+	if a.exactOwner != b.exactOwner {
+		return a.exactOwner
+	}
+	return a.entityID > b.entityID
+}
+
+// reassignedToActiveEntity returns indices of ids whose live pointer is absent and that
+// entityID would otherwise be eligible to release, yet another active regular entity in
+// scope holds a better claim on the same identifier (e.g. pre-upgrade duplicate members
+// or stale idowner records left behind by mixed-version writes).
+func (s *Store) reassignedToActiveEntity(ctx context.Context, scope, entityID string, fields map[string]string, since map[string]int64, ids []opentivec.Identifier, now time.Time) (map[int]bool, error) {
 	pipe := s.client.Pipeline()
 	ptrCmds := make([]*goredis.StringCmd, len(ids))
 	ownerCmds := make([]*goredis.StringCmd, len(ids))
@@ -1764,10 +1809,26 @@ func (s *Store) reassignedWithoutOwnerKey(ctx context.Context, scope, entityID s
 		return nil, err
 	}
 
-	ambiguous := make(map[string]int)
+	type ambiguousMember struct {
+		idx      int
+		claim    memberClaim
+		rawOwner string
+	}
+	ambiguous := make(map[string]ambiguousMember)
 	for i, id := range ids {
-		if ptrCmds[i].Val() == "" && ownerCmds[i].Val() == "" {
-			ambiguous[memberKey(id)] = i
+		if ptrCmds[i].Val() != "" {
+			continue
+		}
+		rawOwner := ownerCmds[i].Val()
+		myClaimed := earliestSince(fields, since, id)
+		claim, ok := eligibleMemberClaim(entityID, "", rawOwner, myClaimed)
+		if !ok {
+			continue
+		}
+		ambiguous[memberKey(id)] = ambiguousMember{
+			idx:      i,
+			claim:    claim,
+			rawOwner: rawOwner,
 		}
 	}
 	if len(ambiguous) == 0 {
@@ -1819,14 +1880,13 @@ func (s *Store) reassignedWithoutOwnerKey(ctx context.Context, scope, entityID s
 		otherSince, _ := entitySince(of)
 		var matched []int
 		for _, m := range otherMembers {
-			idx, ok := ambiguous[memberKey(m)]
+			amb, ok := ambiguous[memberKey(m)]
 			if !ok {
 				continue
 			}
-			myClaimed := earliestSince(fields, since, ids[idx])
 			otherClaimed := earliestSince(of, otherSince, m)
-			if otherClaimed > myClaimed || (otherClaimed == myClaimed && oid > entityID) {
-				matched = append(matched, idx)
+			if otherClaim, ok := eligibleMemberClaim(oid, "", amb.rawOwner, otherClaimed); ok && betterMemberClaim(otherClaim, amb.claim) {
+				matched = append(matched, amb.idx)
 			}
 		}
 		if len(matched) > 0 {
@@ -1936,7 +1996,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	}
 	var skipped map[int]bool
 	if checkLastOwner == "1" && len(ids) > 0 {
-		skipped, err = s.reassignedWithoutOwnerKey(ctx, entScope, entityID, fields, since, ids, now)
+		skipped, err = s.reassignedToActiveEntity(ctx, entScope, entityID, fields, since, ids, now)
 		if err != nil {
 			return nil, err
 		}
@@ -2058,27 +2118,8 @@ func (s *Store) ListBans(ctx context.Context, scope string, now time.Time) ([]op
 		return nil, err
 	}
 
-	type memberClaim struct {
-		entityID   string
-		activePtr  bool
-		exactOwner bool
-		claimedMs  int64
-	}
-	betterClaim := func(a, b memberClaim) bool {
-		if a.activePtr != b.activePtr {
-			return a.activePtr
-		}
-		if a.exactOwner != b.exactOwner {
-			return a.exactOwner
-		}
-		if a.claimedMs != b.claimedMs {
-			return a.claimedMs > b.claimedMs
-		}
-		return a.entityID > b.entityID
-	}
-
 	// First pass: find active entities and pick the single owning regular entity for each
-	// member, deduplicating pre-upgrade or expired-owner-key duplicates by claim timestamp.
+	// member, deduplicating pre-upgrade, expired-owner-key, or mixed-version duplicates.
 	activeEntity := make([]bool, len(entityIDs))
 	sinceByEntity := make([]map[string]int64, len(entityIDs))
 	winners := make(map[string]memberClaim)
@@ -2108,29 +2149,17 @@ func (s *Store) ListBans(ctx context.Context, scope string, now time.Time) ([]op
 		sinceByEntity[i], _ = entitySince(fields)
 		for j, member := range members[i] {
 			current := pointers[i][j].Val()
+			var rawOwner string
+			if j < len(lastOwners[i]) {
+				rawOwner = lastOwners[i][j].Val()
+			}
 			claimedMs := earliestSince(fields, sinceByEntity[i], member)
-			var claim memberClaim
-			if current == id {
-				claim = memberClaim{entityID: id, activePtr: true, claimedMs: claimedMs}
-			} else if current == "" {
-				var rawOwner string
-				if j < len(lastOwners[i]) {
-					rawOwner = lastOwners[i][j].Val()
-				}
-				lastOwner, lastMs, hasMs := parseIDOwner(rawOwner)
-				if lastOwner != "" && lastOwner != id && (!hasMs || lastMs >= claimedMs) {
-					continue
-				}
-				claim = memberClaim{
-					entityID:   id,
-					exactOwner: lastOwner == id,
-					claimedMs:  claimedMs,
-				}
-			} else {
+			claim, ok := eligibleMemberClaim(id, current, rawOwner, claimedMs)
+			if !ok {
 				continue
 			}
 			mk := memberKey(member)
-			if prev, exists := winners[mk]; !exists || betterClaim(claim, prev) {
+			if prev, exists := winners[mk]; !exists || betterMemberClaim(claim, prev) {
 				winners[mk] = claim
 			}
 		}
@@ -3266,6 +3295,70 @@ redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
 return 1
 `)
 
+// createBaselineNoMigScript creates KEYS[1] only when neither KEYS[1] nor its same-slot
+// migration lease KEYS[2] exists.
+var createBaselineNoMigScript = goredis.NewScript(`
+if redis.call("GET", KEYS[1]) ~= false or redis.call("GET", KEYS[2]) ~= false then
+	return 0
+end
+redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2])
+return 1
+`)
+
+// migrateBaselineScript atomically moves a legacy baseline from KEYS[2] to KEYS[1] in
+// non-cluster mode only if KEYS[1] is still absent and KEYS[2] still holds ARGV[1].
+var migrateBaselineScript = goredis.NewScript(`
+if redis.call("GET", KEYS[1]) ~= false then
+	return 0
+end
+local cur = redis.call("GET", KEYS[2])
+if cur == false or cur ~= ARGV[1] then
+	return 0
+end
+redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
+redis.call("DEL", KEYS[2])
+return 1
+`)
+
+// stageBaselineMigrationScript acquires a short same-slot migration lease on KEYS[2]
+// while KEYS[1] is still absent, serializing cross-slot legacy migration.
+var stageBaselineMigrationScript = goredis.NewScript(`
+if redis.call("GET", KEYS[1]) ~= false or redis.call("GET", KEYS[2]) ~= false then
+	return 0
+end
+redis.call("SET", KEYS[2], ARGV[1], "PX", ARGV[2])
+return 1
+`)
+
+// claimLegacyBaselineScript deletes legacy key KEYS[1] only if it still holds ARGV[1].
+var claimLegacyBaselineScript = goredis.NewScript(`
+local cur = redis.call("GET", KEYS[1])
+if cur == false or cur ~= ARGV[1] then
+	return 0
+end
+redis.call("DEL", KEYS[1])
+return 1
+`)
+
+// promoteBaselineMigrationScript writes KEYS[1] and clears the same-slot lease KEYS[2]
+// only if this caller still owns KEYS[2] and KEYS[1] is absent.
+var promoteBaselineMigrationScript = goredis.NewScript(`
+if redis.call("GET", KEYS[2]) ~= ARGV[1] or redis.call("GET", KEYS[1]) ~= false then
+	return 0
+end
+redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
+redis.call("DEL", KEYS[2])
+return 1
+`)
+
+// abortBaselineMigrationScript clears the migration lease KEYS[1] if it still holds ARGV[1].
+var abortBaselineMigrationScript = goredis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	redis.call("DEL", KEYS[1])
+end
+return 1
+`)
+
 // UpdateIdentityBaseline atomically replaces the baseline record of strongID under owner.
 // It returns redis.TxFailedErr if concurrent updates keep changing the record.
 func (s *Store) UpdateIdentityBaseline(ctx context.Context, owner, strongID string, ttl time.Duration, update func(prev []byte) []byte) error {
@@ -3276,16 +3369,23 @@ func (s *Store) UpdateIdentityBaseline(ctx context.Context, owner, strongID stri
 	defer cancel()
 
 	key := s.baselineKey(owner, strongID)
-	var legacyKey string
+	var legacyKey, migKey string
 	if (len(owner) > maxBaselineKeyPart || len(strongID) > maxBaselineKeyPart) &&
 		len(owner) <= maxLegacyBaselineKeyPart && len(strongID) <= maxLegacyBaselineKeyPart {
 		legacyKey = s.legacyBaselineKey(owner, strongID)
+		if s.clusterHashTags {
+			migKey = key + ":mig"
+		}
 	}
 	ttlMs := max(ttl.Milliseconds(), 1)
 	for range baselineAttempts {
 		pipe := s.client.Pipeline()
 		get := pipe.Get(ctx, key)
 		pipe.PExpire(ctx, key, time.Duration(ttlMs)*time.Millisecond)
+		var migGet *goredis.StringCmd
+		if migKey != "" {
+			migGet = pipe.Get(ctx, migKey)
+		}
 		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
 			return err
 		}
@@ -3293,6 +3393,13 @@ func (s *Store) UpdateIdentityBaseline(ctx context.Context, owner, strongID stri
 		migrating := false
 		if get.Err() == nil {
 			prev = []byte(get.Val())
+		} else if migGet != nil && migGet.Err() == nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(pendingPoll):
+			}
+			continue
 		} else if legacyKey != "" {
 			val, err := s.client.Get(ctx, legacyKey).Result()
 			if err != nil && !errors.Is(err, goredis.Nil) {
@@ -3307,18 +3414,62 @@ func (s *Store) UpdateIdentityBaseline(ctx context.Context, owner, strongID stri
 		if !migrating && bytes.Equal(prev, next) {
 			return nil
 		}
-		expected := prev
-		if migrating {
-			expected = nil
+		if !migrating {
+			var swapped bool
+			var err error
+			if migKey != "" && get.Err() != nil {
+				swapped, err = createBaselineNoMigScript.Run(ctx, s.client, []string{key, migKey}, next, ttlMs).Bool()
+			} else {
+				swapped, err = swapBaselineScript.Run(ctx, s.client, []string{key}, prev, next, ttlMs).Bool()
+			}
+			if err != nil {
+				return err
+			}
+			if swapped {
+				return nil
+			}
+			continue
 		}
-		swapped, err := swapBaselineScript.Run(ctx, s.client, []string{key}, expected, next, ttlMs).Bool()
+		if !s.clusterHashTags {
+			migrated, err := migrateBaselineScript.Run(ctx, s.client, []string{key, legacyKey}, prev, next, ttlMs).Bool()
+			if err != nil {
+				return err
+			}
+			if migrated {
+				return nil
+			}
+			continue
+		}
+		// Cluster mode: legacyKey and key can live in different hash slots, so coordinate
+		// the switch with a bounded same-slot lease on key, verify-and-delete legacyKey,
+		// and only then promote key (aborting and retrying if legacyKey changed).
+		token := newID()
+		leaseMs := min(ttlMs, baselineMigrationLeaseMs)
+		staged, err := stageBaselineMigrationScript.Run(ctx, s.client, []string{key, migKey}, token, leaseMs).Bool()
 		if err != nil {
 			return err
 		}
-		if swapped {
-			if migrating {
-				_ = s.client.Del(ctx, legacyKey).Err()
+		if !staged {
+			continue
+		}
+		claimed, err := claimLegacyBaselineScript.Run(ctx, s.client, []string{legacyKey}, prev).Bool()
+		if err != nil {
+			abortCtx, abortCancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+			_, _ = abortBaselineMigrationScript.Run(abortCtx, s.client, []string{migKey}, token).Result()
+			abortCancel()
+			return err
+		}
+		if !claimed {
+			if _, err := abortBaselineMigrationScript.Run(ctx, s.client, []string{migKey}, token).Result(); err != nil {
+				return err
 			}
+			continue
+		}
+		promoted, err := promoteBaselineMigrationScript.Run(ctx, s.client, []string{key, migKey}, token, next, ttlMs).Bool()
+		if err != nil {
+			return err
+		}
+		if promoted {
 			return nil
 		}
 	}

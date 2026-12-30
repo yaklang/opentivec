@@ -387,3 +387,157 @@ func TestIdentityBaselineUpgradeCompatibilityAndMigration(t *testing.T) {
 		})
 	}
 }
+
+func TestIdentityBaselineMigrationPreservesConcurrentLegacyUpdate(t *testing.T) {
+	domain133 := strings.Repeat("a", 121) + ".example.com"
+	if len(domain133) != 133 {
+		t.Fatalf("len(domain133) = %d, want 133", len(domain133))
+	}
+	const strongID = "subject:d1"
+
+	// Simulates an older binary's UpdateIdentityBaseline writing directly to the legacy key.
+	legacySwap := goredis.NewScript(`
+if (redis.call("GET", KEYS[1]) or "") ~= ARGV[1] then
+	return 0
+end
+redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
+return 1
+`)
+
+	for _, tagged := range []bool{false, true} {
+		t.Run(map[bool]string{false: "plain", true: "cluster_tags"}[tagged], func(t *testing.T) {
+			ctx := t.Context()
+			mr := miniredis.RunT(t)
+			client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			store := redis.New(client, redis.WithClusterHashTags(tagged))
+
+			legacyKey := "otv:ident:base:" + domain133 + ":" + strongID
+			if tagged {
+				legacyKey = "otv:ident:base:{" + domain133 + ":" + strongID + "}"
+			}
+			if err := mr.Set(legacyKey, "seed"); err != nil {
+				t.Fatal(err)
+			}
+			mr.SetTTL(legacyKey, 30*time.Minute)
+
+			newRead := make(chan struct{})
+			legacyDone := make(chan struct{})
+			errCh := make(chan error, 1)
+			calls := 0
+			go func() {
+				errCh <- store.UpdateIdentityBaseline(ctx, domain133, strongID, time.Minute, func(prev []byte) []byte {
+					calls++
+					if calls == 1 {
+						close(newRead)
+						<-legacyDone
+					}
+					return append(bytes.Clone(prev), 'N')
+				})
+			}()
+
+			// Wait until the new store has read the legacy value, then complete a legacy update first.
+			<-newRead
+			prevLegacy, err := client.Get(ctx, legacyKey).Result()
+			if err != nil || prevLegacy != "seed" {
+				t.Fatalf("legacy read = %q, err=%v, want %q", prevLegacy, err, "seed")
+			}
+			swapped, err := legacySwap.Run(ctx, client, []string{legacyKey}, prevLegacy, prevLegacy+"O", time.Minute.Milliseconds()).Bool()
+			if err != nil || !swapped {
+				t.Fatalf("legacy CAS update: swapped=%t err=%v", swapped, err)
+			}
+			close(legacyDone)
+
+			if err := <-errCh; err != nil {
+				t.Fatalf("new UpdateIdentityBaseline: %v", err)
+			}
+
+			var got string
+			if err := store.UpdateIdentityBaseline(ctx, domain133, strongID, time.Minute, func(prev []byte) []byte {
+				got = string(prev)
+				return prev
+			}); err != nil {
+				t.Fatalf("final read: %v", err)
+			}
+			if got != "seedON" {
+				t.Fatalf("final baseline = %q, want %q (calls=%d)", got, "seedON", calls)
+			}
+			if mr.Exists(legacyKey) {
+				t.Fatalf("expected legacy key %q to be deleted after migration", legacyKey)
+			}
+			for _, k := range mr.Keys() {
+				if strings.HasSuffix(k, ":mig") {
+					t.Errorf("unexpected leftover migration staging key %q", k)
+				}
+				if len(k) > 128 {
+					t.Errorf("oversized key remained after migration (%d bytes): %q", len(k), k[:64])
+				}
+			}
+		})
+
+		t.Run(map[bool]string{false: "plain_multi_new_with_legacy", true: "cluster_tags_multi_new_with_legacy"}[tagged], func(t *testing.T) {
+			ctx := t.Context()
+			mr := miniredis.RunT(t)
+			client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			store := redis.New(client, redis.WithClusterHashTags(tagged), redis.WithTimeout(10*time.Second))
+
+			legacyKey := "otv:ident:base:" + domain133 + ":" + strongID
+			if tagged {
+				legacyKey = "otv:ident:base:{" + domain133 + ":" + strongID + "}"
+			}
+			if err := mr.Set(legacyKey, "seed"); err != nil {
+				t.Fatal(err)
+			}
+			mr.SetTTL(legacyKey, 30*time.Minute)
+
+			const newWriters = 4
+			firstRead := make(chan struct{})
+			legacyDone := make(chan struct{})
+			var once sync.Once
+			var wg sync.WaitGroup
+			for range newWriters {
+				wg.Go(func() {
+					for {
+						err := store.UpdateIdentityBaseline(ctx, domain133, strongID, time.Minute, func(prev []byte) []byte {
+							if string(prev) == "seed" {
+								once.Do(func() { close(firstRead) })
+								<-legacyDone
+							}
+							return append(bytes.Clone(prev), 'N')
+						})
+						if errors.Is(err, goredis.TxFailedErr) {
+							continue
+						}
+						if err != nil {
+							t.Error(err)
+						}
+						return
+					}
+				})
+			}
+
+			<-firstRead
+			swapped, err := legacySwap.Run(ctx, client, []string{legacyKey}, "seed", "seedO", time.Minute.Milliseconds()).Bool()
+			if err != nil || !swapped {
+				t.Fatalf("legacy CAS update: swapped=%t err=%v", swapped, err)
+			}
+			close(legacyDone)
+			wg.Wait()
+
+			var got string
+			if err := store.UpdateIdentityBaseline(ctx, domain133, strongID, time.Minute, func(prev []byte) []byte {
+				got = string(prev)
+				return prev
+			}); err != nil {
+				t.Fatalf("final read: %v", err)
+			}
+			if got != "seedONNNN" {
+				t.Fatalf("final baseline = %q, want %q", got, "seedONNNN")
+			}
+			if mr.Exists(legacyKey) {
+				t.Fatalf("expected legacy key %q to be deleted after migration", legacyKey)
+			}
+		})
+	}
+}
