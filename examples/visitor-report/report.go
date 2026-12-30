@@ -178,13 +178,13 @@ func buildReport(v visit, all []visit) report {
 	})
 	prediction := classifier.Predict(vector)
 
-	dossierEntries, linked := dossierWithLinkedCount(v, all)
+	dossierEntries, linked, hasNetBuild := dossierWithLinkedCount(v, all)
 
 	r := report{
 		Headline:   headline(v, seen, linked, best),
 		Dossier:    dossierEntries,
 		Identity:   identityBlocks(v),
-		Similarity: buildSimilarity(v, past, last, best),
+		Similarity: buildSimilarity(v, past, last, best, hasNetBuild),
 		Sections:   []section{connectionSection(v, mismatch), browserSection(v), behaviorSection(v), verdictSection(v, prediction)},
 		Features:   features(v, compared),
 		Findings:   findings(v, mismatch),
@@ -485,6 +485,8 @@ func prompt(v visit, r report) string {
 		switch {
 		case s.Target == "machine":
 			line("指纹相似度", s.Label+"（跨浏览器静态指纹差异大，靠 UDP 出口与系统环境关联）")
+		case s.Target == "net_build":
+			line("指纹相似度", s.Label+"（跨浏览器静态指纹差异大，未拿到完整 UDP 出口，靠公网出口与核心硬件关联）")
 		case s.Score == nil || s.Detail == nil:
 			line("指纹相似度", fmt.Sprintf("%s（未达到 %d%% 关联阈值或核心硬件一致条件）", s.Label, thr))
 		default:
@@ -536,7 +538,7 @@ func displaySimPct(score, threshold float64, meets bool) int {
 // feature table always describe the same visit. Cross-browser machine peers (when no alike
 // visit exists) and unlinked visitors receive no numeric score at all, eliminating feature-
 // probing side channels against other credentials' fingerprints.
-func buildSimilarity(v visit, past []visit, last *visit, best *match) *similarity {
+func buildSimilarity(v visit, past []visit, last *visit, best *match, hasNetBuild bool) *similarity {
 	if len(v.features) == 0 {
 		return nil
 	}
@@ -555,6 +557,13 @@ func buildSimilarity(v visit, past []visit, last *visit, best *match) *similarit
 		return &similarity{
 			Target:    "machine",
 			Label:     "与同机关联来访",
+			Threshold: fingerprint.SameThreshold,
+		}
+	}
+	if hasNetBuild {
+		return &similarity{
+			Target:    "net_build",
+			Label:     "与同网络硬件一致来访",
 			Threshold: fingerprint.SameThreshold,
 		}
 	}

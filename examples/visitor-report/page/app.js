@@ -197,6 +197,10 @@
       const head = el("div", "sim-head", el("span", "", sim.label), el("span", "note", "环境关联"));
       return el("div", "sim-box", head, el("div", "soft", "跨浏览器静态指纹差异大，本次靠 UDP 出口与系统环境关联"));
     }
+    if (sim.target === "net_build" && !hasScore) {
+      const head = el("div", "sim-head", el("span", "", sim.label), el("span", "note", "硬件关联"));
+      return el("div", "sim-box", head, el("div", "soft", "跨浏览器静态指纹差异大，未拿到完整 UDP 出口，本次靠公网出口与核心硬件关联"));
+    }
     const pct = hasScore ? simPct(sim) : 0;
     const strong = hasScore && (sim.meetsScore || sim.hardwareCore || sim.target === "self");
     const fill = el("div", strong ? "sim-fill on" : "sim-fill");

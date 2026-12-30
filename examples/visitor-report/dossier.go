@@ -41,6 +41,7 @@ const (
 	kindMarker      = "marker"
 	kindFingerprint = "fingerprint"
 	kindNetwork     = "network"
+	kindNetBuild    = "net_build"
 )
 
 func (v visit) entry() dossier.Visit {
@@ -129,14 +130,15 @@ func shareExit(a, b visit) bool {
 
 // buildDossier compares v with all visits, which are sorted by time and include v.
 func buildDossier(v visit, all []visit) []entry {
-	entries, _ := dossierWithLinkedCount(v, all)
+	entries, _, _ := dossierWithLinkedCount(v, all)
 	return entries
 }
 
-// dossierWithLinkedCount builds the dossier for v and also returns how many page visits before v
-// belong to visitors linked as the same machine or a recovered identity. Marker carriers are
-// excluded so clicking someone's /with/<marker> link does not disclose their browsing count.
-func dossierWithLinkedCount(v visit, all []visit) ([]entry, int) {
+// dossierWithLinkedCount builds the dossier for v, returns how many page visits before v belong to
+// visitors linked as the same machine or a recovered identity, and reports whether the scoreless
+// no-STUN sameNetworkBuild fallback matched. Marker carriers are excluded from linkedPast so
+// clicking someone's /with/<marker> link does not disclose their browsing count.
+func dossierWithLinkedCount(v visit, all []visit) ([]entry, int, bool) {
 	key := v.entry().Key()
 	visits := make([]dossier.Visit, len(all))
 	var own, others []visit
@@ -194,6 +196,17 @@ func dossierWithLinkedCount(v visit, all []visit) ([]entry, int) {
 	if best != nil && best.alike {
 		tie(best.visit, dossier.Common, kindFingerprint, "")
 	}
+	skipNetBuild := make(map[string]bool, len(machinePeer)+1)
+	for otherKey := range machinePeer {
+		skipNetBuild[otherKey] = true
+	}
+	if best != nil && best.alike {
+		skipNetBuild[best.visit.entry().Key()] = true
+	}
+	netBuildHit := sameNetworkBuild(v, past, all, skipNetBuild, time.Now())
+	if netBuildHit != nil {
+		tie(netBuildHit.visit, dossier.Common, kindNetBuild, netBuildHit.text)
+	}
 	if netMatch := sameNetworkClient(v, past); netMatch != nil {
 		tie(*netMatch, dossier.Common, kindNetwork, "")
 	}
@@ -237,7 +250,7 @@ func dossierWithLinkedCount(v visit, all []visit) ([]entry, int) {
 		unknown.Title = "有没有用别的浏览器来过"
 		unknown.Text = "浏览器没有给出 UDP 出口（STUN）：可能禁用了 WebRTC，或者走代理时不用 UDP。这样换了浏览器就认不出。"
 	}
-	return append(out, unknown), linkedPast
+	return append(out, unknown), linkedPast, netBuildHit != nil
 }
 
 func certain(v visit, own []visit) entry {
@@ -281,6 +294,9 @@ func related(v visit, r dossier.Related, carriers map[string]visit, best *match)
 		case kindNetwork:
 			title = "一位连接特征很像的旧访客"
 			text = "网络出口、TLS 握手和 HTTP 协议指纹都一致，即使未运行页面脚本也能看出。同一网络里使用同类客户端的人也会这样。"
+		case kindNetBuild:
+			title = "同一网络里硬件一致的另一个浏览器"
+			text = cmp.Or(reason.Text, "网页出口 IP、系统平台、时区、核心硬件和渲染指纹一致（未拿到完整 UDP 出口，仅靠网页 IP 与硬件特征看出）。同一网络里型号和配置相同的两台机器也会这样。")
 		}
 		out.Title = cmp.Or(out.Title, title)
 		if text != "" {
@@ -291,6 +307,10 @@ func related(v visit, r dossier.Related, carriers map[string]visit, best *match)
 	return out
 }
 
+func sameScreen(a, b fingerprint.Features) bool {
+	return a["sc"] != "" && a["sc"] == b["sc"] && a["pr"] != "" && a["pr"] == b["pr"]
+}
+
 // machineMatchBasis classifies how a and b matched on the same machine, returning a priority rank
 // (lower is preferred when a visitor has multiple visits) and an honest explanation string.
 func machineMatchBasis(a, b visit) (int, string) {
@@ -298,7 +318,10 @@ func machineMatchBasis(a, b visit) (int, string) {
 		return 0, "UDP 出口、系统平台、时区和屏幕都一致。同一网络里配置相同的两台机器也会这样。"
 	}
 	if fingerprint.SameMachineBuild(a.features, b.features) {
-		return 0, "UDP 出口、系统平台、时区、屏幕和核心硬件都一致（同内核不同浏览器或版本也会这样）。同一网络里配置相同的两台机器也会这样。"
+		if sameScreen(a.features, b.features) {
+			return 0, "UDP 出口、系统平台、时区、屏幕和核心硬件都一致（同内核不同浏览器或版本也会这样）。同一网络里配置相同的两台机器也会这样。"
+		}
+		return 1, "UDP 出口、系统平台、时区、核心硬件和渲染指纹一致（即使换了屏幕或用同内核的不同浏览器也会这样）。同一网络里型号和配置相同的两台机器也会这样。"
 	}
 	if fingerprint.SameHardware(a.features, b.features) {
 		if cvA, cvB := a.features["cv"], b.features["cv"]; cvA != "" && cvB != "" && cvA != cvB {
@@ -308,6 +331,162 @@ func machineMatchBasis(a, b visit) (int, string) {
 	}
 	// Fallback when features were omitted or earlier visits matched under another view of the device.
 	return 2, "UDP 出口一致，之前的比对认为可能是同一台机器。同一网络里配置相同的两台机器也会这样。"
+}
+
+type netBuildMatch struct {
+	visit visit
+	rank  int
+	text  string
+}
+
+func hasExit(v visit, netKey string) bool {
+	return slices.ContainsFunc(v.stun, func(s string) bool { return networkOf(s) == netKey })
+}
+
+const stunSettleGrace = 5 * time.Second
+
+func stunPending(v visit, now time.Time) bool {
+	if !v.stunIssued || v.webrtcDone || len(v.stun) > 0 {
+		return false
+	}
+	if v.stunIssuedAt.IsZero() {
+		return true
+	}
+	return now.Sub(v.stunIssuedAt) < stunSettleGrace
+}
+
+func observedTCPOS(v visit) string {
+	if v.obs.TCP == nil {
+		return ""
+	}
+	_, _, _, _, guess := collect.InferTCPOS(*v.obs.TCP)
+	return guess
+}
+
+func tcpOSListContradicts(a, b []string) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if x != y {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func netBuildCandidate(v, p visit, netKey string) (int, string, bool) {
+	if p.uri != "" || len(p.features) == 0 || p.sameCredential(v) {
+		return 0, "", false
+	}
+	// Same-browser matches (including cleared cookies and screen changes) are already handled by
+	// closest() as kindFingerprint; keep net_build strictly for cross-shell browser pairs.
+	if fingerprint.Same(v.features, p.features) || fingerprint.SameHardware(v.features, p.features) {
+		return 0, "", false
+	}
+	if len(v.stun) > 0 && len(p.stun) > 0 {
+		return 0, "", false
+	}
+	if p.decision.SharedNetwork || p.decision.BusyEgress || !isIndividualPublic(p.ip) || webrtcMismatch(p) || tcpMismatch(p) {
+		return 0, "", false
+	}
+	if networkOf(p.ip) != netKey {
+		return 0, "", false
+	}
+	if len(p.stun) > 0 && !hasExit(p, netKey) {
+		return 0, "", false
+	}
+	if !fingerprint.SameMachineBuild(v.features, p.features) {
+		return 0, "", false
+	}
+	if sameScreen(v.features, p.features) {
+		return 0, "网页出口 IP、系统平台、时区、屏幕和核心硬件一致（未拿到完整 UDP 出口，仅靠网页 IP 与硬件特征看出）。同一网络里配置相同的两台机器也会这样。", true
+	}
+	return 1, "网页出口 IP、系统平台、时区、核心硬件和渲染指纹一致（即使换了屏幕或用同内核的不同浏览器也会这样；未拿到完整 UDP 出口，仅靠网页 IP 与硬件特征看出）。同一网络里型号和配置相同的两台机器也会这样。", true
+}
+
+// sameNetworkBuild finds the single best earlier browser visit (from past) on the same individual
+// public IP that shares core hardware/rendering traits via SameMachineBuild when at least one side
+// lacks a STUN exit. Guards aggregate across all visits on that network (including later visits)
+// so pre-STUN, non-busy, or SYN-less visits cannot bypass proxy, BusyEgress, or TCP OS checks.
+// Returns at most one match at Common level, never counts toward linked visits, and reveals no
+// similarity score or later arrival times.
+func sameNetworkBuild(v visit, past, all []visit, skipKeys map[string]bool, now time.Time) *netBuildMatch {
+	if v.uri != "" || len(v.features) == 0 || !isIndividualPublic(v.ip) || v.decision.SharedNetwork || v.decision.BusyEgress || webrtcMismatch(v) || tcpMismatch(v) {
+		return nil
+	}
+	if stunPending(v, now) {
+		return nil
+	}
+	netKey := networkOf(v.ip)
+	vHasSTUN := len(v.stun) > 0
+	if vHasSTUN && !hasExit(v, netKey) {
+		return nil
+	}
+	var vTCPOS []string
+	if os := observedTCPOS(v); os != "" {
+		vTCPOS = append(vTCPOS, os)
+	}
+	key := v.entry().Key()
+	otherHasSTUN := map[string]bool{}
+	otherDisqualified := map[string]bool{}
+	otherTCPOS := map[string][]string{}
+	for _, p := range all {
+		if p.uri != "" || networkOf(p.ip) != netKey {
+			continue
+		}
+		pk := p.entry().Key()
+		if pk == key || p.sameCredential(v) {
+			if p.decision.SharedNetwork || p.decision.BusyEgress || webrtcMismatch(p) || tcpMismatch(p) {
+				return nil
+			}
+			if len(p.stun) > 0 {
+				vHasSTUN = true
+				if !hasExit(p, netKey) {
+					return nil
+				}
+			}
+			if os := observedTCPOS(p); os != "" && !slices.Contains(vTCPOS, os) {
+				vTCPOS = append(vTCPOS, os)
+			}
+			continue
+		}
+		if p.decision.SharedNetwork || p.decision.BusyEgress || webrtcMismatch(p) || tcpMismatch(p) {
+			otherDisqualified[pk] = true
+		}
+		if len(p.stun) > 0 {
+			otherHasSTUN[pk] = true
+			if !hasExit(p, netKey) {
+				otherDisqualified[pk] = true
+			}
+		}
+		if os := observedTCPOS(p); os != "" && !slices.Contains(otherTCPOS[pk], os) {
+			otherTCPOS[pk] = append(otherTCPOS[pk], os)
+		}
+	}
+	var best *netBuildMatch
+	for _, p := range slices.Backward(past) {
+		otherKey := p.entry().Key()
+		if otherKey == key || p.sameCredential(v) || skipKeys[otherKey] {
+			continue
+		}
+		if stunPending(p, now) || otherDisqualified[otherKey] || (vHasSTUN && otherHasSTUN[otherKey]) {
+			continue
+		}
+		if tcpOSListContradicts(vTCPOS, otherTCPOS[otherKey]) {
+			continue
+		}
+		rank, text, ok := netBuildCandidate(v, p, netKey)
+		if !ok {
+			continue
+		}
+		if best == nil || rank < best.rank {
+			best = &netBuildMatch{visit: p, rank: rank, text: text}
+			if rank == 0 {
+				return best
+			}
+		}
+	}
+	return best
 }
 
 // sameNetworkClient falls back to server-observed transport and HTTP fingerprints when at least one

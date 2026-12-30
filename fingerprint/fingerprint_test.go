@@ -377,16 +377,68 @@ func TestSameMachineBuild(t *testing.T) {
 		{"hc": "hc8"},
 		{"ft": "ft_other"},
 		{"gx": "gx_other"},
-		{"sc": "1920x1080"},
 		{"sr": "gecko"},
 		{"tp": "0"},
 		{"pt": "100"},
 		{"wg": "wg_other"},
 		{"sv": "win10_other"},
+		{"tz": "tz_other"},
+		{"pf": "mac"},
 	} {
 		if SameMachineBuild(chrome, override(wechat, diff)) {
 			t.Errorf("SameMachineBuild must reject contradiction %v", diff)
 		}
+	}
+
+	// Dual-monitor / cross-scale shell match (real laptop case: WeChat on built-in 1707x1067 @ 1.5x
+	// vs Chrome on external 2560x1440 @ 1.0x, with matching 6 hardware features + Canvas).
+	chromeExt := override(chrome, map[string]string{
+		"sc": "2560x1440", "sa": "2560x1392", "pr": "1", "dm": "dm16",
+	})
+	wechatLaptop := override(wechat, map[string]string{
+		"sc": "1707x1067", "sa": "1707x1019", "pr": "1.5",
+	})
+	if Same(chromeExt, wechatLaptop) || SameHardware(chromeExt, wechatLaptop) {
+		t.Fatal("precondition: dual-screen Chrome vs WeChat should miss Same and SameHardware")
+	}
+	if !SameMachineBuild(chromeExt, wechatLaptop) || !SameMachineBuild(wechatLaptop, chromeExt) {
+		t.Fatal("expected symmetric SameMachineBuild=true for dual-screen Chrome and WeChat with matching hardware + Canvas")
+	}
+
+	// Cross-screen SameMachineBuild must enforce stricter checks:
+	// - gp or mc contradiction rejected,
+	// - fewer than 6 equal hardware features rejected,
+	// - cv contradiction without matching au (or without pr change) rejected,
+	// - missing cv without matching au rejected.
+	if SameMachineBuild(chromeExt, override(wechatLaptop, map[string]string{"gp": "gp_other"})) {
+		t.Error("cross-screen SameMachineBuild must reject gp contradiction")
+	}
+	if SameMachineBuild(chromeExt, override(wechatLaptop, map[string]string{"mc": "mc_other"})) {
+		t.Error("cross-screen SameMachineBuild must reject mc contradiction")
+	}
+	if SameMachineBuild(chromeExt, dropFeatures(wechatLaptop, "gp")) {
+		t.Error("cross-screen SameMachineBuild must require at least 6 equal hardware features")
+	}
+	if SameMachineBuild(chromeExt, override(wechatLaptop, map[string]string{"cv": "cv_other"})) {
+		t.Error("cross-screen SameMachineBuild must reject cv contradiction when au also differs")
+	}
+	if SameMachineBuild(chromeExt, dropFeatures(wechatLaptop, "cv")) {
+		t.Error("cross-screen SameMachineBuild must reject missing cv when au differs")
+	}
+	// If pr changed AND au explicitly matches, cv shift is tolerated (consistent with SameHardware).
+	if !SameMachineBuild(chromeExt, override(wechatLaptop, map[string]string{"cv": "cv_dpr", "au": "au1"})) {
+		t.Error("cross-screen SameMachineBuild should tolerate cv shift when pr changed and au matches")
+	}
+	// Missing sc or pr must be rejected in cross-screen SameMachineBuild too.
+	if SameMachineBuild(chromeExt, dropFeatures(wechatLaptop, "sc")) {
+		t.Error("cross-screen SameMachineBuild must reject missing sc")
+	}
+	if SameMachineBuild(chromeExt, dropFeatures(wechatLaptop, "pr")) {
+		t.Error("cross-screen SameMachineBuild must reject missing pr")
+	}
+	// If pr did NOT change (only sc changed), cv contradiction must be rejected even when au matches.
+	if SameMachineBuild(chromeExt, override(wechatLaptop, map[string]string{"pr": "1", "cv": "cv_other", "au": "au1"})) {
+		t.Error("cross-screen SameMachineBuild must reject cv contradiction when pr did not change")
 	}
 
 	// Missing all engine/driver agreement (cv/au/gp/mc all differ) must be rejected.

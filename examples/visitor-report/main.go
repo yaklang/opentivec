@@ -65,20 +65,22 @@ type visit struct {
 	marker     string // only this page knows it
 	uri        string // of a visit that brought back a marker
 	// carriedFrom lists the networks that brought back the marker, up to one more than maxSpread.
-	carriedFrom []string
-	peers       []string // device identities that may be other browsers on this machine
-	source      string   // how the device identity was obtained, one of opentivec.Source*
-	features    fingerprint.Features
-	sent        map[string]string // feature digests as the browser sent them
-	values      map[string]string // raw feature values, for display only
-	churn       int
-	signals     []string
-	details     []string // what the browser added to each signal
-	stun        []string // public addresses that the STUN server saw
-	fingered    bool     // features locked after the first finger report for this visit
-	stunIssued  bool     // at most one STUN challenge per visit
-	decision    opentivec.Decision
-	probe       probe
+	carriedFrom  []string
+	peers        []string // device identities that may be other browsers on this machine
+	source       string   // how the device identity was obtained, one of opentivec.Source*
+	features     fingerprint.Features
+	sent         map[string]string // feature digests as the browser sent them
+	values       map[string]string // raw feature values, for display only
+	churn        int
+	signals      []string
+	details      []string  // what the browser added to each signal
+	stun         []string  // public addresses that the STUN server saw
+	fingered     bool      // features locked after the first finger report for this visit
+	stunIssued   bool      // at most one STUN challenge per visit
+	stunIssuedAt time.Time // when the STUN challenge was issued
+	webrtcDone   bool      // true once the browser posted its webrtc report
+	decision     opentivec.Decision
+	probe        probe
 }
 
 type server struct {
@@ -474,6 +476,7 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.mu.Lock()
+		v.webrtcDone = true
 		for _, linked := range peers {
 			if !slices.Contains(v.peers, linked) && len(v.peers) < maxPeers {
 				v.peers = append(slices.Clone(v.peers), linked) // copies of the visit share the slice
@@ -507,6 +510,7 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 	issueSTUN := s.stun != nil && !v.stunIssued
 	if issueSTUN {
 		v.stunIssued = true
+		v.stunIssuedAt = time.Now()
 	}
 	s.mu.Unlock()
 	resp := map[string]string{"d": token}

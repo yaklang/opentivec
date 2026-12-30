@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yaklang/opentivec"
 	"github.com/yaklang/opentivec/collect"
 	"github.com/yaklang/opentivec/fingerprint"
 )
@@ -523,5 +524,160 @@ func TestOpenSkipsHeadAndPrefetchGhostVisits(t *testing.T) {
 	s.mu.Unlock()
 	if realVisits != 1 {
 		t.Fatalf("real GET / recorded %d visits, want 1", realVisits)
+	}
+}
+
+func TestDualScreenShellAndNoSTUNFallback(t *testing.T) {
+	now := time.Now()
+	const exit = "171.212.112.121"
+	winTCP := &collect.TCPMeta{TTL: 122, MSS: 1400, WindowSize: 65535, WindowScale: 8}
+	linuxTCP := &collect.TCPMeta{TTL: 52, MSS: 1460, WindowSize: 64240, WindowScale: 7}
+
+	chromeExt := fingerprint.Features{
+		"gl": "rtx3060m", "gp": "gp3060", "gx": "gx3060", "ft": "ft_roboto", "hc": "20", "dm": "16",
+		"pf": "win32", "mp": "mp_159", "mc": "mc_full", "cv": "cv_same", "au": "au_chrome",
+		"tz": "shanghai", "to": "-480", "it": "it1", "vo": "vo_google", "sr": "blink",
+		"wg": "ampere", "sv": "win11_19", "sc": "2560x1440", "sa": "2560x1392",
+		"cd": "24", "pr": "1", "tp": "10", "pt": "101", "lg": "zh_en_ja", "sq": "33",
+	}
+	wechatInner := maps.Clone(chromeExt)
+	wechatInner["dm"] = "8"
+	wechatInner["mp"] = "mp_144"
+	wechatInner["au"] = "au_xweb"
+	wechatInner["vo"] = "vo_ms"
+	delete(wechatInner, "sv")
+	wechatInner["sc"] = "1707x1067"
+	wechatInner["sa"] = "1707x1019"
+	wechatInner["pr"] = "1.5"
+	wechatInner["lg"] = "zh_only"
+	wechatInner["sq"] = "38"
+
+	// 1. Both have STUN on the same exit -> Possible kindMachine with honest cross-screen wording.
+	vW1 := visit{id: "w1", at: now, ip: exit, device: "devW", credential: "credW", stun: []string{exit}, features: wechatInner, obs: collect.RequestObservation{TCP: winTCP}}
+	vC1 := visit{id: "c1", at: now.Add(2 * time.Second), ip: exit, device: "devC", credential: "credC", stun: []string{exit}, peers: []string{"devW"}, features: chromeExt, obs: collect.RequestObservation{TCP: winTCP}}
+	repWithSTUN := buildReport(vC1, []visit{vW1, vC1})
+	if !strings.Contains(repWithSTUN.Headline, "第 2 次") {
+		t.Fatalf("with STUN headline = %q, want linked count 2", repWithSTUN.Headline)
+	}
+	foundMachine := false
+	for _, e := range repWithSTUN.Dossier {
+		if e.Level == "可能" {
+			foundMachine = true
+			if strings.Contains(e.Text, "屏幕和核心硬件都一致") || strings.Contains(e.Text, "时区和屏幕都一致") {
+				t.Fatalf("cross-screen match must not claim screens matched: %q", e.Text)
+			}
+			if !strings.Contains(e.Text, "换了屏幕") {
+				t.Fatalf("cross-screen match text = %q, want cross-screen explanation", e.Text)
+			}
+		}
+	}
+	if !foundMachine {
+		t.Fatalf("expected Possible machine dossier entry, got %+v", repWithSTUN.Dossier)
+	}
+
+	// 2. Real-world scenario: WeChat has STUN=exit, Chrome has NO STUN on same individual public IP.
+	// Chrome (later) sees a single Common (有共同点) entry without counting visits or leaking score;
+	// WeChat (earlier) does NOT learn about Chrome's later arrival via /dossier polling.
+	vWeChat := visit{id: "wc", at: now, ip: exit, device: "devW2", credential: "credW2", stun: []string{exit}, features: wechatInner, obs: collect.RequestObservation{TCP: winTCP, UA: collect.UATraits{OSFamily: "windows", OSWindows: true}}}
+	vChromeNoSTUN := visit{id: "ch", at: now.Add(2 * time.Second), ip: exit, device: "devC2", credential: "credC2", features: chromeExt, obs: collect.RequestObservation{TCP: winTCP, UA: collect.UATraits{OSFamily: "windows", OSWindows: true}}}
+
+	repChrome := buildReport(vChromeNoSTUN, []visit{vWeChat, vChromeNoSTUN})
+	if strings.Contains(repChrome.Headline, "第 2 次") {
+		t.Fatalf("no-STUN Common fallback must NOT increment visit count: headline=%q", repChrome.Headline)
+	}
+	countCommon := func(entries []entry) int {
+		n := 0
+		for _, e := range entries {
+			if e.Level == "有共同点" && strings.Contains(e.Title, "硬件一致的另一个浏览器") {
+				n++
+			}
+		}
+		return n
+	}
+	if countCommon(repChrome.Dossier) != 1 {
+		t.Fatalf("Chrome (no STUN) dossier want 1 net_build Common entry, got %+v", repChrome.Dossier)
+	}
+	if repChrome.Similarity == nil || repChrome.Similarity.Target != "net_build" || repChrome.Similarity.Score != nil || repChrome.Similarity.Detail != nil {
+		t.Fatalf("no-STUN net_build similarity must be scoreless: %+v", repChrome.Similarity)
+	}
+	if !strings.Contains(repChrome.Prompt, "未拿到完整 UDP 出口，靠公网出口与核心硬件关联") {
+		t.Fatalf("prompt missing honest net_build similarity note: %s", repChrome.Prompt)
+	}
+	// Earlier visit must NOT learn of later arrivals (prevents arrival-time leak on /dossier polling).
+	if countCommon(buildDossier(vWeChat, []visit{vWeChat, vChromeNoSTUN})) != 0 {
+		t.Fatal("earlier visit must not surface later arrivals via net_build")
+	}
+
+	// 2b. Multiple incognito/credential-less visits of the same peer must collapse to at most 1 entry
+	// so net_build never discloses how many times the other browser visited (M1 privacy).
+	var incognito []visit
+	for i := range 5 {
+		incognito = append(incognito, visit{
+			id: fmt.Sprintf("inc-%d", i), at: now.Add(time.Duration(i) * time.Second),
+			ip: exit, device: fmt.Sprintf("dinc-%d", i), stun: []string{exit}, features: wechatInner,
+		})
+	}
+	incognito = append(incognito, vChromeNoSTUN)
+	if n := countCommon(buildDossier(vChromeNoSTUN, incognito)); n != 1 {
+		t.Fatalf("5 incognito peer visits produced %d net_build entries, want 1", n)
+	}
+
+	// 2c. Same browser with cleared cookie (alike) must NOT emit a misleading "另一个浏览器" net_build entry.
+	vCleared1 := visit{id: "clr1", at: now, ip: exit, device: "dc1", credential: "cc1", stun: []string{exit}, features: chromeExt}
+	vCleared2 := visit{id: "clr2", at: now.Add(time.Second), ip: exit, device: "dc2", credential: "cc2", stun: []string{exit}, features: chromeExt}
+	vClearedCur := visit{id: "clr3", at: now.Add(2 * time.Second), ip: exit, device: "dc3", credential: "cc3", features: chromeExt}
+	if countCommon(buildDossier(vClearedCur, []visit{vCleared1, vCleared2, vClearedCur})) != 0 {
+		t.Fatal("same browser after clearing cookies must use kindFingerprint, not net_build")
+	}
+
+	// 2d. Pending STUN challenge must wait until webrtcDone or timeout instead of flashing net_build early.
+	vPending := vChromeNoSTUN
+	vPending.stunIssued = true
+	vPending.stunIssuedAt = time.Now()
+	if countCommon(buildDossier(vPending, []visit{vWeChat, vPending})) != 0 {
+		t.Fatal("must not flash net_build while STUN challenge is still pending")
+	}
+	vPending.webrtcDone = true
+	if countCommon(buildDossier(vPending, []visit{vWeChat, vPending})) != 1 {
+		t.Fatal("should allow net_build once webrtcDone is true with no STUN address")
+	}
+
+	// 3. Guards against HTTP-proxy / shared-NAT / off-exit false positives & sidebar/dossier parity.
+	// 3a. Both have STUN on DIFFERENT exits (shared HTTP proxy IP) -> must NOT link.
+	vProxyA := visit{id: "pa", at: now, ip: exit, device: "da", credential: "ca", stun: []string{"198.51.100.1"}, features: wechatInner}
+	vProxyB := visit{id: "pb", at: now.Add(time.Second), ip: exit, device: "db", credential: "cb", stun: []string{"198.51.100.2"}, features: chromeExt}
+	if countCommon(buildDossier(vProxyB, []visit{vProxyA, vProxyB})) != 0 {
+		t.Fatal("must not link two visitors with different STUN exits behind same HTTP proxy")
+	}
+
+	// 3b. One visitor has an earlier pre-STUN visit and a later visit revealing an off-exit STUN ->
+	// BOTH dossier and similarity must reject it (no dossier/sidebar contradiction).
+	vOff1 := visit{id: "o1", at: now, ip: exit, device: "do", credential: "co", features: wechatInner}
+	vOff2 := visit{id: "o2", at: now.Add(3 * time.Second), ip: exit, device: "do", credential: "co", stun: []string{"198.51.100.9"}, features: wechatInner}
+	repOff := buildReport(vChromeNoSTUN, []visit{vOff1, vChromeNoSTUN, vOff2})
+	if countCommon(repOff.Dossier) != 0 || (repOff.Similarity != nil && repOff.Similarity.Target == "net_build") {
+		t.Fatalf("off-exit STUN in later visit must disqualify both dossier and similarity: dossier=%+v sim=%+v", repOff.Dossier, repOff.Similarity)
+	}
+
+	// 3c. Shared / BusyEgress network on ANY visit of the peer -> must NOT link.
+	vBusy1 := visit{id: "b1", at: now, ip: exit, device: "db1", credential: "cb1", stun: []string{exit}, features: wechatInner}
+	vBusy2 := visit{id: "b2", at: now.Add(time.Second), ip: exit, device: "db1", credential: "cb1", stun: []string{exit}, features: wechatInner, decision: opentivec.Decision{BusyEgress: true}}
+	if countCommon(buildDossier(vChromeNoSTUN, []visit{vBusy1, vBusy2, vChromeNoSTUN})) != 0 {
+		t.Fatal("must not link when any visit of peer was flagged BusyEgress")
+	}
+
+	// 3d. Shared HTTP proxy with NO STUN on either side: Linux SYN + Windows UA triggers tcpMismatch -> must NOT link.
+	winUA := collect.UATraits{OSFamily: "windows", OSWindows: true}
+	vProx1 := visit{id: "px1", at: now, ip: exit, device: "dpx1", credential: "cpx1", features: wechatInner, obs: collect.RequestObservation{TCP: linuxTCP, UA: winUA}}
+	vProx2 := visit{id: "px2", at: now.Add(time.Second), ip: exit, device: "dpx2", credential: "cpx2", features: chromeExt, obs: collect.RequestObservation{TCP: linuxTCP, UA: winUA}}
+	if countCommon(buildDossier(vProx2, []visit{vProx1, vProx2})) != 0 {
+		t.Fatal("must not link when tcpMismatch indicates an HTTP proxy")
+	}
+
+	// 3e. Contradicting TCP OS aggregated across peer visits (even if one visit lacks TCP SYN) -> must NOT link.
+	vSynless := visit{id: "sl1", at: now, ip: exit, device: "dsl", credential: "csl", stun: []string{exit}, features: wechatInner}
+	vSynLinux := visit{id: "sl2", at: now.Add(time.Second), ip: exit, device: "dsl", credential: "csl", stun: []string{exit}, features: wechatInner, obs: collect.RequestObservation{TCP: linuxTCP}}
+	if countCommon(buildDossier(vChromeNoSTUN, []visit{vSynless, vSynLinux, vChromeNoSTUN})) != 0 {
+		t.Fatal("must not link when another visit of the peer had a contradicting TCP SYN OS")
 	}
 }
