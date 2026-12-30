@@ -184,4 +184,17 @@ func TestParseWebRTCReport(t *testing.T) {
 			t.Errorf("%q: code=%d err=%v", address, code, err)
 		}
 	}
+
+	reqProof := httptest.NewRequest(http.MethodPost, "https://example.com/otv/report",
+		strings.NewReader(`{"type":"webrtc","data":{"proof":"abc123","f":"sc:0a1b2c3d"}}`))
+	reqProof.Header.Set("Content-Type", "application/json")
+	if rep, code, err := ParseReport(reqProof, nil, "s", nil); err != nil || code != http.StatusNoContent || rep.Proof != "abc123" || rep.Address != "" || len(rep.Features) != 1 {
+		t.Fatalf("proof report: rep=%+v code=%d err=%v", rep, code, err)
+	}
+	reqLong := httptest.NewRequest(http.MethodPost, "https://example.com/otv/report",
+		strings.NewReader(`{"type":"webrtc","data":{"proof":"`+strings.Repeat("a", 129)+`"}}`))
+	reqLong.Header.Set("Content-Type", "application/json")
+	if _, code, err := ParseReport(reqLong, nil, "s", nil); err == nil || code != http.StatusBadRequest {
+		t.Fatalf("overlong proof: code=%d err=%v", code, err)
+	}
 }

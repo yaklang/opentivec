@@ -39,6 +39,7 @@ const (
 	kindMachine     = "machine"
 	kindMarker      = "marker"
 	kindFingerprint = "fingerprint"
+	kindNetwork     = "network"
 )
 
 func (v visit) entry() dossier.Visit {
@@ -171,6 +172,9 @@ func buildDossier(v visit, all []visit) []entry {
 	if best != nil && best.alike {
 		tie(best.visit, dossier.Common, kindFingerprint)
 	}
+	if netMatch := sameNetworkClient(v, past); netMatch != nil {
+		tie(*netMatch, dossier.Common, kindNetwork)
+	}
 
 	d := dossier.Open(key, visits, ties)
 	out := []entry{certain(v, own)}
@@ -229,6 +233,9 @@ func related(v visit, r dossier.Related, carriers map[string]visit, best *match)
 		case kindFingerprint:
 			title = "一位指纹很像的旧访客"
 			text = fmt.Sprintf("%d 项特征可比，%d 项相同，加权相似度 %.0f%%。型号和配置相同的机器也会这样。", best.common, best.equal, best.share*100)
+		case kindNetwork:
+			title = "一位连接特征很像的旧访客"
+			text = "网络出口、TLS 握手和 HTTP 协议指纹都一致，即使未运行页面脚本也能看出。同一网络里使用同类客户端的人也会这样。"
 		}
 		out.Title = cmp.Or(out.Title, title)
 		if text != "" {
@@ -237,6 +244,64 @@ func related(v visit, r dossier.Related, carriers map[string]visit, best *match)
 	}
 	out.Text = strings.Join(texts, "")
 	return out
+}
+
+// sameNetworkClient falls back to server-observed transport and HTTP fingerprints when at least one
+// side lacks browser features (for example when JavaScript or collector.js is blocked). Only
+// non-shared public networks are compared, and only the latest matching visit is returned.
+func sameNetworkClient(v visit, past []visit) *visit {
+	if !isIndividualPublic(v.ip) || v.decision.SharedNetwork || v.decision.BusyEgress || v.obs.JA4 == "" {
+		return nil
+	}
+	ja4h := collect.ComputeJA4HFromMeta(v.obs.HTTP)
+	if ja4h == "" {
+		return nil
+	}
+	netKey := networkOf(v.ip)
+	key := v.entry().Key()
+	for _, p := range slices.Backward(past) {
+		if p.uri != "" || p.entry().Key() == key || p.sameCredential(v) {
+			continue
+		}
+		if len(v.features) > 0 && len(p.features) > 0 {
+			continue
+		}
+		if p.decision.SharedNetwork || p.decision.BusyEgress || !isIndividualPublic(p.ip) {
+			continue
+		}
+		if networkOf(p.ip) != netKey || p.obs.JA4 != v.obs.JA4 {
+			continue
+		}
+		if collect.ComputeJA4HFromMeta(p.obs.HTTP) != ja4h {
+			continue
+		}
+		if v.obs.H2 != "" || p.obs.H2 != "" {
+			if v.obs.H2 != p.obs.H2 {
+				continue
+			}
+		} else if p.obs.HTTP.ProtoMajor != v.obs.HTTP.ProtoMajor || !sameClientStack(v.obs, p.obs) {
+			continue
+		}
+		hit := p
+		return &hit
+	}
+	return nil
+}
+
+func isIndividualPublic(ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsGlobalUnicast() && opentivec.ClassifySharedIP(addr.String(), nil, false) == ""
+}
+
+func sameClientStack(a, b collect.RequestObservation) bool {
+	if a.UA.BrowserFamily != "" || b.UA.BrowserFamily != "" {
+		return a.UA.BrowserFamily == b.UA.BrowserFamily && a.UA.BrowserMajor == b.UA.BrowserMajor
+	}
+	return a.HTTP.UserAgent != "" && a.HTTP.UserAgent == b.HTTP.UserAgent
 }
 
 // carried describes the latest visit that brought back a marker of v. The marker

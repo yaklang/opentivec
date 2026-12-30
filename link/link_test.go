@@ -296,3 +296,114 @@ func TestBodyParametersKeepOrder(t *testing.T) {
 		bodyParameters(body) // must not panic
 	}
 }
+
+func TestRefererEvidenceAndNoiseSuppression(t *testing.T) {
+	// 1. Rare private external referer connects as Common and strips path/query secrets.
+	logs := crowd()
+	a := get("a", "/", 200, 0)
+	a.Referer = "https://lab-portal.cs-north.example/private?token=supersecret"
+	b := get("b", "/data", 200, 24*time.Hour)
+	b.Referer = "https://lab-portal.cs-north.example/other"
+	p := pair(Analyze(append(logs, a, b), Options{}), "a", "b")
+	if got := kinds(p); !slices.Equal(got, []Kind{Referer}) || p.Relation != Common {
+		t.Fatalf("private referer: got %+v", p)
+	}
+	if strings.Contains(fmt.Sprint(p.Evidence), "supersecret") || p.Evidence[0].Examples[0] != "lab-portal.cs-north.example" {
+		t.Fatalf("referer evidence leaked query or wrong host: %+v", p.Evidence)
+	}
+
+	// 2. Public platforms (search engines, HN, GitHub, shorteners) never connect.
+	for _, ref := range []string{
+		"https://www.google.com/",
+		"https://m.baidu.com/s?wd=test",
+		"https://news.ycombinator.com/item?id=1",
+		"https://github.com/org/repo",
+		"https://t.co/abc",
+		"http://192.168.1.5/internal",
+	} {
+		x, y := get("x", "/", 200, 0), get("y", "/", 200, time.Hour)
+		x.Referer, y.Referer = ref, ref
+		if p := pair(Analyze(append(crowd(), x, y), Options{}), "x", "y"); p != nil {
+			t.Errorf("public/private-ip referer %q connected: %+v", ref, p)
+		}
+	}
+
+	// 3. Site's own referer across subdomains is suppressed automatically when its base domain is common,
+	// even if SiteHosts was omitted.
+	ownLogs := crowd()
+	for i := range 5 {
+		r := get(fmt.Sprintf("visitor-%d", i), "/", 200, time.Duration(i)*time.Second)
+		r.Referer = "https://www.my-site.example/"
+		ownLogs = append(ownLogs, r)
+	}
+	u1, u2 := get("u1", "/a", 200, 0), get("u2", "/b", 200, time.Hour)
+	u1.Referer, u2.Referer = "https://docs.my-site.example/page", "https://docs.my-site.example/other"
+	if p := pair(Analyze(append(ownLogs, u1, u2), Options{}), "u1", "u2"); p != nil {
+		t.Errorf("own-site subdomain referer connected: %+v", p)
+	}
+
+	// 4. Shared hosting tenant host (github.io) links same tenant, not different tenants.
+	t1, t2, t3 := get("t1", "/", 200, 0), get("t2", "/", 200, time.Hour), get("t3", "/", 200, 2*time.Hour)
+	t1.Referer = "https://alice.github.io/notes"
+	t2.Referer = "https://alice.github.io/other"
+	t3.Referer = "https://bob.github.io/notes"
+	r := Analyze(append(crowd(), t1, t2, t3), Options{})
+	if pair(r, "t1", "t2") == nil || pair(r, "t1", "t3") != nil {
+		t.Fatalf("shared hosting referers: pairs=%+v", r.Pairs)
+	}
+
+	// 5. Marker hidden in Referer still links as Likely.
+	const marker = "AKIAKEI4QZ7PLMN2XW9T"
+	m := get("b", "/", 200, time.Hour)
+	m.Referer = "https://notes.example/?k=" + marker
+	if p := pair(Analyze([]Request{get("a", "/", 200, 0), m}, Options{Markers: map[string]string{marker: "a"}}), "a", "b"); p == nil || p.Relation != Likely {
+		t.Fatalf("marker in referer missed: %+v", p)
+	}
+}
+
+func TestRareServedPathsHabits(t *testing.T) {
+	// 1. Cross-directory rare served watchlist (4+ paths across >=2 top-level dirs) connects as Common.
+	watch := []string{"/dns/2017.csv.gz", "/honeypot/kippo.log.gz", "/malware/index.txt", "/bgp/rib.bz2"}
+	logs := crowd()
+	for _, who := range []string{"a", "b"} {
+		for i, path := range watch {
+			logs = append(logs, get(who, path, 200, time.Duration(i)*time.Second))
+		}
+	}
+	p := pair(Analyze(logs, Options{}), "a", "b")
+	if got := kinds(p); !slices.Equal(got, []Kind{RarePath}) || p.Relation != Common || p.Evidence[0].Count != 4 {
+		t.Fatalf("cross-dir watchlist: got %+v", p)
+	}
+
+	// 2. Single-directory mirror (even many files under one top-level dir, nested subdirs included) does not connect.
+	mirror := []string{"/logs/2016/a.gz", "/logs/2017/b.gz", "/logs/2018/c.gz", "/logs/2019/d.gz", "/logs/2020/e.gz"}
+	mirrorLogs := crowd()
+	for _, who := range []string{"a", "b"} {
+		for i, path := range mirror {
+			mirrorLogs = append(mirrorLogs, get(who, path, 200, time.Duration(i)*time.Second))
+		}
+	}
+	if p := pair(Analyze(mirrorLogs, Options{}), "a", "b"); p != nil {
+		t.Fatalf("single-dir mirror connected: %+v", p)
+	}
+
+	// 3. Short tutorial (only 3 files across 3 dirs) stays below threshold.
+	tutLogs := crowd()
+	for _, who := range []string{"a", "b"} {
+		for i, path := range watch[:3] {
+			tutLogs = append(tutLogs, get(who, path, 200, time.Duration(i)*time.Second))
+		}
+	}
+	if p := pair(Analyze(tutLogs, Options{}), "a", "b"); p != nil {
+		t.Fatalf("short 3-file tutorial connected: %+v", p)
+	}
+
+	// 4. Site-wide crawler colliding on 4 rare paths with a focused visitor does not connect.
+	crawlLogs := slices.Clone(logs)
+	for i := range 80 {
+		crawlLogs = append(crawlLogs, get("a", fmt.Sprintf("/catalog/item-%d", i), 200, time.Duration(i)*time.Second))
+	}
+	if p := pair(Analyze(crawlLogs, Options{}), "a", "b"); p != nil {
+		t.Fatalf("site-wide crawler connected: %+v", p)
+	}
+}

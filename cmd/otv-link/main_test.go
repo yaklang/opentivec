@@ -14,8 +14,15 @@ func TestCombinedLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Source != "203.0.113.7" || r.URI != `/s?q="a"` || r.Status != 404 || r.Time.Unix() != 1798581600 {
+	if r.Source != "203.0.113.7" || r.Method != "GET" || r.URI != `/s?q="a"` || r.Status != 404 || r.Referer != "" || r.Time.Unix() != 1798581600 {
 		t.Fatalf("got %+v", r)
+	}
+	r2, err := parseCombined(`198.51.100.9 - - [30/Dec/2026:06:00:00 +0800] "HEAD /data.gz HTTP/1.1" 200 0 "https://lab.example/list?q=\x22x\x22" "curl/8.5.0"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.Method != "HEAD" || r2.Referer != `https://lab.example/list?q="x"` {
+		t.Fatalf("got %+v", r2)
 	}
 	if _, err := parseCombined("not a log line"); err == nil {
 		t.Fatal("accepted a line that is not a request")

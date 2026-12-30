@@ -421,6 +421,15 @@ func (e *Engine) FingerprintScope(r *http.Request) string {
 	return Owner(r.Host, e.tenant(r))
 }
 
+// DeviceClaims returns the verified device token claims from r's device cookie, if any.
+func (e *Engine) DeviceClaims(r *http.Request) (DeviceTokenClaims, bool) {
+	if r == nil {
+		return DeviceTokenClaims{}, false
+	}
+	_, claims, ok := e.requestDeviceClaims(r, e.now())
+	return claims, ok
+}
+
 // ParseFingerprint parses a client feature payload using the configured FingerprintProfile and request scope.
 func (e *Engine) ParseFingerprint(raw string, r *http.Request) fingerprint.Features {
 	return e.fpProfile.Parse(raw, e.FingerprintScope(r))

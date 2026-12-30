@@ -12,10 +12,11 @@ import (
 	"strings"
 )
 
-// These kinds only support the rarity checks of Parameter and ParameterOrder.
+// These kinds only support the rarity checks of Parameter, ParameterOrder and Referer.
 const (
 	parameterName Kind = "parameter_name"
 	parameterSet  Kind = "parameter_set"
+	refererDomain Kind = "referer_domain"
 )
 
 const (
@@ -49,6 +50,21 @@ var wholeHosts = []string{".amazonaws.com", ".aliyuncs.com", ".myqcloud.com", ".
 // registries are second-level labels under country domains that anybody can
 // register names under.
 var registries = []string{"com", "net", "org", "gov", "edu", "mil", "ac", "co", "or", "ne", "go"}
+
+// commonReferers are public search engines, social networks, link shorteners and
+// large developer/news sites that send unrelated visitors to the same pages.
+var commonReferers = []string{
+	"google.com", "google.co.uk", "google.co.jp", "google.de", "google.fr", "google.com.hk", "google.com.tw",
+	"bing.com", "baidu.com", "duckduckgo.com", "yahoo.com", "yandex.ru", "yandex.com",
+	"sogou.com", "so.com", "ecosia.org", "search.brave.com", "kagi.com",
+	"t.co", "twitter.com", "x.com", "facebook.com", "instagram.com", "linkedin.com",
+	"reddit.com", "news.ycombinator.com", "youtube.com", "youtu.be", "wikipedia.org",
+	"github.com", "gitlab.com", "bitbucket.org", "stackoverflow.com", "medium.com",
+	"substack.com", "dev.to", "lobste.rs", "producthunt.com", "discord.com", "t.me",
+	"zhihu.com", "weibo.com", "bilibili.com", "csdn.net", "juejin.cn", "cnblogs.com",
+	"v2ex.com", "jianshu.com", "qq.com", "douban.com",
+	"bit.ly", "tinyurl.com", "ow.ly", "buff.ly",
+}
 
 var (
 	secretName = regexp.MustCompile(`(?i)pass|pwd|secret|token|sess|cookie|cred|authoriz|api_?key|(?:^|[_-])(?:pw|key|auth|sid|pin|otp)$`)
@@ -100,19 +116,32 @@ func (x *extractor) add(s *source, r Request) {
 	missing := r.Blocked || r.Status == 404 || r.Status == 403
 	if missing {
 		x.keep(s, MissingPath, path)
+	} else if r.Status == 200 || r.Status == 206 {
+		x.keep(s, RarePath, path)
 	}
 
 	x.parameters(s, path, formParameters(query))
 	x.parameters(s, path, bodyParameters(r.Body))
 
 	texts := []string{r.URI, r.Body}
+	referer := r.Referer
 	for name, value := range r.Header {
-		x.keep(s, HeaderName, strings.ToLower(name))
+		lower := strings.ToLower(name)
+		x.keep(s, HeaderName, lower)
 		texts = append(texts, value)
+		if lower == "referer" && referer == "" {
+			referer = value
+		}
 		// Browsers put the addresses of ordinary pages in these.
-		if !slices.Contains([]string{"referer", "origin", "user-agent", "host"}, strings.ToLower(name)) {
+		if !slices.Contains([]string{"referer", "origin", "user-agent", "host"}, lower) {
 			x.callbacks(s, value)
 		}
+	}
+	if referer != "" {
+		if r.Referer != "" {
+			texts = append(texts, referer)
+		}
+		x.referer(s, referer)
 	}
 	if len(x.markers) == 0 {
 		return
@@ -247,6 +276,64 @@ func (x *extractor) ownHost(host string) bool {
 	return slices.ContainsFunc(x.siteHosts, func(own string) bool {
 		return host == own || strings.HasSuffix(host, "."+own)
 	})
+}
+
+func (x *extractor) referer(s *source, raw string) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return
+	}
+	host := strings.Trim(strings.ToLower(u.Hostname()), ".")
+	if host == "" || len(host) > maxHostLength || x.ownHost(host) {
+		return
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.IsGlobalUnicast() && !ip.IsPrivate() && !x.public[host] {
+			s.traits[trait{Referer, host}] = true
+			s.traits[trait{refererDomain, host}] = true
+		}
+		return
+	}
+	if !strings.Contains(host, ".") || isCommonReferer(host) {
+		return
+	}
+	base := refererBaseDomain(host)
+	if x.public[host] || x.public[base] {
+		return
+	}
+	s.traits[trait{Referer, host}] = true
+	s.traits[trait{refererDomain, base}] = true
+}
+
+func isCommonReferer(host string) bool {
+	return slices.ContainsFunc(commonReferers, func(pub string) bool {
+		return host == pub || strings.HasSuffix(host, "."+pub)
+	})
+}
+
+// refererBaseDomain collapses ordinary subdomains (such as www.site.example and m.site.example)
+// onto their registrable domain so a site's own referers or a popular external site are judged
+// together, while shared hosting suffixes keep the tenant host intact.
+func refererBaseDomain(host string) string {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return host
+	}
+	if slices.ContainsFunc(wholeHosts, func(h string) bool { return strings.HasSuffix(host, h) }) {
+		return host
+	}
+	if slices.ContainsFunc(callbackServices, func(svc string) bool {
+		return host == svc || strings.HasSuffix(host, "."+svc)
+	}) {
+		return host
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) <= 2 {
+		return host
+	}
+	if len(labels) >= 3 && len(labels[len(labels)-1]) == 2 && slices.Contains(registries, labels[len(labels)-2]) {
+		return strings.Join(labels[len(labels)-3:], ".")
+	}
+	return strings.Join(labels[len(labels)-2:], ".")
 }
 
 // linkMarkers connects everybody who holds the same marker. Only a marker that

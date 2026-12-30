@@ -2,7 +2,8 @@ package main
 
 import (
 	"encoding/json"
-	"net/netip"
+	"io"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -170,18 +171,58 @@ func TestRecoveredIdentityIsNotCertain(t *testing.T) {
 	}
 }
 
-func TestExitsExpire(t *testing.T) {
-	var e exits
-	now := time.Now()
-	e.add(netip.MustParseAddr("203.0.113.9"), now)
-	if !e.has("203.0.113.9", now) || e.has("203.0.113.8", now) || e.has("203.0.113.9", now.Add(exitTTL)) || e.has("x", now) {
-		t.Error("wrong addresses accepted")
+func TestWebRTCReportRequiresVerifiedProof(t *testing.T) {
+	s, err := newServer("a-secret-that-is-long-enough-for-tests", func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
 	}
-	first := netip.MustParseAddr("198.18.0.0")
-	for i, ip := 0, first; i <= maxExits; i, ip = i+1, ip.Next() {
-		e.add(ip, now)
+	s.stun = collect.NewSTUNVerifier(s.secret)
+
+	client, url := start(t, "", s.routes(), "")
+	openPage := func() string {
+		t.Helper()
+		resp, err := client.Get(url + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return regexp.MustCompile(`data-visit="([^"]+)"`).FindStringSubmatch(string(b))[1]
 	}
-	if !e.has(first.String(), now) || len(e.seen)+len(e.old) > 2*maxExits {
-		t.Error("a full table forgot a recent address or grew too large")
+	postJSON := func(path, body string, cookies []*http.Cookie) (*http.Response, string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, url+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
+	}
+
+	visitID := openPage()
+	const feat = "pf:00000001,tz:00000002,sc:00000003,pr:00000005,sr:0000000a"
+	fResp, fBody := postJSON("/collect/"+visitID, `{"type":"finger","data":{"f":"`+feat+`"}}`, nil)
+	var issued map[string]string
+	if err := json.Unmarshal([]byte(fBody), &issued); err != nil || issued["su"] == "" || issued["sp"] == "" {
+		t.Fatalf("finger resp = %s err=%v", fBody, err)
+	}
+
+	// Self-reported external address without a UDP-verified proof must not enter v.stun or link peers.
+	wResp, _ := postJSON("/collect/"+visitID, `{"type":"webrtc","data":{"address":"198.51.100.77","f":"`+feat+`"}}`, fResp.Cookies())
+	if wResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d", wResp.StatusCode)
+	}
+	v := s.find(visitID)
+	s.mu.Lock()
+	gotStun, gotPeers := len(v.stun), len(v.peers)
+	s.mu.Unlock()
+	if gotStun != 0 || gotPeers != 0 {
+		t.Fatalf("unverified address recorded: stun=%d peers=%d", gotStun, gotPeers)
 	}
 }

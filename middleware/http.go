@@ -44,7 +44,11 @@ type Handler struct {
 	// the browser asks it for its public address and a web proxy that leaves out UDP shows up as
 	// webrtc_mismatch. Empty by default: it reveals the visitor's address behind such a proxy to you.
 	STUNServer string
-	OnBlock    func(w http.ResponseWriter, r *http.Request, d opentivec.Decision)
+	// STUNVerifier, when set together with STUNServer, proves that a reported UDP exit actually came
+	// from the browser's session via a TURN-style 401 challenge served by STUNVerifier.Serve.
+	// Client-supplied addresses without a verified proof are ignored.
+	STUNVerifier *collect.STUNVerifier
+	OnBlock      func(w http.ResponseWriter, r *http.Request, d opentivec.Decision)
 	// OnError observes errors returned by Engine.Evaluate, such as a store timeout.
 	OnError func(r *http.Request, err error)
 	// FailClosed rejects requests with HTTP 503 when Engine.Evaluate returns an error.
@@ -139,7 +143,7 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 
 		switch rep.Type {
 		case collect.ReportTypeFinger:
-			token, _, _, _, err := h.Engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
+			token, claims, _, _, err := h.Engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
 			if err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
@@ -150,6 +154,13 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 				resp["d"] = ""
 			} else if token != "" {
 				resp["d"] = token
+			}
+			if h.STUNVerifier != nil && h.STUNServer != "" {
+				if binding := stunBinding(claims); binding != "" {
+					if su, sp := h.STUNVerifier.Issue(binding); su != "" {
+						resp["su"], resp["sp"] = su, sp
+					}
+				}
 			}
 
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -165,8 +176,22 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 			w.WriteHeader(http.StatusNoContent)
 
 		case collect.ReportTypeWebRTC:
-			h.Engine.ReportWebRTCAddress(r.Context(), r, rep.Address)
-			_, _ = h.Engine.LinkMachine(r.Context(), r, rep.Address, rep.Features)
+			if h.STUNVerifier != nil {
+				if rep.Proof != "" {
+					if claims, ok := h.Engine.DeviceClaims(r); ok {
+						for _, addr := range h.STUNVerifier.Consume(rep.Proof, stunBinding(claims)) {
+							h.Engine.ReportWebRTCAddress(r.Context(), r, addr)
+							_, _ = h.Engine.LinkMachine(r.Context(), r, addr, rep.Features)
+						}
+					}
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if rep.Address != "" {
+				h.Engine.ReportWebRTCAddress(r.Context(), r, rep.Address)
+				_, _ = h.Engine.LinkMachine(r.Context(), r, rep.Address, rep.Features)
+			}
 			w.WriteHeader(http.StatusNoContent)
 
 		default:
@@ -219,6 +244,13 @@ func (h *Handler) reportPath() string {
 		return h.ReportPath
 	}
 	return DefaultReportPath
+}
+
+func stunBinding(claims opentivec.DeviceTokenClaims) string {
+	if claims.TokenID != "" {
+		return claims.TokenID
+	}
+	return claims.DeviceID
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

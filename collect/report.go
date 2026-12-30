@@ -45,6 +45,7 @@ type Report struct {
 	Action       string               `json:"action,omitempty"`
 	Detail       map[string]string    `json:"detail,omitempty"`
 	Address      string               `json:"address,omitempty"`
+	Proof        string               `json:"proof,omitempty"`
 }
 
 type wireReportPayload struct {
@@ -134,16 +135,26 @@ func ParseReport(
 		}, http.StatusNoContent, nil
 
 	case ReportTypeWebRTC:
-		addr, err := netip.ParseAddr(payload.Data["address"])
-		if err != nil || addr.Zone() != "" {
-			return Report{}, http.StatusBadRequest, errors.New("collect: invalid WebRTC address")
+		proof := strings.TrimSpace(payload.Data["proof"])
+		rawAddr := strings.TrimSpace(payload.Data["address"])
+		if len(proof) > 128 || (proof == "" && rawAddr == "") {
+			return Report{}, http.StatusBadRequest, errors.New("collect: invalid WebRTC report")
+		}
+		var normalized string
+		if rawAddr != "" {
+			addr, err := netip.ParseAddr(rawAddr)
+			if err != nil || addr.Zone() != "" {
+				return Report{}, http.StatusBadRequest, errors.New("collect: invalid WebRTC address")
+			}
+			normalized = addr.Unmap().String()
 		}
 		if profile == nil {
 			profile = fingerprint.DefaultBrowserProfile()
 		}
 		return Report{
 			Type:     ReportTypeWebRTC,
-			Address:  addr.Unmap().String(),
+			Address:  normalized,
+			Proof:    proof,
 			Features: profile.Parse(payload.Data["f"], scope),
 		}, http.StatusNoContent, nil
 
