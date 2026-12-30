@@ -1,8 +1,6 @@
 package train
 
 import (
-	"math"
-
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/infer"
 )
@@ -84,19 +82,34 @@ func sufficientPositives(ds *Dataset, minPositives int) bool {
 	return total+1e-9 >= float64(minPositives)
 }
 
-// HardNegativeDevices counts the distinct devices that contributed hard negatives, bounding
-// each recovered device, candidate fingerprint, and current fingerprint to at most one so
-// repeated recoveries of one device or fingerprint do not add up to sufficient evidence.
+type hardNegTriple struct {
+	old  int
+	cand int
+	curr int
+}
+
+// HardNegativeDevices counts independent hard-negative evidence, bounding each recovered
+// device, candidate fingerprint, and current fingerprint to at most one so repeated
+// recoveries of one device or fingerprint do not inflate evidence while overlapping
+// records do not reduce already independent evidence.
 func (ds *Dataset) HardNegativeDevices() int {
 	if ds == nil {
 		return 0
 	}
-	type hardNegKeys struct {
-		oldKey  string
-		candKey string
-		currKey string
+	oldIDs := make(map[string]int)
+	candIDs := make(map[string]int)
+	currIDs := make(map[string]int)
+	intern := func(m map[string]int, key string) int {
+		if id, ok := m[key]; ok {
+			return id
+		}
+		id := len(m)
+		m[key] = id
+		return id
 	}
-	var items []hardNegKeys
+
+	seen := make(map[hardNegTriple]struct{})
+	var triples []hardNegTriple
 	for _, s := range ds.Samples {
 		if s.Kind != PairHardNegative {
 			continue
@@ -109,46 +122,208 @@ func (ds *Dataset) HardNegativeDevices() int {
 		if currFP == "" {
 			currFP = "dev:" + s.DeviceDigest
 		}
-		items = append(items, hardNegKeys{
-			oldKey:  s.Owner + "\x00" + s.DeviceDigest,
-			candKey: s.Owner + "\x00" + candFP,
-			currKey: s.Owner + "\x00" + currFP,
-		})
+		t := hardNegTriple{
+			old:  intern(oldIDs, s.Owner+"\x00"+s.DeviceDigest),
+			cand: intern(candIDs, s.Owner+"\x00"+candFP),
+			curr: intern(currIDs, s.Owner+"\x00"+currFP),
+		}
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		triples = append(triples, t)
 	}
-	if len(items) == 0 {
+	if len(triples) == 0 {
 		return 0
 	}
-	weights := make([]float64, len(items))
-	for i := range weights {
-		weights[i] = 1.0
+
+	nOld, nCand, nCurr := len(oldIDs), len(candIDs), len(currIDs)
+	parent := make([]int, nOld+nCand+nCurr)
+	for i := range parent {
+		parent[i] = i
 	}
-	capBy := func(keyFn func(hardNegKeys) string) {
-		groups := make(map[string][]int)
-		for i, it := range items {
-			k := keyFn(it)
-			groups[k] = append(groups[k], i)
+	find := func(x int) int {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
 		}
-		for _, idxs := range groups {
-			var total float64
-			for _, idx := range idxs {
-				total += weights[idx]
-			}
-			if total > 1.0 {
-				scale := 1.0 / total
-				for _, idx := range idxs {
-					weights[idx] *= scale
+		return x
+	}
+	union := func(a, b int) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			parent[ra] = rb
+		}
+	}
+	for _, t := range triples {
+		o := t.old
+		c := nOld + t.cand
+		u := nOld + nCand + t.curr
+		union(o, c)
+		union(o, u)
+	}
+
+	comps := make(map[int][]hardNegTriple)
+	for _, t := range triples {
+		root := find(t.old)
+		comps[root] = append(comps[root], t)
+	}
+
+	total := 0
+	for _, comp := range comps {
+		total += countComponentHardNegatives(comp)
+	}
+	return total
+}
+
+func countComponentHardNegatives(comp []hardNegTriple) int {
+	if len(comp) == 0 {
+		return 0
+	}
+	if len(comp) == 1 {
+		return 1
+	}
+	oldMap := make(map[int]int)
+	candMap := make(map[int]int)
+	currMap := make(map[int]int)
+	remap := func(m map[int]int, id int) int {
+		if v, ok := m[id]; ok {
+			return v
+		}
+		v := len(m)
+		m[id] = v
+		return v
+	}
+	local := make([]hardNegTriple, len(comp))
+	for i, t := range comp {
+		local[i] = hardNegTriple{
+			old:  remap(oldMap, t.old),
+			cand: remap(candMap, t.cand),
+			curr: remap(currMap, t.curr),
+		}
+	}
+	nOld, nCand, nCurr := len(oldMap), len(candMap), len(currMap)
+	if nOld == 1 || nCand == 1 || nCurr == 1 {
+		return 1
+	}
+	// Each layered network bounds every node in all three key sets to capacity 1;
+	// taking the minimum across all three middle layers stays monotone and order-independent.
+	best := layeredUnitMaxFlow(nOld, nCand, nCurr, local, func(t hardNegTriple) (int, int, int) {
+		return t.old, t.cand, t.curr
+	})
+	if best > 1 {
+		if f := layeredUnitMaxFlow(nCand, nOld, nCurr, local, func(t hardNegTriple) (int, int, int) {
+			return t.cand, t.old, t.curr
+		}); f < best {
+			best = f
+		}
+	}
+	if best > 1 {
+		if f := layeredUnitMaxFlow(nOld, nCurr, nCand, local, func(t hardNegTriple) (int, int, int) {
+			return t.old, t.curr, t.cand
+		}); f < best {
+			best = f
+		}
+	}
+	return best
+}
+
+type flowEdge struct {
+	to  int
+	rev int
+	cap int
+}
+
+// layeredUnitMaxFlow computes maximum vertex-disjoint A -> B -> C paths in a
+// unit-capacity network (src -> A -> B_in -> B_out -> C -> snk) using Dinic's algorithm.
+func layeredUnitMaxFlow(nA, nB, nC int, triples []hardNegTriple, project func(hardNegTriple) (int, int, int)) int {
+	src := 0
+	aOff := 1
+	bInOff := aOff + nA
+	bOutOff := bInOff + nB
+	cOff := bOutOff + nB
+	snk := cOff + nC
+	nNodes := snk + 1
+
+	adj := make([][]flowEdge, nNodes)
+	addEdge := func(u, v int) {
+		adj[u] = append(adj[u], flowEdge{to: v, rev: len(adj[v]), cap: 1})
+		adj[v] = append(adj[v], flowEdge{to: u, rev: len(adj[u]) - 1, cap: 0})
+	}
+	for a := range nA {
+		addEdge(src, aOff+a)
+	}
+	for b := range nB {
+		addEdge(bInOff+b, bOutOff+b)
+	}
+	for c := range nC {
+		addEdge(cOff+c, snk)
+	}
+
+	type edgePair struct{ u, v int }
+	seenAB := make(map[edgePair]struct{}, len(triples))
+	seenBC := make(map[edgePair]struct{}, len(triples))
+	for _, t := range triples {
+		a, b, c := project(t)
+		ab := edgePair{a, b}
+		if _, ok := seenAB[ab]; !ok {
+			seenAB[ab] = struct{}{}
+			addEdge(aOff+a, bInOff+b)
+		}
+		bc := edgePair{b, c}
+		if _, ok := seenBC[bc]; !ok {
+			seenBC[bc] = struct{}{}
+			addEdge(bOutOff+b, cOff+c)
+		}
+	}
+
+	level := make([]int, nNodes)
+	queue := make([]int, 0, nNodes)
+	bfs := func() bool {
+		for i := range level {
+			level[i] = -1
+		}
+		level[src] = 0
+		queue = append(queue[:0], src)
+		for head := 0; head < len(queue); head++ {
+			u := queue[head]
+			for _, e := range adj[u] {
+				if e.cap > 0 && level[e.to] < 0 {
+					level[e.to] = level[u] + 1
+					queue = append(queue, e.to)
 				}
 			}
 		}
+		return level[snk] >= 0
 	}
-	capBy(func(it hardNegKeys) string { return it.oldKey })
-	capBy(func(it hardNegKeys) string { return it.candKey })
-	capBy(func(it hardNegKeys) string { return it.currKey })
-	var total float64
-	for _, w := range weights {
-		total += w
+
+	iter := make([]int, nNodes)
+	var dfs func(int) int
+	dfs = func(u int) int {
+		if u == snk {
+			return 1
+		}
+		for ; iter[u] < len(adj[u]); iter[u]++ {
+			e := &adj[u][iter[u]]
+			if e.cap > 0 && level[e.to] == level[u]+1 {
+				if dfs(e.to) > 0 {
+					e.cap--
+					adj[e.to][e.rev].cap++
+					return 1
+				}
+			}
+		}
+		return 0
 	}
-	return int(math.Floor(total + 1e-9))
+
+	flow := 0
+	for bfs() {
+		clear(iter)
+		for dfs(src) > 0 {
+			flow++
+		}
+	}
+	return flow
 }
 
 // EvaluateMatcherGate compares a learned candidate matcher against the calibrated profile-threshold

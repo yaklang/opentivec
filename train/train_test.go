@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -993,6 +994,103 @@ func TestRepeatedFingerprintHardNegativesAcrossDevicesAreBounded(t *testing.T) {
 		}
 		if !m.Model().Learned || !m.Same(target, target) {
 			t.Fatalf("learned=%t same(target,target)=%t, want true, true", m.Model().Learned, m.Same(target, target))
+		}
+	})
+
+	t.Run("cross-overlapping record does not reduce independent evidence", func(t *testing.T) {
+		baseEvents := makePositives(20)
+		cands := make([]fingerprint.Features, 5)
+		currs := make([]fingerprint.Features, 5)
+		for i := range 5 {
+			dev := fmt.Sprintf("indep-%02d", i)
+			cands[i] = makeTestFP(dev, nil)
+			currs[i] = makeTestFP(dev, map[string]string{"pf": "p", "tz": "t", "vo": "v"})
+			baseEvents = append(baseEvents, splitEvs(dev, "tok-"+dev, cands[i], currs[i])...)
+		}
+
+		baseDS := train.BuildDataset(baseEvents, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := baseDS.HardNegativeDevices(); got != 5 {
+			t.Fatalf("base HardNegativeDevices() = %d, want 5", got)
+		}
+		baseReport, err := train.TrainMatcher(baseDS, train.MatcherTrainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !baseReport.Model.Learned || baseReport.HardNegativeDevices != 5 {
+			t.Fatalf("base train: devices=%d learned=%t reason=%q, want 5, true, admitted",
+				baseReport.HardNegativeDevices, baseReport.Model.Learned, baseReport.Gate.Reason)
+		}
+
+		// Add another split on the first device reusing its candidate and the second device's current fingerprint.
+		extEvents := append(slices.Clone(baseEvents), splitEvs("indep-00", "tok-indep-00-extra", cands[0], currs[1])...)
+		extDS := train.BuildDataset(extEvents, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := extDS.HardNegativeDevices(); got != 5 {
+			t.Fatalf("extended HardNegativeDevices() = %d, want 5", got)
+		}
+		extReport, err := train.TrainMatcher(extDS, train.MatcherTrainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !extReport.Model.Learned || extReport.HardNegativeDevices != 5 {
+			t.Fatalf("extended train: devices=%d learned=%t reason=%q, want 5, true, admitted",
+				extReport.HardNegativeDevices, extReport.Model.Learned, extReport.Gate.Reason)
+		}
+
+		// Additional cross-overlapping records among the same 5 devices keep the count at 5.
+		moreEvents := append(slices.Clone(extEvents),
+			splitEvs("indep-00", "tok-indep-00-extra-2", cands[0], currs[2])...,
+		)
+		moreEvents = append(moreEvents,
+			splitEvs("indep-01", "tok-indep-01-extra", cands[1], currs[3])...,
+		)
+		moreDS := train.BuildDataset(moreEvents, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := moreDS.HardNegativeDevices(); got != 5 {
+			t.Fatalf("multi-overlap HardNegativeDevices() = %d, want 5", got)
+		}
+	})
+
+	t.Run("combined single-key bursts stay bounded", func(t *testing.T) {
+		var events []telemetry.Event
+		sharedCand := makeTestFP("burst-cand", nil)
+		sharedCurr := makeTestFP("burst-curr", nil)
+		// Burst 1: one old device with distinct candidate and current fingerprints.
+		for i := range 8 {
+			events = append(events, splitEvs("burst-dev", fmt.Sprintf("tok-d-%02d", i),
+				makeTestFP(fmt.Sprintf("b1-c-%02d", i), nil),
+				makeTestFP(fmt.Sprintf("b1-u-%02d", i), nil),
+			)...)
+		}
+		// Burst 2: one candidate fingerprint across distinct old devices and current fingerprints.
+		for i := range 8 {
+			dev := fmt.Sprintf("b2-dev-%02d", i)
+			events = append(events, splitEvs(dev, "tok-"+dev,
+				sharedCand,
+				makeTestFP(fmt.Sprintf("b2-u-%02d", i), nil),
+			)...)
+		}
+		// Burst 3: one current fingerprint across distinct old devices and candidate fingerprints.
+		for i := range 8 {
+			dev := fmt.Sprintf("b3-dev-%02d", i)
+			events = append(events, splitEvs(dev, "tok-"+dev,
+				makeTestFP(fmt.Sprintf("b3-c-%02d", i), nil),
+				sharedCurr,
+			)...)
+		}
+		// Bridge records connecting the bursts into one component.
+		events = append(events, splitEvs("burst-dev", "tok-bridge-1", sharedCand, makeTestFP("b1-u-00", nil))...)
+		events = append(events, splitEvs("b2-dev-00", "tok-bridge-2", sharedCand, sharedCurr)...)
+
+		ds := train.BuildDataset(events, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := ds.HardNegativeDevices(); got != 3 {
+			t.Fatalf("combined bursts HardNegativeDevices() = %d, want 3", got)
 		}
 	})
 }
