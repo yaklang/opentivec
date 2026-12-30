@@ -215,29 +215,6 @@
       return [v.platform, major, v.architecture, v.bitness, v.model].join("|");
     }
 
-    // Identifies the browser shell without version numbers so auto-updates stay stable while
-    // distinct Chromium/WebKit shells (Chrome, Edge, WeChat, Brave, etc.) do not collide on sr.
-    function browserShell() {
-      const ua = String(navigator.userAgent || "").toLowerCase();
-      if (ua.includes("wxwork")) return "wecom";
-      if (ua.includes("micromessenger")) return "wechat";
-      if (ua.includes("dingtalk")) return "dingtalk";
-      if (ua.includes("lark/") || ua.includes("feishu")) return "lark";
-      if (ua.includes("edg/") || ua.includes("edga/") || ua.includes("edgios/") || ua.includes("edge/")) return "edge";
-      if (ua.includes("opr/") || ua.includes("opera/")) return "opera";
-      if (ua.includes("vivaldi/")) return "vivaldi";
-      if (ua.includes("yabrowser/")) return "yandex";
-      if (ua.includes("qqbrowser")) return "qqbrowser";
-      if (ua.includes("samsungbrowser/")) return "samsung";
-      if (ua.includes("ucbrowser/")) return "uc";
-      if (ua.includes("electron/")) return "electron";
-      if (navigator.brave) return "brave";
-      if (ua.includes("firefox/") || ua.includes("fxios/")) return "firefox";
-      if (ua.includes("crios/") || ua.includes("chrome/") || ua.includes("chromium/")) return "chrome";
-      if (ua.includes("safari/")) return "safari";
-      return "";
-    }
-
     // 26 per-feature digests (8 hex chars each) matching fingerprint.Weights:
     //   weight 3: gl, gp, gx, ft, hc, dm, pf, mp, mc
     //   weight 2: cv, au, tz, to, it, vo, sr, wg, sv
@@ -293,11 +270,7 @@
                 .sort()
                 .join(",")
             : "",
-        sr: () => {
-          const base = `${navigator.vendor}|${navigator.productSub}`;
-          const shell = browserShell();
-          return shell ? `${base}|${shell}` : base;
-        },
+        sr: () => `${navigator.vendor}|${navigator.productSub}`,
         wg: () => cachedWebGPU().value,
         sv: () => system,
         sc: () => `${screen.width}x${screen.height}`,

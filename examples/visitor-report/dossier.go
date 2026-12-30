@@ -297,6 +297,9 @@ func machineMatchBasis(a, b visit) (int, string) {
 	if fingerprint.SameMachine(a.features, b.features, fingerprint.DefaultBrowserProfile()) {
 		return 0, "UDP 出口、系统平台、时区和屏幕都一致。同一网络里配置相同的两台机器也会这样。"
 	}
+	if fingerprint.SameMachineBuild(a.features, b.features) {
+		return 0, "UDP 出口、系统平台、时区、屏幕和核心硬件都一致（同内核不同浏览器或版本也会这样）。同一网络里配置相同的两台机器也会这样。"
+	}
 	if fingerprint.SameHardware(a.features, b.features) {
 		if cvA, cvB := a.features["cv"], b.features["cv"]; cvA != "" && cvB != "" && cvA != cvB {
 			return 1, "UDP 出口和核心硬件、音频指纹一致（Canvas 随屏幕缩放变化），即使改了时区、语言或屏幕也能看出。同一网络里型号和配置相同的两台机器也会这样。"

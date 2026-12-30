@@ -192,32 +192,110 @@ func TestLinkMachinesReturnsAllMutualPeers(t *testing.T) {
 	if err != nil || len(got) != 2 || !slices.Contains(got, id1) || !slices.Contains(got, id2) {
 		t.Fatalf("third: got=%v want both %s and %s, err=%v", got, id1, id2, err)
 	}
+}
 
-	// Chrome + WeChat (distinct Chromium shells on sr, differing on gp/mc/cv/au/vo/lg) + Firefox
-	// must all link symmetrically without triggering a pairwise "two machines fit" abort.
-	eng3, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
+func TestLinkMachinesSameEngineDifferentShellsAndNATIsolation(t *testing.T) {
+	const exit = "203.0.113.20"
+	reqWith := func(id string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "https://example.com/", nil)
+		r.AddCookie(&http.Cookie{
+			Name:  opentivec.DefaultDeviceCookieName,
+			Value: opentivec.SealDeviceToken("secret", "example.com", id, time.Now().Add(opentivec.DefaultDeviceLifetime)),
+		})
+		return r
+	}
+
+	// Real-world Windows PC: Chrome 159 (dm=32, 26 features) + WeChat XWeb (dm=8, au/vo/lg/sq differ,
+	// first visit without wg/sv -> 40/49 = 81.63% < 82%) + Firefox 162 (different sr).
+	pcAChrome := with(laptopChrome, fingerprint.Features{"pf": "win32", "dm": "dm32", "wg": "wg-a", "sv": "sv-a"})
+	pcAWeChat := with(pcAChrome, fingerprint.Features{
+		"dm": "dm8", "au": "au-w", "vo": "vo-ms", "lg": "zh", "sq": "sq-w", "wg": "", "sv": "",
+	})
+	pcAEdge := with(pcAChrome, fingerprint.Features{
+		"au": "au-e", "vo": "vo-edge", "lg": "zh", "sq": "sq-e", "mc": "mc-e", "sv": "sv-e",
+	})
+	pcAFirefox := with(pcAChrome, fingerprint.Features{
+		"sr": "firefox", "gl": "gl-ff", "gp": "gp-ff", "mc": "mc-ff", "cv": "cv-ff", "au": "au-ff", "vo": "vo-ff", "dm": "", "sv": "",
+	})
+	// Different Windows PC on the same NAT with the same screen/tz/pr, different GPU/CPU/RAM/fonts/render.
+	pcBChrome := with(pcAChrome, fingerprint.Features{
+		"gl": "gl-b", "gp": "gp-b", "hc": "hc-b", "dm": "dm-b", "ft": "ft-b", "cv": "cv-b", "au": "au-b", "vo": "vo-b", "sv": "sv-b", "wg": "wg-b",
+	})
+	pcBEdge := with(pcBChrome, fingerprint.Features{
+		"au": "au-be", "vo": "vo-be", "lg": "zh", "sq": "sq-be", "mc": "mc-be",
+	})
+	if fingerprint.Same(pcAChrome, pcAWeChat) {
+		t.Fatal("precondition: Chrome vs first-visit WeChat should be below SameThreshold")
+	}
+
+	// 1. All 3 browsers on PC-A must link symmetrically in every visit order.
+	for _, order := range []string{"WCF", "CFW", "FWC"} {
+		t.Run("order_"+order, func(t *testing.T) {
+			eng, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			feats := map[byte]fingerprint.Features{'C': pcAChrome, 'W': pcAWeChat, 'F': pcAFirefox}
+			ids := map[byte]string{'C': opentivec.NewDeviceID(), 'W': opentivec.NewDeviceID(), 'F': opentivec.NewDeviceID()}
+			for i := 0; i < 3; i++ {
+				b := order[i]
+				got, err := eng.LinkMachines(t.Context(), reqWith(ids[b]), exit, feats[b])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(got) != i {
+					t.Fatalf("step %d (%c): got %v (len %d), want %d peers", i, b, got, len(got), i)
+				}
+			}
+			// Re-check first browser now sees both peers symmetrically.
+			first := order[0]
+			got, err := eng.LinkMachines(t.Context(), reqWith(ids[first]), exit, feats[first])
+			if err != nil || len(got) != 2 {
+				t.Fatalf("recheck %c: got %v, want 2 peers, err=%v", first, got, err)
+			}
+		})
+	}
+
+	// 2. Regression guard (High-1): PC-A Chrome vs PC-B Edge on the same NAT must NOT link.
+	eng1, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	winChrome := with(laptopChrome, fingerprint.Features{"pf": "win", "sr": "google-chrome"})
-	winWeChat := with(winChrome, fingerprint.Features{
-		"sr": "google-wechat", "gp": "gp-w", "mc": "mc-w", "cv": "cv-w", "au": "au-w", "vo": "vo-w", "lg": "lg-w", "wg": "", "sv": "",
-	})
-	winFirefox := with(winChrome, fingerprint.Features{
-		"sr": "firefox", "gl": "gl-f", "gp": "gp-f", "mc": "mc-f", "cv": "cv-f", "au": "au-f", "vo": "vo-f", "lg": "lg-f", "dm": "", "sv": "",
-	})
-	if fingerprint.Same(winChrome, winWeChat) {
-		t.Fatal("precondition: Chrome and WeChat Chromium builds should differ below SameThreshold")
+	idA1, idB1 := opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = eng1.LinkMachines(t.Context(), reqWith(idA1), exit, pcAChrome)
+	if got, err := eng1.LinkMachines(t.Context(), reqWith(idB1), exit, pcBEdge); err != nil || len(got) != 0 {
+		t.Fatalf("PC-A Chrome vs PC-B Edge linked unexpectedly: got=%v err=%v", got, err)
 	}
-	idC, idW, idF := opentivec.NewDeviceID(), opentivec.NewDeviceID(), opentivec.NewDeviceID()
-	_, _ = eng3.LinkMachines(t.Context(), reqWith(idW), "203.0.113.20", winWeChat)
-	gotC, err := eng3.LinkMachines(t.Context(), reqWith(idC), "203.0.113.20", winChrome)
-	if err != nil || !slices.Equal(gotC, []string{idW}) {
-		t.Fatalf("Chrome after WeChat: got=%v want [%s], err=%v", gotC, idW, err)
+
+	// 3. Regression guard (High-2): PC-A Chrome + PC-B Chrome, then PC-A Edge must link ONLY to PC-A Chrome.
+	eng2, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
 	}
-	gotF, err := eng3.LinkMachines(t.Context(), reqWith(idF), "203.0.113.20", winFirefox)
-	if err != nil || len(gotF) != 2 || !slices.Contains(gotF, idC) || !slices.Contains(gotF, idW) {
-		t.Fatalf("Firefox after WeChat+Chrome: got=%v want both %s and %s, err=%v", gotF, idC, idW, err)
+	idA2, idB2, idAEdge := opentivec.NewDeviceID(), opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = eng2.LinkMachines(t.Context(), reqWith(idA2), exit, pcAChrome)
+	_, _ = eng2.LinkMachines(t.Context(), reqWith(idB2), exit, pcBChrome)
+	if got, err := eng2.LinkMachines(t.Context(), reqWith(idAEdge), exit, pcAEdge); err != nil || !slices.Equal(got, []string{idA2}) {
+		t.Fatalf("PC-A Edge after PC-A+PC-B Chrome: got=%v want [%s], err=%v", got, idA2, err)
+	}
+
+	// 4. "two machines fit" still blocks Firefox when both PC-A and PC-B Chrome share the exit.
+	idFF := opentivec.NewDeviceID()
+	if got, err := eng2.LinkMachines(t.Context(), reqWith(idFF), exit, pcAFirefox); err != nil || len(got) != 0 {
+		t.Fatalf("Firefox with PC-A+PC-B Chrome linked unexpectedly: got=%v err=%v", got, err)
+	}
+
+	// 5. Custom FingerprintProfile must never be bypassed by SameMachineBuild.
+	strictProf := fingerprint.DefaultBrowserProfile()
+	strictProf.SameThreshold = 0.99
+	engStrict, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New(), FingerprintProfile: strictProf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idS1, idS2 := opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = engStrict.LinkMachines(t.Context(), reqWith(idS1), exit, pcAChrome)
+	if got, err := engStrict.LinkMachines(t.Context(), reqWith(idS2), exit, pcAWeChat); err != nil || len(got) != 0 {
+		t.Fatalf("custom profile bypassed by SameMachineBuild: got=%v err=%v", got, err)
 	}
 }
 

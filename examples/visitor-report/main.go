@@ -296,7 +296,10 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isPrefetch(r) {
-		w.WriteHeader(http.StatusNoContent)
+		// Return 503 (non-2xx with Cache-Control: no-store) so Chromium Speculation Rules
+		// prefetch/prerender aborts and performs a normal GET / on real navigation. Returning
+		// 204 would be treated as a valid 2xx prefetch response and prevent navigation.
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	decision, err := s.engine().Evaluate(w, r)

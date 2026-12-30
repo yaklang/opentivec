@@ -1247,30 +1247,3 @@ test("collector.js reports the STUN address only when a STUN server is configure
   assert.deepEqual(turnConfigs, [{ urls: "turn:example.com:3478?transport=udp", username: "u-proof-1", credential: "p-secret-1" }]);
   assert.deepEqual(webrtc(verified), [{ proof: "u-proof-1", f: vf }]);
 });
-
-test("collector.js distinguishes browser shells in sr while staying stable across versions", async () => {
-  const srFor = async (opts) => {
-    const env = createMockEnv(opts);
-    if (opts.brave) env.sandbox.navigator.brave = {};
-    if (opts.vendor !== undefined) env.sandbox.navigator.vendor = opts.vendor;
-    if (opts.productSub !== undefined) env.sandbox.navigator.productSub = opts.productSub;
-    await runInEnv(source, env);
-    return featuresOf(env.posts.find((p) => p.body.type === "finger")).sr;
-  };
-  const chrome131 = await srFor({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36" });
-  const chrome159 = await srFor({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36" });
-  const wechat = await srFor({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/116.0.0.0 Safari/537.36 MicroMessenger/7.0.20.1781" });
-  const wecom = await srFor({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/116.0.0.0 Safari/537.36 wxwork/4.1.0 MicroMessenger/7.0.1" });
-  const edge = await srFor({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0" });
-  const brave = await srFor({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36", brave: true });
-  const firefox = await srFor({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0", vendor: "", productSub: "20100101" });
-
-  assert.equal(chrome131, chrome159, "Chrome auto-update must not change sr");
-  assert.equal(chrome131, hash8("Google Inc.|20030107|chrome"));
-  assert.equal(wechat, hash8("Google Inc.|20030107|wechat"));
-  assert.equal(wecom, hash8("Google Inc.|20030107|wecom"));
-  assert.equal(edge, hash8("Google Inc.|20030107|edge"));
-  assert.equal(brave, hash8("Google Inc.|20030107|brave"));
-  assert.equal(firefox, hash8("|20100101|firefox"));
-  assert.equal(new Set([chrome131, wechat, wecom, edge, brave, firefox]).size, 6);
-});

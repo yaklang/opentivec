@@ -479,7 +479,8 @@ func TestOpenSkipsHeadAndPrefetchGhostVisits(t *testing.T) {
 		t.Fatalf("HEAD / status = %d, want 200", headResp.StatusCode)
 	}
 
-	// Speculative prefetch / prerender requests must return 204 without recording a visit.
+	// Speculative prefetch / prerender requests must return 503 (non-2xx, Cache-Control: no-store)
+	// without recording a visit so browsers discard the prefetch and send a real GET on click.
 	for _, hdr := range [][2]string{
 		{"Sec-Purpose", "prefetch"},
 		{"Sec-Purpose", "prefetch;prerender"},
@@ -493,8 +494,11 @@ func TestOpenSkipsHeadAndPrefetchGhostVisits(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusNoContent {
-			t.Fatalf("%s: %s status = %d, want 204", hdr[0], hdr[1], resp.StatusCode)
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("%s: %s status = %d, want 503", hdr[0], hdr[1], resp.StatusCode)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: %s Cache-Control = %q, want no-store", hdr[0], hdr[1], cc)
 		}
 	}
 

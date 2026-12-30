@@ -317,3 +317,58 @@ func TestSameHardware(t *testing.T) {
 		t.Error("missing both cv and au must reject SameHardware")
 	}
 }
+
+func TestSameMachineBuild(t *testing.T) {
+	override := func(src, changes Features) Features {
+		out := make(Features, len(src)+len(changes))
+		for k, v := range src {
+			out[k] = v
+		}
+		for k, v := range changes {
+			out[k] = v
+		}
+		return out
+	}
+	chrome := Features{
+		"gl": "gl1", "gp": "gp1", "gx": "gx1", "ft": "ft1", "hc": "hc24", "dm": "dm32",
+		"pf": "win32", "mp": "mp1", "mc": "mc1", "cv": "cv1", "au": "au1", "tz": "tz1",
+		"to": "to1", "it": "it1", "vo": "vo_google", "sr": "blink", "wg": "wg1", "sv": "sv1",
+		"sc": "2560x1440", "sa": "2560x1392", "cd": "24", "pr": "1.5", "tp": "10", "pt": "101",
+		"lg": "en_zh", "sq": "33",
+	}
+	// Real-world embedded Chromium shell (e.g. WeChat XWeb on first visit without wg/sv):
+	// dm cap 8 vs 32, different audio stack, cloud voices, languages, and storage quota -> 40/49 = 81.63% < 82%.
+	wechat := dropFeatures(override(chrome, map[string]string{
+		"dm": "dm8", "au": "au_wechat", "vo": "vo_ms", "lg": "zh", "sq": "40",
+	}), "wg", "sv")
+	if Same(chrome, wechat) {
+		t.Fatal("precondition: 40/49 should fall just below SameThreshold")
+	}
+	if !SameMachineBuild(chrome, wechat) {
+		t.Fatal("expected SameMachineBuild=true for same-PC Chrome and WeChat Chromium shell")
+	}
+
+	// Another PC on the same NAT with the same screen/OS/tz but different GPU or CPU/fonts must be rejected.
+	for _, diff := range []map[string]string{
+		{"gl": "gl_other"},
+		{"hc": "hc8"},
+		{"ft": "ft_other"},
+		{"gx": "gx_other"},
+		{"mp": "mp_other"},
+		{"sc": "1920x1080"},
+		{"sr": "gecko"},
+		{"tp": "0"},
+		{"pt": "100"},
+		{"wg": "wg_other"},
+	} {
+		if SameMachineBuild(chrome, override(wechat, diff)) {
+			t.Errorf("SameMachineBuild must reject contradiction %v", diff)
+		}
+	}
+
+	// Missing all engine/driver agreement (cv/au/gp/mc all differ) must be rejected.
+	noDriverAgree := override(wechat, map[string]string{"cv": "cv_x", "au": "au_x", "gp": "gp_x", "mc": "mc_x"})
+	if SameMachineBuild(chrome, noDriverAgree) {
+		t.Fatal("SameMachineBuild must require at least one equal driver/engine feature")
+	}
+}

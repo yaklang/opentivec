@@ -71,6 +71,51 @@ func SameHardware(a, b Features) bool {
 	return cvEqual || auEqual
 }
 
+// SameMachineBuild reports whether a and b come from two different builds or browser shells of the
+// same engine family (same "sr", for example desktop Chrome and an embedded Chromium shell such as
+// WeChat or Edge) on the same computer. Both share the machine environment (pf, tz, sc, pr) and
+// core OS/hardware fingerprints, while browser-build features such as deviceMemory caps ("dm": 8 vs
+// 32 across Chromium releases), audio stack ("au"), cloud speech voices ("vo"), languages ("lg"),
+// storage quota ("sq"), and Client Hints ("sv") can differ enough to drop just below SameThreshold.
+//
+// It requires:
+//   - all machineCodes ("pf", "tz", "sc", "pr") present and equal,
+//   - equal non-empty browser vendor ("sr") and GPU ("gl"),
+//   - zero contradictions on core OS/hardware/display features ("gx", "ft", "hc", "mp", "wg",
+//     "to", "it", "cd", "tp", "pt"),
+//   - at least 5 equal hardware features among {"gl", "gx", "ft", "hc", "mp", "gp", "mc"}, and
+//   - at least 1 equal engine/driver feature among {"cv", "au", "gp", "mc"}.
+func SameMachineBuild(a, b Features) bool {
+	for _, code := range machineCodes {
+		if a[code] == "" || a[code] != b[code] {
+			return false
+		}
+	}
+	if a["sr"] == "" || a["sr"] != b["sr"] || a["gl"] == "" || a["gl"] != b["gl"] {
+		return false
+	}
+	for _, code := range [...]string{"gx", "ft", "hc", "mp", "wg", "to", "it", "cd", "tp", "pt"} {
+		if va, vb := a[code], b[code]; va != "" && vb != "" && va != vb {
+			return false
+		}
+	}
+	hwEqual := 0
+	for _, code := range [...]string{"gl", "gx", "ft", "hc", "mp", "gp", "mc"} {
+		if va := a[code]; va != "" && va == b[code] {
+			hwEqual++
+		}
+	}
+	if hwEqual < 5 {
+		return false
+	}
+	for _, code := range [...]string{"cv", "au", "gp", "mc"} {
+		if va := a[code]; va != "" && va == b[code] {
+			return true
+		}
+	}
+	return false
+}
+
 // SameMachine reports whether a and b may come from different browsers on one machine. Browsers with
 // different engines share few features, so Same rejects them. SameMachine instead requires every
 // feature that does not depend on the browser to agree, and m.Same as well when both have the same
