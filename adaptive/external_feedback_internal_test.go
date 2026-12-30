@@ -273,7 +273,10 @@ func TestIPOnlyBanPreservesStrongTriggerEntityWithExternalFeedback(t *testing.T)
 		QuarantineWindow:     24 * time.Hour,
 		MaxEntityCleanWeight: 1.0,
 	}
+	byEntity := sameFN
+	byEntity.Feedback = &telemetry.FeedbackEvent{Scope: "app.example", EntityID: "ent-ban-1", Label: telemetry.FeedbackFalseNegative, Features: &telemetry.RiskFeatures{}}
 	for name, extra := range map[string][]telemetry.Event{
+		"feedback_by_entity":                   {byEntity},
 		"ban2_plus_neutral_policy_manual_lift": {ban2, neutralLift},
 		"same_entity_fn_replaces_ban2":         {sameFN},
 	} {
@@ -302,5 +305,27 @@ func assertSameStrongEntitySplitAndCap(t *testing.T, name string, ds *train.Risk
 	trainDS, valDS := train.SplitRiskDatasetByEntity(ds, 0.3, 42)
 	if trainDS.Positives > 0 && valDS.Positives > 0 {
 		t.Fatalf("%s: same entity split across train (%d) and val (%d)", name, trainDS.Positives, valDS.Positives)
+	}
+}
+
+func TestFeatureFeedbackUsesScopedBanEntity(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	events := []telemetry.Event{
+		{ID: "ban", Kind: telemetry.KindBan, Owner: "site", Time: at,
+			Ban: &telemetry.BanEvent{Scope: "site", EntityID: "e", Trigger: &telemetry.RiskFeatures{},
+				Identifiers: []telemetry.DigestRef{{Kind: "device", Digest: "d"}}}},
+		{ID: "feedback", Kind: telemetry.KindFeedback, Owner: "site", Time: at.Add(time.Minute),
+			Feedback: &telemetry.FeedbackEvent{EntityID: "e", Label: telemetry.FeedbackFalseNegative, Features: &telemetry.RiskFeatures{}}},
+	}
+	opts := train.RiskDatasetOptions{MaxEntityCleanWeight: 1}
+	ds := BuildRiskDataset(events, opts)
+	assertSameStrongEntitySplitAndCap(t, "direct", ds, "site\x00device:d", 1)
+	if len(events[1].Feedback.Identifiers) != 0 {
+		t.Fatal("feedback input was modified")
+	}
+	events[1].Feedback.Scope = "other"
+	ds = BuildRiskDataset(events, opts)
+	if len(ds.Samples) != 2 || ds.Samples[1].EntityKey != "site\x00entity:e" {
+		t.Fatalf("unrelated scope inherited a ban: %+v", ds.Samples)
 	}
 }
