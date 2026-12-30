@@ -108,7 +108,7 @@ func TestReportOnLinkedBrowser(t *testing.T) {
 		t.Error(got)
 	}
 	before := visit{id: "b", device: "new", credential: "new"}
-	if r := buildReport(v, []visit{old, before, v}); !strings.Contains(r.Headline, "第 2 次") || !strings.Contains(r.Headline, "别的编号") || !strings.Contains(r.Conclusion, "别的浏览器") {
+	if r := buildReport(v, []visit{old, before, v}); !strings.Contains(r.Headline, "第 3 次") || !strings.Contains(r.Headline, "别的编号") || !strings.Contains(r.Conclusion, "别的浏览器") {
 		t.Errorf("returning visitor: headline %q, conclusion %q", r.Headline, r.Conclusion)
 	}
 	same := fingerprint.Features{}
@@ -224,5 +224,38 @@ func TestWebRTCReportRequiresVerifiedProof(t *testing.T) {
 	s.mu.Unlock()
 	if gotStun != 0 || gotPeers != 0 {
 		t.Fatalf("unverified address recorded: stun=%d peers=%d", gotStun, gotPeers)
+	}
+}
+
+func TestLinkedVisitCountIncrementsAcrossBrowsers(t *testing.T) {
+	now := time.Now()
+	const exit = "198.51.100.42"
+	chrome1 := visit{id: "c1", at: now, ip: exit, device: "dev-chrome", credential: "cred-chrome", stun: []string{exit}}
+	chrome2 := visit{id: "c2", at: now.Add(time.Minute), ip: "203.0.113.99", device: "dev-chrome", credential: "cred-chrome", stun: []string{exit}}
+	firefox1 := visit{id: "f1", at: now.Add(2 * time.Minute), ip: exit, device: "dev-ff", credential: "cred-ff", stun: []string{exit}, peers: []string{"dev-chrome"}}
+	firefox2 := visit{id: "f2", at: now.Add(3 * time.Minute), ip: "203.0.113.88", device: "dev-ff", credential: "cred-ff", stun: []string{exit}, peers: []string{"dev-chrome"}}
+	chrome3 := visit{id: "c3", at: now.Add(4 * time.Minute), ip: "203.0.113.77", device: "dev-chrome", credential: "cred-chrome", stun: []string{exit}, peers: []string{"dev-ff"}}
+	cleared1 := visit{id: "x1", at: now.Add(5 * time.Minute), ip: exit, device: "dev-new", credential: "cred-new", stun: []string{exit}, peers: []string{"dev-chrome", "dev-ff"}}
+	// Unrelated stranger with only similar fingerprint (Common, not Possible) must not inflate the count.
+	stranger := visit{id: "s1", at: now.Add(-time.Hour), ip: "192.0.2.5", device: "dev-stranger", credential: "cred-stranger", features: fingerprint.Features{"gl": "a", "tz": "b"}}
+	cleared1.features = stranger.features
+
+	timeline := []visit{stranger, chrome1, chrome2, firefox1, firefox2, chrome3, cleared1}
+	wantHeadlines := []struct {
+		v    visit
+		want string
+	}{
+		{chrome1, "初次见面，记住了"},
+		{chrome2, "第 2 次见到你"},
+		{firefox1, "第 3 次见到你"},
+		{firefox2, "第 4 次见到你"},
+		{chrome3, "第 5 次见到你"},
+		{cleared1, "第 6 次见到你"},
+	}
+	for i, tc := range wantHeadlines {
+		r := buildReport(tc.v, timeline[:i+2])
+		if !strings.Contains(r.Headline, tc.want) {
+			t.Errorf("step %d (%s): headline=%q, want substring %q (conclusion=%q)", i+1, tc.v.id, r.Headline, tc.want, r.Conclusion)
+		}
 	}
 }

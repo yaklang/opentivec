@@ -128,6 +128,13 @@ func shareExit(a, b visit) bool {
 
 // buildDossier compares v with all visits, which are sorted by time and include v.
 func buildDossier(v visit, all []visit) []entry {
+	entries, _ := dossierWithLinkedCount(v, all)
+	return entries
+}
+
+// dossierWithLinkedCount builds the dossier for v and also returns how many visits before v belong
+// to visitors linked at Level Possible (same machine, recovered identity, or unspread marker).
+func dossierWithLinkedCount(v visit, all []visit) ([]entry, int) {
 	key := v.entry().Key()
 	visits := make([]dossier.Visit, len(all))
 	var own, others []visit
@@ -167,7 +174,8 @@ func buildDossier(v visit, all []visit) []entry {
 			}
 		}
 	}
-	past := all[:max(0, slices.IndexFunc(all, func(x visit) bool { return x.id == v.id }))]
+	vIdx := max(0, slices.IndexFunc(all, func(x visit) bool { return x.id == v.id }))
+	past := all[:vIdx]
 	best := closest(v, past)
 	if best != nil && best.alike {
 		tie(best.visit, dossier.Common, kindFingerprint)
@@ -177,6 +185,22 @@ func buildDossier(v visit, all []visit) []entry {
 	}
 
 	d := dossier.Open(key, visits, ties)
+	pastIDs := make(map[string]bool, len(past))
+	for _, p := range past {
+		pastIDs[p.id] = true
+	}
+	linkedPast := 0
+	for _, r := range d.Related {
+		if r.Level != dossier.Possible {
+			continue
+		}
+		for _, rv := range r.Visits {
+			if pastIDs[rv.ID] {
+				linkedPast++
+			}
+		}
+	}
+
 	out := []entry{certain(v, own)}
 	for _, r := range d.Related[:min(len(d.Related), maxRelated)] {
 		out = append(out, related(v, r, carriers, best))
@@ -192,7 +216,7 @@ func buildDossier(v visit, all []visit) []entry {
 		unknown.Title = "有没有用别的浏览器来过"
 		unknown.Text = "浏览器没有给出 UDP 出口（STUN）：可能禁用了 WebRTC，或者走代理时不用 UDP。这样换了浏览器就认不出。"
 	}
-	return append(out, unknown)
+	return append(out, unknown), linkedPast
 }
 
 func certain(v visit, own []visit) entry {

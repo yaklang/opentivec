@@ -157,8 +157,11 @@ func buildReport(v visit, all []visit) report {
 	})
 	prediction := classifier.Predict(vector)
 
+	dossierEntries, linked := dossierWithLinkedCount(v, all)
+
 	r := report{
-		Headline: headline(v, seen, best),
+		Headline: headline(v, seen, linked, best),
+		Dossier:  dossierEntries,
 		Identity: identityBlocks(v),
 		Sections: []section{connectionSection(v, mismatch), browserSection(v), behaviorSection(v), verdictSection(v, prediction)},
 		Features: features(v, compared),
@@ -177,18 +180,28 @@ func buildReport(v visit, all []visit) report {
 	for _, d := range vec.AllDimSpecs() {
 		r.Vector = append(r.Vector, dimension{d.Name, d.Summary, string(d.Interp), vector[d.Index]})
 	}
-	r.Dossier = buildDossier(v, all)
-	r.Conclusion = conclusion(v, prediction, mismatch, seen, best)
+	r.Conclusion = conclusion(v, prediction, mismatch, seen, linked, best)
 	r.Prompt = prompt(v, r)
 	return r
 }
 
-func headline(v visit, seen int, best *match) string {
+func headline(v visit, seen, linked int, best *match) string {
+	total := seen + linked + 1
 	switch {
+	case seen > 0 && linked > 0 && len(v.peers) > 0:
+		return fmt.Sprintf("第 %d 次见到你，这台机器好像还有别的编号", total)
+	case seen > 0 && linked > 0:
+		return fmt.Sprintf("第 %d 次见到你（含关联来访）", total)
 	case seen > 0 && len(v.peers) > 0:
 		return fmt.Sprintf("第 %d 次见到你，这台机器好像还有别的编号", seen+1)
 	case seen > 0:
 		return fmt.Sprintf("第 %d 次见到你", seen+1)
+	case linked > 0 && (v.source == opentivec.SourceRecover || (best != nil && best.same)):
+		return fmt.Sprintf("第 %d 次见到你，编号换了但好像见过你", total)
+	case linked > 0 && len(v.peers) > 0:
+		return fmt.Sprintf("第 %d 次见到你，换了个浏览器？这台机器好像来过", total)
+	case linked > 0:
+		return fmt.Sprintf("第 %d 次见到你（含关联来访）", total)
 	case best != nil && best.same: // the same browser without its cookies
 		return "编号换了，但好像见过你"
 	case len(v.peers) > 0:
@@ -373,7 +386,7 @@ func findings(v visit, mismatch bool) []finding {
 	return out
 }
 
-func conclusion(v visit, p vec.Prediction, mismatch bool, seen int, best *match) string {
+func conclusion(v visit, p vec.Prediction, mismatch bool, seen, linked int, best *match) string {
 	var b strings.Builder
 	device := osName(v.obs.UA)
 	if v.obs.UA.BrowserFamily != "" {
@@ -396,8 +409,12 @@ func conclusion(v visit, p vec.Prediction, mismatch bool, seen int, best *match)
 	}
 	b.WriteString("。")
 	switch {
+	case seen > 0 && linked > 0:
+		fmt.Fprintf(&b, "算上关联上的来访，这大概是第 %d 次见到你（当前浏览器之前来过 %d 次，关联来访 %d 次）。", seen+linked+1, seen, linked)
 	case seen > 0:
 		fmt.Fprintf(&b, "你之前来过 %d 次。", seen)
+	case linked > 0:
+		fmt.Fprintf(&b, "这个浏览器是第 1 次来，但算上关联上的历史来访，这大概是第 %d 次见到你。", linked+1)
 	case best != nil && best.same:
 		b.WriteString("设备编号是新的，但指纹几乎一样的机器之前来过。")
 	case best != nil:

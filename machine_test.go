@@ -165,3 +165,31 @@ func TestLinkMachineLeavesDecisionsAlone(t *testing.T) {
 		t.Errorf("churn %d, err %v", churn, err)
 	}
 }
+
+func TestLinkMachinesReturnsAllMutualPeers(t *testing.T) {
+	eng, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqWith := func(id string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "https://example.com/", nil)
+		r.AddCookie(&http.Cookie{
+			Name:  opentivec.DefaultDeviceCookieName,
+			Value: opentivec.SealDeviceToken("secret", "example.com", id, time.Now().Add(opentivec.DefaultDeviceLifetime)),
+		})
+		return r
+	}
+	id1, id2, id3 := opentivec.NewDeviceID(), opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	if got, err := eng.LinkMachines(t.Context(), reqWith(id1), "203.0.113.10", laptopChrome); err != nil || len(got) != 0 {
+		t.Fatalf("first: got=%v err=%v", got, err)
+	}
+	if got, err := eng.LinkMachines(t.Context(), reqWith(id2), "203.0.113.10", laptopSafari); err != nil || !slices.Equal(got, []string{id1}) {
+		t.Fatalf("second: got=%v err=%v", got, err)
+	}
+	// Third browser (or cleared cookies) on the same machine links back to both earlier identities.
+	laptopFirefox := with(laptopChrome, fingerprint.Features{"sr": "firefox", "gl": "gl-f", "cv": "cv-f"})
+	got, err := eng.LinkMachines(t.Context(), reqWith(id3), "203.0.113.10", laptopFirefox)
+	if err != nil || len(got) != 2 || !slices.Contains(got, id1) || !slices.Contains(got, id2) {
+		t.Fatalf("third: got=%v want both %s and %s, err=%v", got, id1, id2, err)
+	}
+}

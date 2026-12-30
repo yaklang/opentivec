@@ -436,10 +436,14 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 			if engine.ReportWebRTCAddress(r.Context(), r, addr) {
 				mismatch = true
 			}
-			if linked, err := engine.LinkMachine(r.Context(), r, addr, rep.Features); err != nil {
+			if linked, err := engine.LinkMachines(r.Context(), r, addr, rep.Features); err != nil {
 				log.Printf("link machine: %v", err)
-			} else if linked != "" && !slices.Contains(peers, linked) {
-				peers = append(peers, linked)
+			} else {
+				for _, id := range linked {
+					if !slices.Contains(peers, id) {
+						peers = append(peers, id)
+					}
+				}
 			}
 		}
 		s.mu.Lock()

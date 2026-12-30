@@ -1084,32 +1084,44 @@ func (e *Engine) isIndividualPublic(ip netip.Addr) bool {
 }
 
 // LinkMachine looks for another device identity that may belong to a different browser on the
-// visitor's machine, and returns its device ID or "". Within the last seven days it has to have
+// visitor's machine, and returns its device ID or "". See LinkMachines for the full set of matching
+// identities and matching conditions.
+func (e *Engine) LinkMachine(ctx context.Context, r *http.Request, address string, features fingerprint.Features) (string, error) {
+	ids, err := e.LinkMachines(ctx, r, address, features)
+	if err != nil || len(ids) == 0 {
+		return "", err
+	}
+	return ids[0], nil
+}
+
+// LinkMachines looks for other device identities that may belong to different browsers on the
+// visitor's machine, returning them most-recent first. Within the last seven days each has to have
 // reported the same address, the public one that a STUN server saw for the browser, and
-// fingerprint.SameMachine has to accept both. A web-only proxy does not change that address.
+// fingerprint.SameMachine has to accept all of them mutually. A web-only proxy does not change that
+// address.
 //
-// It is a hint: two equal computers behind one router look the same, and the browser supplies both
-// address and features. It never merges identities and never spreads bans. A match goes to
-// SignalHandler as possible_same_machine with the other identity in Detail["device_id"]. When the
-// candidates cannot all be one machine, or MaxMachineSightings identities used the address, there is
-// no match.
+// It is a hint: two equal computers behind one router look the same, and without STUNVerifier the
+// browser supplies both address and features. It never merges identities and never spreads bans. A
+// match goes to SignalHandler as possible_same_machine with the latest other identity in
+// Detail["device_id"]. When the candidates cannot all be one machine, or MaxMachineSightings
+// identities used the address, there is no match.
 //
 // r needs the visitor's device cookie. The Store has to implement MachineStore.
-func (e *Engine) LinkMachine(ctx context.Context, r *http.Request, address string, features fingerprint.Features) (string, error) {
+func (e *Engine) LinkMachines(ctx context.Context, r *http.Request, address string, features fingerprint.Features) ([]string, error) {
 	store, ok := e.store.(MachineStore)
 	if !ok || r == nil || len(features) == 0 {
-		return "", nil
+		return nil, nil
 	}
 	ip, err := netip.ParseAddr(address)
 	if err != nil {
-		return "", nil
+		return nil, nil
 	}
 	ip = ip.Unmap()
 	now := e.now()
 	_, claims, _ := e.requestDeviceClaims(r, now)
 	owner := Owner(r.Host, e.tenant(r))
 	if claims.DeviceID == "" || !e.isIndividualPublic(ip) || e.sharedNetworkReason(ctx, r, owner, ip.String(), now) != "" {
-		return "", nil
+		return nil, nil
 	}
 	bits := 32
 	if ip.Is6() {
@@ -1117,12 +1129,12 @@ func (e *Engine) LinkMachine(ctx context.Context, r *http.Request, address strin
 	}
 	prefix, err := ip.Prefix(bits)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	devices, err := store.RecordMachine(ctx, owner, IdentityDigest(e.secret, "machine_address", prefix.String()),
 		MachineSighting{DeviceID: claims.DeviceID, Features: features, SeenAt: now})
 	if err != nil || len(devices) >= MaxMachineSightings {
-		return "", err
+		return nil, err
 	}
 	matcher := e.fpProfileMatcher(e.loadModels(ctx))
 	devices = slices.DeleteFunc(devices, func(d MachineSighting) bool {
@@ -1134,20 +1146,24 @@ func (e *Engine) LinkMachine(ctx context.Context, r *http.Request, address strin
 	for i, a := range devices {
 		for _, b := range devices[i+1:] {
 			if !fingerprint.SameMachine(a.Features, b.Features, matcher) {
-				return "", nil
+				return nil, nil
 			}
 		}
 	}
 	if len(devices) == 0 {
-		return "", nil
+		return nil, nil
+	}
+	ids := make([]string, len(devices))
+	for i, d := range devices {
+		ids[i] = d.DeviceID
 	}
 	if e.signalHandler != nil {
 		e.signalHandler(ctx, r, Signal{
 			Name: SignalPossibleSameMachine, Host: r.Host, Tenant: e.tenant(r), DeviceID: claims.DeviceID, Subject: e.subject(r),
-			IP: e.clientIP(r), Count: len(devices), Detail: map[string]string{"device_id": devices[0].DeviceID}, ObservedAt: now,
+			IP: e.clientIP(r), Count: len(devices), Detail: map[string]string{"device_id": ids[0]}, ObservedAt: now,
 		})
 	}
-	return devices[0].DeviceID, nil
+	return ids, nil
 }
 
 func (e *Engine) recordBrowserSignal(ctx context.Context, r *http.Request, action string, detail map[string]string) {
