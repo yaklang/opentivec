@@ -508,6 +508,95 @@ func testLiftAfterReassignment(t *testing.T, tagged, during bool) {
 	check(shared, "", now.UnixMilli(), false)
 }
 
+func TestLiftEntityKeepsExpiredReassignedIdentifier(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+			now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+			ban := opentivec.Ban{Host: "a.com", Source: "test"}
+			device := func(digest string, ttl time.Duration) opentivec.Identifier {
+				return opentivec.Identifier{Kind: opentivec.KindDevice, Digest: digest, TTLMs: ttl.Milliseconds()}
+			}
+			x := device("x", 10*time.Second)
+			y := device("y", time.Hour)
+			z := device("z", time.Hour)
+			peer := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "peer-x"}
+
+			if err := s.Link(ctx, ban.Scope(), x, peer, 2*time.Hour, false, now); err != nil {
+				t.Fatalf("Link: %v", err)
+			}
+			entA, err := s.PutBan(ctx, ban, []opentivec.Identifier{x, y}, now)
+			if err != nil {
+				t.Fatalf("PutBan(A): %v", err)
+			}
+
+			// x's pointer expires, then x is banned again under a new entity B.
+			now = now.Add(15 * time.Second)
+			mr.FastForward(15 * time.Second)
+			entB, err := s.PutBan(ctx, ban, []opentivec.Identifier{x, z}, now)
+			if err != nil || entB == entA {
+				t.Fatalf("PutBan(B): entB=%q entA=%q err=%v", entB, entA, err)
+			}
+
+			// B's x pointer (scaled to 20s at level 2) also expires while B stays active via z;
+			// lifting A must leave x intact.
+			now = now.Add(25 * time.Second)
+			mr.FastForward(25 * time.Second)
+			if err := s.LiftEntity(ctx, ban.Scope(), entA, now); err != nil {
+				t.Fatalf("LiftEntity(A): %v", err)
+			}
+			if flagged, err := s.Flagged(ctx, ban.Host, "", x, now); err != nil || !flagged {
+				t.Fatalf("Flagged(x) after LiftEntity(A) = %t, err=%v, want true", flagged, err)
+			}
+			if linked, err := s.Linked(ctx, ban.Scope(), []opentivec.Identifier{x}, nil, now); err != nil || len(linked) != 1 {
+				t.Fatalf("Linked(x) after LiftEntity(A) = %+v, err=%v, want 1", linked, err)
+			}
+			if _, releasedMs, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{x}, now); err != nil || releasedMs != 0 {
+				t.Fatalf("LookupBans(x) after LiftEntity(A): releasedMs=%d, err=%v, want 0", releasedMs, err)
+			}
+
+			// A third ban on x must escalate to level 3.
+			entC, err := s.PutBan(ctx, ban, []opentivec.Identifier{x}, now)
+			if err != nil {
+				t.Fatalf("PutBan(C): %v", err)
+			}
+			recs, err := s.ListBans(ctx, ban.Scope(), now)
+			if err != nil {
+				t.Fatalf("ListBans: %v", err)
+			}
+			foundC := false
+			for _, rec := range recs {
+				if rec.ID == entC {
+					foundC = true
+					if rec.Level != 3 {
+						t.Fatalf("PutBan(C) level = %d, want 3", rec.Level)
+					}
+				}
+			}
+			if !foundC {
+				t.Fatalf("ListBans missing %q: %+v", entC, recs)
+			}
+
+			// Lifting the current owner C clears x normally; lifting B afterwards must not write a new release mark.
+			if err := s.LiftEntity(ctx, ban.Scope(), entC, now); err != nil {
+				t.Fatalf("LiftEntity(C): %v", err)
+			}
+			if flagged, err := s.Flagged(ctx, ban.Host, "", x, now); err != nil || flagged {
+				t.Fatalf("Flagged(x) after LiftEntity(C) = %t, err=%v, want false", flagged, err)
+			}
+			now = now.Add(15 * time.Minute)
+			mr.FastForward(15 * time.Minute)
+			if err := s.LiftEntity(ctx, ban.Scope(), entB, now); err != nil {
+				t.Fatalf("LiftEntity(B): %v", err)
+			}
+			if _, releasedMs, err := s.LookupBans(ctx, ban.Host, "", []opentivec.Identifier{x}, now); err != nil || releasedMs != 0 {
+				t.Fatalf("LookupBans(x) after LiftEntity(B): releasedMs=%d, err=%v, want 0", releasedMs, err)
+			}
+		})
+	}
+}
+
 func TestLinkSpreadAndCap(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newTestStore(t)

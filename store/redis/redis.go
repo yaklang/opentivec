@@ -174,6 +174,13 @@ func (s *Store) idKey(scope string, id opentivec.Identifier) string {
 	return s.prefix + "ban:id:" + s.tag(scope) + ":" + id.Kind + ":" + id.Digest
 }
 
+// idOwnerKey remembers the latest ban entity that claimed id in scope for at least historyWindow,
+// sharing the slot of idKey so LiftEntity can still tell after idKey expires whether a later ban
+// reassigned id to another entity.
+func (s *Store) idOwnerKey(scope string, id opentivec.Identifier) string {
+	return s.prefix + "ban:idowner:" + s.tag(scope) + ":" + id.Kind + ":" + id.Digest
+}
+
 func (s *Store) entityKey(entity string) string {
 	return s.prefix + "ban:e:" + s.tag(entity)
 }
@@ -507,7 +514,9 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	}
 	setPointers := func(pipe goredis.Pipeliner) {
 		for _, id := range localIDs {
-			pipe.Set(ctx, s.idKey(scope, id), entity, time.Duration(id.TTLMs)*time.Millisecond)
+			ttl := time.Duration(id.TTLMs) * time.Millisecond
+			pipe.Set(ctx, s.idKey(scope, id), entity, ttl)
+			pipe.Set(ctx, s.idOwnerKey(scope, id), entity, max(ttl, historyWindow))
 		}
 		pipe.ZAdd(ctx, s.indexKey(scope), goredis.Z{Score: float64(expiresMs), Member: entity})
 		pipe.ZRemRangeByScore(ctx, s.indexKey(scope), "-inf", strconv.FormatInt(nowMs, 10))
@@ -1543,6 +1552,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 					pipe.ZAdd(ctx, s.indexKey(scope), goredis.Z{Score: float64(nowMs + leftMs), Member: entity})
 				}
 				pipe.Set(ctx, toKey, entity, left)
+				pipe.Set(ctx, s.idOwnerKey(scope, to), entity, max(left, historyWindow))
 			},
 		}
 		_, err = s.commitBan(ctx, entity, ban, nil, update, func(hash, refs goredis.Pipeliner) {
@@ -1569,16 +1579,26 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 }
 
 // A later ban can reassign an identifier to another entity, so an identifier is
-// released only when its pointer (KEYS[1]) is gone or references the lifted entity.
+// released only when its pointer (KEYS[1]) is gone or references the lifted entity
+// and, for regular bans (ARGV[5] == "1"), its last-owner key (KEYS[2]) is absent
+// or also references the lifted entity. KEYS[2] is left intact so lifting an older
+// entity later still sees the reassignment and retried lifts remain idempotent.
 // Without cluster hash tags, history, edge and release keys are updated atomically too:
-// the first ARGV[4] keys are deleted and a key after them receives the release mark.
+// KEYS[1] and KEYS[3..ARGV[4]] are deleted and a key after them receives the release mark.
 var releaseIdentifierScript = goredis.NewScript(`
 local owner = redis.call("GET", KEYS[1])
 if owner and owner ~= ARGV[1] then
 	return 0
 end
+if ARGV[5] == "1" then
+	local lastOwner = redis.call("GET", KEYS[2])
+	if lastOwner and lastOwner ~= ARGV[1] then
+		return 0
+	end
+end
+redis.call("DEL", KEYS[1])
 local deletions = tonumber(ARGV[4])
-for i = 1, deletions do
+for i = 3, deletions do
 	redis.call("DEL", KEYS[i])
 end
 if KEYS[deletions + 1] then
@@ -1649,10 +1669,14 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	}
 
 	nowMsStr := strconv.FormatInt(now.UnixMilli(), 10)
+	checkLastOwner := "1"
+	if fields["scored_key"] != "" {
+		checkLastOwner = "0"
+	}
 	released := make([]*goredis.Cmd, len(ids))
 	release := func(refs goredis.Pipeliner) {
 		for i, id := range ids {
-			keys := []string{s.idKey(entScope, id)}
+			keys := []string{s.idKey(entScope, id), s.idOwnerKey(entScope, id)}
 			if !s.clusterHashTags {
 				for _, owner := range owners.of(id) {
 					keys = append(keys, s.historyKey(owner, id), s.edgeKey(owner, id))
@@ -1662,7 +1686,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 			if !s.clusterHashTags && releaseScope != "" {
 				keys = append(keys, s.releaseKey(releaseScope, id))
 			}
-			released[i] = releaseIdentifierScript.Eval(ctx, refs, keys, entityID, nowMsStr, releaseTTL.Milliseconds(), deletions)
+			released[i] = releaseIdentifierScript.Eval(ctx, refs, keys, entityID, nowMsStr, releaseTTL.Milliseconds(), deletions, checkLastOwner)
 		}
 		refs.ZRem(ctx, s.indexKey(entScope), entityID)
 		if scope != entScope {
@@ -1740,6 +1764,7 @@ func (s *Store) ListBans(ctx context.Context, scope string, now time.Time) ([]op
 
 	members := make([][]opentivec.Identifier, len(entityIDs))
 	pointers := make([][]*goredis.StringCmd, len(entityIDs))
+	lastOwners := make([][]*goredis.StringCmd, len(entityIDs))
 	pipe = s.client.Pipeline()
 	for i := range entityIDs {
 		_ = json.Unmarshal([]byte(cmds[i].Val()["ids"]), &members[i])
@@ -1752,6 +1777,7 @@ func (s *Store) ListBans(ctx context.Context, scope string, now time.Time) ([]op
 		}
 		for _, id := range members[i] {
 			pointers[i] = append(pointers[i], pipe.Get(ctx, s.idKey(scope, id)))
+			lastOwners[i] = append(lastOwners[i], pipe.Get(ctx, s.idOwnerKey(scope, id)))
 		}
 	}
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
@@ -1777,7 +1803,11 @@ func (s *Store) ListBans(ctx context.Context, scope string, now time.Time) ([]op
 		for j, member := range members[i] {
 			current := pointers[i][j].Val()
 			banned = banned || current == id
-			if current == id || current == "" {
+			lastOwner := ""
+			if j < len(lastOwners[i]) {
+				lastOwner = lastOwners[i][j].Val()
+			}
+			if current == id || (current == "" && (lastOwner == "" || lastOwner == id)) {
 				ids = append(ids, member)
 			}
 		}

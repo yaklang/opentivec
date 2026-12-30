@@ -46,6 +46,11 @@ type pointerEntry struct {
 	expiresAt time.Time
 }
 
+type lastEntityEntry struct {
+	entityID  string
+	expiresAt time.Time
+}
+
 // banEntity is a ban record with the owners that banned each of its identifiers, by idKey.
 type banEntity struct {
 	opentivec.BanRecord
@@ -106,6 +111,7 @@ type egressSet struct {
 type Store struct {
 	mu              sync.RWMutex
 	pointers        map[string]pointerEntry
+	lastEntity      map[string]lastEntityEntry
 	entities        map[string]*banEntity
 	index           map[string]map[string]struct{}
 	history         map[string]counterEntry
@@ -130,6 +136,7 @@ type Store struct {
 func New() *Store {
 	return &Store{
 		pointers:        make(map[string]pointerEntry),
+		lastEntity:      make(map[string]lastEntityEntry),
 		entities:        make(map[string]*banEntity),
 		index:           make(map[string]map[string]struct{}),
 		history:         make(map[string]counterEntry),
@@ -227,10 +234,16 @@ func (s *Store) PutBan(_ context.Context, ban opentivec.Ban, ids []opentivec.Ide
 		localIDs[i].TTLMs = max(localIDs[i].TTLMs, left.Milliseconds())
 		key := idKey(localIDs[i])
 		owners[key] = addOwners(addOwners(owners[key], []string{owner}), others)
-		s.pointers[ptrKey(scope, localIDs[i])] = pointerEntry{
+		pk := ptrKey(scope, localIDs[i])
+		exp := time.UnixMilli(nowMs + localIDs[i].TTLMs)
+		s.pointers[pk] = pointerEntry{
 			entityID:  entityID,
 			since:     since,
-			expiresAt: time.UnixMilli(nowMs + localIDs[i].TTLMs),
+			expiresAt: exp,
+		}
+		s.lastEntity[pk] = lastEntityEntry{
+			entityID:  entityID,
+			expiresAt: exp.Add(historyWindow),
 		}
 		expiresMs = max(expiresMs, nowMs+localIDs[i].TTLMs)
 	}
@@ -292,13 +305,26 @@ func (s *Store) bannedSinceLocked(scope string, id opentivec.Identifier, now tim
 	return time.UnixMilli(now.UnixMilli())
 }
 
-// takeOverLocked prepares id to point to entityID. If id is banned under another entity, it is
-// removed from that entity, which then expires with its last remaining identifier or is dropped
-// if it has none left. It returns how long id stays banned and the owners that banned it under
-// the entity it left.
+// takeOverLocked prepares id to point to entityID. If id belongs to another entity (whether
+// its pointer is still active, expired, or swept), it is removed from that entity, which is
+// dropped if it has no identifiers left. When id is still actively banned under the previous
+// entity, that entity's expiry is shortened if needed and its remaining TTL and owners are returned.
 func (s *Store) takeOverLocked(scope string, id opentivec.Identifier, entityID string, now time.Time) (time.Duration, []string) {
-	ent, left := s.activeBanLocked(scope, id, now)
-	if ent == nil || ent.ID == entityID {
+	activeEnt, left := s.activeBanLocked(scope, id, now)
+	pk := ptrKey(scope, id)
+	prevID := ""
+	if activeEnt != nil {
+		prevID = activeEnt.ID
+	} else if ptr, ok := s.pointers[pk]; ok {
+		prevID = ptr.entityID
+	} else if last, ok := s.lastEntity[pk]; ok {
+		prevID = last.entityID
+	}
+	if prevID == "" || prevID == entityID {
+		return left, nil
+	}
+	ent := s.entities[prevID]
+	if ent == nil {
 		return left, nil
 	}
 	ent.Identifiers = slices.DeleteFunc(slices.Clone(ent.Identifiers), func(known opentivec.Identifier) bool {
@@ -307,17 +333,21 @@ func (s *Store) takeOverLocked(scope string, id opentivec.Identifier, entityID s
 	if len(ent.Identifiers) == 0 {
 		delete(s.entities, ent.ID)
 		delete(s.index[scope], ent.ID)
-	}
-	var last time.Time
-	for _, known := range ent.Identifiers {
-		if ptr := s.pointers[ptrKey(scope, known)]; ptr.entityID == ent.ID && ptr.expiresAt.After(last) {
-			last = ptr.expiresAt
+	} else if activeEnt != nil {
+		var last time.Time
+		for _, known := range ent.Identifiers {
+			if ptr := s.pointers[ptrKey(scope, known)]; ptr.entityID == ent.ID && ptr.expiresAt.After(last) {
+				last = ptr.expiresAt
+			}
+		}
+		if now.Before(last) && last.Before(ent.ExpiresAt) {
+			ent.ExpiresAt = last
 		}
 	}
-	if now.Before(last) && last.Before(ent.ExpiresAt) {
-		ent.ExpiresAt = last
+	var owners []string
+	if activeEnt != nil {
+		owners = ent.owners[idKey(id)]
 	}
-	owners := ent.owners[idKey(id)]
 	delete(ent.owners, idKey(id))
 	return left, owners
 }
@@ -457,10 +487,15 @@ func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to open
 		toCopy.TTLMs = left.Milliseconds()
 		toCopy.Linked = true
 		ent.Identifiers, _ = mergeIdentifiers(ent.Identifiers, []opentivec.Identifier{toCopy})
-		s.pointers[ptrKey(scope, toCopy)] = pointerEntry{
+		pk := ptrKey(scope, toCopy)
+		s.pointers[pk] = pointerEntry{
 			entityID:  ent.ID,
 			since:     since,
 			expiresAt: until,
+		}
+		s.lastEntity[pk] = lastEntityEntry{
+			entityID:  ent.ID,
+			expiresAt: until.Add(historyWindow),
 		}
 		if to.Kind == opentivec.KindDevice {
 			s.recordDeviceBanLocked(scope, to.Digest, now)
@@ -494,7 +529,10 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 
 	for _, id := range ent.Identifiers {
 		pk := ptrKey(entScope, id)
-		if ptr, exists := s.pointers[pk]; exists && ptr.entityID != entityID && now.Before(ptr.expiresAt) {
+		if ptr, exists := s.pointers[pk]; exists && ptr.entityID != entityID {
+			continue
+		}
+		if last, exists := s.lastEntity[pk]; exists && last.entityID != entityID {
 			continue
 		}
 		delete(s.pointers, pk)
@@ -982,6 +1020,10 @@ func (s *Store) sweepLocked(now time.Time) {
 	// An expired entity can still be lifted to clear the history it left behind.
 	maps.DeleteFunc(s.entities, func(_ string, ent *banEntity) bool {
 		return !now.Before(ent.ExpiresAt.Add(historyWindow))
+	})
+	maps.DeleteFunc(s.lastEntity, func(_ string, last lastEntityEntry) bool {
+		_, exists := s.entities[last.entityID]
+		return !exists && !now.Before(last.expiresAt)
 	})
 	maps.DeleteFunc(s.index, func(_ string, set map[string]struct{}) bool {
 		maps.DeleteFunc(set, func(id string, _ struct{}) bool {
