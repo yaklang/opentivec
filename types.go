@@ -171,14 +171,16 @@ type EgressStats struct {
 type ActiveBanRef struct {
 	Scope     string
 	Entity    string
-	SinceMs   int64 // when this device's ban began (Unix ms)
+	SinceMs   int64 // when this device's ban began (Unix ms); must be > 0 to qualify a pre-ban baseline
 	ExpiresMs int64 // when this ban expires (Unix ms)
 }
 
 // ExternalBanChecker optionally resolves additional active bans for a device (such as an upper
 // layer's scored-entity ban store outside opentivec's built-in ban:id pointers) so pre-ban
 // anchors can bind to and validate against external bans as well. Returned entries must already
-// exclude lifted or expired bans for (host, tenant) at now.
+// exclude lifted or expired bans for (host, tenant) at now and set SinceMs > 0 (entries with
+// SinceMs <= 0 fail closed to an empty anchor marker so post-ban baselines are never promoted).
+// External ban TTL extensions are synced on the next StoreFingerprintWithAnchor report.
 type ExternalBanChecker func(ctx context.Context, host, tenant, deviceDigest string, now time.Time) ([]ActiveBanRef, error)
 
 // Signal is an anti-fingerprint or environment risk signal observed on a device/visitor.

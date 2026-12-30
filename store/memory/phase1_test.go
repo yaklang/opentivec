@@ -380,4 +380,92 @@ func TestAnchorRenewalTakeoverDualScopeLegacyAndExternal(t *testing.T) {
 			t.Fatal("200-device fixed-order office did not activate BusyEgress in memory store")
 		}
 	})
+
+	t.Run("sister-site drift on shared tenant preserves site-a anchor", func(t *testing.T) {
+		s := memory.New()
+		f0 := makeFeatures("mem-sister-f0")
+		f1 := makeFeatures("mem-sister-f1")
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, "a.example.com", "t1", "d-sis", "dev-sis", "t", f0, net, nil, true, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: "a.example.com", Tenant: "t1"}, []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: "d-sis", TTLMs: time.Hour.Milliseconds()}}, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		// Drift reported on unbanned sister site b.example.com sharing tenant t1 baseline.
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, "b.example.com", "t1", "d-sis", "dev-sis", "t", f1, net, nil, true, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		resA, err := s.RecoverFingerprintViews(ctx, "a.example.com", "t1", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(3*time.Minute))
+		if err != nil || resA.Status != opentivec.RecoveryMatched || resA.Match.ID != "dev-sis" || resA.Match.View != opentivec.RecoverViewAnchor {
+			t.Fatalf("site-a recovery after sister-site drift: res=%+v err=%v", resA, err)
+		}
+		resB, err := s.RecoverFingerprintViews(ctx, "b.example.com", "t1", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(3*time.Minute))
+		if err != nil || resB.Status != opentivec.RecoveryNone {
+			t.Fatalf("unbanned sister site b must not recover site-a anchor: res=%+v err=%v", resB, err)
+		}
+	})
+
+	t.Run("external ban with zero SinceMs fails closed to tombstone", func(t *testing.T) {
+		extActive := false
+		checker := func(_ context.Context, _, _, dev string, _ time.Time) ([]opentivec.ActiveBanRef, error) {
+			if !extActive || dev != "d-ext0" {
+				return nil, nil
+			}
+			return []opentivec.ActiveBanRef{{
+				Scope:     "scored:a.example.com",
+				Entity:    "scored-zero-since",
+				SinceMs:   0,
+				ExpiresMs: now.Add(2 * time.Hour).UnixMilli(),
+			}}, nil
+		}
+		s := memory.New(memory.WithExternalBanChecker(checker))
+		f0 := makeFeatures("mem-ext0-f0")
+		f1 := makeFeatures("mem-ext0-f1")
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", "d-ext0", "dev-ext0", "t", f0, net, nil, true, now); err != nil {
+			t.Fatal(err)
+		}
+		extActive = true
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", "d-ext0", "dev-ext0", "t", f1, net, nil, true, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.RecoverFingerprintViews(ctx, host, "", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(3*time.Minute))
+		if err != nil || res.Status != opentivec.RecoveryNone {
+			t.Fatalf("external ban with SinceMs=0 must fail closed to tombstone: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("200 sequential entity migrations prune bindings and keep anchor", func(t *testing.T) {
+		s := memory.New()
+		f0 := makeFeatures("mem-mig-f0")
+		f1 := makeFeatures("mem-mig-f1")
+		cur := now
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", "d-mig", "dev-mig", "t", f0, net, nil, true, cur); err != nil {
+			t.Fatal(err)
+		}
+		dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-mig", TTLMs: time.Hour.Milliseconds()}
+		cur = cur.Add(time.Minute)
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{dev}, cur); err != nil {
+			t.Fatal(err)
+		}
+		cur = cur.Add(time.Minute)
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", "d-mig", "dev-mig", "t", f1, net, nil, true, cur); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 200 {
+			cur = cur.Add(time.Second)
+			subj := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: fmt.Sprintf("sub-%03d", i), TTLMs: (2 * time.Hour).Milliseconds()}
+			if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{subj}, cur); err != nil {
+				t.Fatal(err)
+			}
+			cur = cur.Add(time.Second)
+			devExt := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-mig", TTLMs: (2 * time.Hour).Milliseconds()}
+			if _, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{subj, devExt}, cur); err != nil {
+				t.Fatal(err)
+			}
+		}
+		res, err := s.RecoverFingerprintViews(ctx, host, "", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, cur.Add(time.Minute))
+		if err != nil || res.Status != opentivec.RecoveryMatched || res.Match.ID != "dev-mig" || res.Match.View != opentivec.RecoverViewAnchor {
+			t.Fatalf("after 200 entity migrations: res=%+v err=%v", res, err)
+		}
+	})
 }

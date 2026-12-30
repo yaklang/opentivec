@@ -91,8 +91,14 @@ type fpEntry struct {
 }
 
 type anchorBinding struct {
-	Scope  string `json:"scope"`
-	Entity string `json:"entity"`
+	Scope    string `json:"scope"`
+	Entity   string `json:"entity"`
+	External bool   `json:"ext,omitempty"`
+}
+
+type activeBanInfo struct {
+	ref      opentivec.ActiveBanRef
+	external bool
 }
 
 type fpAnchorEntry struct {
@@ -798,20 +804,38 @@ func mergeBindings(existing []anchorBinding, add ...anchorBinding) []anchorBindi
 		if b.Scope == "" || b.Entity == "" {
 			continue
 		}
-		if !slices.Contains(out, b) {
+		found := false
+		for i := range out {
+			if out[i].Scope == b.Scope && out[i].Entity == b.Entity {
+				if !b.External {
+					out[i].External = false
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
 			out = append(out, b)
 		}
 	}
 	return out
 }
 
-func (s *Store) activeDeviceBansLocked(scopes []string, deviceDigest string, external []opentivec.ActiveBanRef, now time.Time) []opentivec.ActiveBanRef {
+func (s *Store) activeDeviceBansLocked(host, tenant, owner, deviceDigest string, external []opentivec.ActiveBanRef, now time.Time) []activeBanInfo {
 	if deviceDigest == "" {
 		return nil
 	}
+	scopes := banScopes(host, tenant)
+	if isTenantScope(owner) {
+		for site := range s.banSites[deviceDigest] {
+			if banApplies(site, owner) && !slices.Contains(scopes, site) {
+				scopes = append(scopes, site)
+			}
+		}
+	}
 	id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: deviceDigest}
 	nowMs := now.UnixMilli()
-	var out []opentivec.ActiveBanRef
+	var out []activeBanInfo
 	for _, scope := range scopes {
 		ent, left := s.activeBanLocked(scope, id, now)
 		if ent == nil || left <= 0 {
@@ -821,11 +845,13 @@ func (s *Store) activeDeviceBansLocked(scopes []string, deviceDigest string, ext
 		if since.IsZero() {
 			since = ent.CreatedAt
 		}
-		out = append(out, opentivec.ActiveBanRef{
-			Scope:     scope,
-			Entity:    ent.ID,
-			SinceMs:   since.UnixMilli(),
-			ExpiresMs: nowMs + left.Milliseconds(),
+		out = append(out, activeBanInfo{
+			ref: opentivec.ActiveBanRef{
+				Scope:     scope,
+				Entity:    ent.ID,
+				SinceMs:   since.UnixMilli(),
+				ExpiresMs: nowMs + left.Milliseconds(),
+			},
 		})
 	}
 	for _, ext := range external {
@@ -834,19 +860,19 @@ func (s *Store) activeDeviceBansLocked(scopes []string, deviceDigest string, ext
 		}
 		dup := false
 		for i := range out {
-			if out[i].Scope == ext.Scope && out[i].Entity == ext.Entity {
-				if ext.ExpiresMs > out[i].ExpiresMs {
-					out[i].ExpiresMs = ext.ExpiresMs
+			if out[i].ref.Scope == ext.Scope && out[i].ref.Entity == ext.Entity {
+				if ext.ExpiresMs > out[i].ref.ExpiresMs {
+					out[i].ref.ExpiresMs = ext.ExpiresMs
 				}
-				if ext.SinceMs > 0 && (out[i].SinceMs == 0 || ext.SinceMs < out[i].SinceMs) {
-					out[i].SinceMs = ext.SinceMs
+				if ext.SinceMs > 0 && (out[i].ref.SinceMs == 0 || ext.SinceMs < out[i].ref.SinceMs) {
+					out[i].ref.SinceMs = ext.SinceMs
 				}
 				dup = true
 				break
 			}
 		}
 		if !dup {
-			out = append(out, ext)
+			out = append(out, activeBanInfo{ref: ext, external: true})
 		}
 	}
 	return out
@@ -876,22 +902,31 @@ func (s *Store) syncDeviceAnchorsLocked(scope, entityID, prevEntity, deviceDiges
 			continue
 		}
 		live := false
+		kept := make([]anchorBinding, 0, len(a.bindings)+1)
 		for _, b := range a.bindings {
-			if b.Scope == scope && (b.Entity == entityID || (prevEntity != "" && b.Entity == prevEntity)) {
-				live = true
-				break
+			if b.External {
+				// External bans are checked outside s.mu during StoreFingerprintWithAnchor;
+				// preserve them if a store binding proves the anchor is still live, but never
+				// treat an unchecked external binding as proof of liveness on its own.
+				kept = append(kept, b)
+				continue
 			}
-			if b.Scope != scope {
-				if ent, _ := s.activeBanLocked(b.Scope, devID, now); ent != nil && ent.ID == b.Entity {
+			if b.Scope == scope {
+				if b.Entity == entityID || (prevEntity != "" && b.Entity == prevEntity) {
 					live = true
-					break
 				}
+				// Drop superseded bindings in this scope; (scope, entityID) is added below.
+				continue
+			}
+			if ent, _ := s.activeBanLocked(b.Scope, devID, now); ent != nil && ent.ID == b.Entity {
+				live = true
+				kept = append(kept, b)
 			}
 		}
 		if !live {
 			continue
 		}
-		a.bindings = mergeBindings(a.bindings, anchorBinding{Scope: scope, Entity: entityID})
+		a.bindings = mergeBindings(kept, anchorBinding{Scope: scope, Entity: entityID})
 		if until.After(a.expiresAt) {
 			a.expiresAt = until
 		}
@@ -899,23 +934,26 @@ func (s *Store) syncDeviceAnchorsLocked(scope, entityID, prevEntity, deviceDiges
 	}
 }
 
-func (s *Store) preserveAnchorLocked(fk, host, tenant, deviceDigest, deviceID string, prev fpEntry, hasPrev bool, external []opentivec.ActiveBanRef, now time.Time) {
-	activeBans := s.activeDeviceBansLocked(banScopes(host, tenant), deviceDigest, external, now)
+func (s *Store) preserveAnchorLocked(fk, host, tenant, owner, deviceDigest, deviceID string, prev fpEntry, hasPrev bool, external []opentivec.ActiveBanRef, now time.Time) {
+	activeBans := s.activeDeviceBansLocked(host, tenant, owner, deviceDigest, external, now)
 	if len(activeBans) == 0 {
 		return
 	}
 	nowMs := now.UnixMilli()
 	maxExpMs := int64(0)
 	minSinceMs := int64(0)
+	allHaveSince := true
 	activeBindings := make([]anchorBinding, 0, len(activeBans))
 	for _, ab := range activeBans {
-		if ab.ExpiresMs > maxExpMs {
-			maxExpMs = ab.ExpiresMs
+		if ab.ref.ExpiresMs > maxExpMs {
+			maxExpMs = ab.ref.ExpiresMs
 		}
-		if ab.SinceMs > 0 && (minSinceMs == 0 || ab.SinceMs < minSinceMs) {
-			minSinceMs = ab.SinceMs
+		if ab.ref.SinceMs <= 0 {
+			allHaveSince = false
+		} else if minSinceMs == 0 || ab.ref.SinceMs < minSinceMs {
+			minSinceMs = ab.ref.SinceMs
 		}
-		activeBindings = mergeBindings(activeBindings, anchorBinding{Scope: ab.Scope, Entity: ab.Entity})
+		activeBindings = mergeBindings(activeBindings, anchorBinding{Scope: ab.ref.Scope, Entity: ab.ref.Entity, External: ab.external})
 	}
 	if maxExpMs <= nowMs {
 		return
@@ -923,12 +961,12 @@ func (s *Store) preserveAnchorLocked(fk, host, tenant, deviceDigest, deviceID st
 	anchorExp := time.UnixMilli(maxExpMs)
 
 	// If an existing anchor still has at least one active binding, keep its content immutable,
-	// merge any new active bindings, and sync its storage expiry to the active ban lifetime.
+	// prune stale bindings, record all currently active bindings, and sync storage expiry.
 	if existing, ok := s.fpAnchors[fk]; ok {
 		stillLive := false
 		for _, b := range existing.bindings {
 			for _, ab := range activeBans {
-				if b.Scope == ab.Scope && b.Entity == ab.Entity {
+				if b.Scope == ab.ref.Scope && b.Entity == ab.ref.Entity {
 					stillLive = true
 					break
 				}
@@ -938,7 +976,7 @@ func (s *Store) preserveAnchorLocked(fk, host, tenant, deviceDigest, deviceID st
 			}
 		}
 		if stillLive {
-			existing.bindings = mergeBindings(existing.bindings, activeBindings...)
+			existing.bindings = activeBindings
 			if anchorExp.After(existing.expiresAt) {
 				existing.expiresAt = anchorExp
 			}
@@ -947,10 +985,10 @@ func (s *Store) preserveAnchorLocked(fk, host, tenant, deviceDigest, deviceID st
 		}
 	}
 
-	// Only a baseline whose recorded write timestamp strictly predates the active ban can become
-	// a feature anchor; empty, pre-upgrade (missing timestamp), or post-ban baselines record an
-	// empty marker instead.
-	if hasPrev && len(prev.features) > 0 && !prev.updatedAt.IsZero() && (minSinceMs == 0 || prev.updatedAt.UnixMilli() < minSinceMs) {
+	// Only a baseline whose recorded write timestamp strictly predates all active bans (with
+	// known SinceMs > 0) can become a feature anchor; empty, undated, or post-ban baselines
+	// record an empty marker instead.
+	if hasPrev && len(prev.features) > 0 && !prev.updatedAt.IsZero() && allHaveSince && minSinceMs > 0 && prev.updatedAt.UnixMilli() < minSinceMs {
 		aid := cmp.Or(prev.deviceID, deviceID)
 		raw, err := json.Marshal(anchorPayload{
 			Bindings: activeBindings,
@@ -1051,7 +1089,7 @@ func (s *Store) storeFingerprint(ctx context.Context, host, tenant, owner, devic
 		lastNetAt = time.Time{}
 	}
 	if preserveAnchor {
-		s.preserveAnchorLocked(fk, host, tenant, deviceDigest, deviceID, prev, hasPrev, external, now)
+		s.preserveAnchorLocked(fk, host, tenant, owner, deviceDigest, deviceID, prev, hasPrev, external, now)
 	}
 
 	var firstAt, updatedAt time.Time

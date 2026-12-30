@@ -924,4 +924,66 @@ func TestBusyEgressLargeOfficeAndContinuousIntervalsAndYoungFlagged(t *testing.T
 	})
 }
 
+func TestBannedViewsSisterSiteDriftPreservesSiteAnchor(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	st := memory.New()
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret:         "hardening-secret",
+		Store:          st,
+		BannedViews:    true,
+		TenantResolver: func(_ *http.Request) string { return "t1" },
+		CookieDomains:  []string{".example.com"},
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqOn := func(host string, c *http.Cookie) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "https://"+host+"/", nil)
+		r.Host = host
+		r.RemoteAddr = "198.51.100.44:50000"
+		if c != nil {
+			r.AddCookie(c)
+		}
+		return r
+	}
+
+	f0 := distinctFeatures("sister-site-f0")
+	f1 := distinctFeatures("sister-site-f1")
+
+	rec := httptest.NewRecorder()
+	_, claimsA, _, _, err := eng.ProcessFingerReport(rec, reqOn("a.example.com", nil), "", f0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookieA := deviceCookie(rec)
+
+	// Site-scoped ban on a.example.com (TenantScopeBan=false by default).
+	now = now.Add(time.Minute)
+	if _, err := eng.BanIdentifiers(ctx, opentivec.Ban{Host: "a.example.com", Tenant: "t1"}, []opentivec.Identifier{deviceRef(claimsA.DeviceID)}, false, false, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attacker drifts on unbanned sister site b.example.com sharing tenant t1's baseline.
+	now = now.Add(time.Minute)
+	if _, _, _, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), reqOn("b.example.com", cookieA), "", f1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clearing cookies and returning to a.example.com with f0 must still recover via anchor.
+	now = now.Add(time.Minute)
+	_, gotA, srcA, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), reqOn("a.example.com", nil), "", f0)
+	if err != nil || srcA != opentivec.SourceRecover || gotA.DeviceID != claimsA.DeviceID {
+		t.Fatalf("sister-site drift bypassed site-a anchor: src=%q dev=%q err=%v, want recover %q", srcA, gotA.DeviceID, err, claimsA.DeviceID)
+	}
+
+	// b.example.com has no ban of its own, so f0 must not cross-recover there.
+	_, gotB, srcB, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), reqOn("b.example.com", nil), "", f0)
+	if err != nil || srcB != opentivec.SourceFresh || gotB.DeviceID == claimsA.DeviceID {
+		t.Fatalf("site-a anchor cross-fired on unbanned sister site b: src=%q dev=%q err=%v", srcB, gotB.DeviceID, err)
+	}
+}
+
 var _ fingerprint.Features

@@ -579,3 +579,287 @@ func TestRedisAnchorSingleSiteLiftRenewalTakeoverLegacyAndExternal(t *testing.T)
 		}
 	})
 }
+
+func TestRedisAnchorRound3Hardening(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	siteA := "a.example.com"
+	siteB := "b.example.com"
+	net := "198.51.100.0/24"
+
+	t.Run("P2-1 desynced dev:fp from legacy writer never becomes anchor", func(t *testing.T) {
+		for _, clusterTags := range []bool{false, true} {
+			name := "plain"
+			if clusterTags {
+				name = "cluster_tags"
+			}
+			t.Run(name, func(t *testing.T) {
+				s, _ := newTestStore(t, redis.WithClusterHashTags(clusterTags))
+				f0 := makeFeatures("r3-desync-f0")
+				f1 := makeFeatures("r3-desync-f1")
+				f2 := makeFeatures("r3-desync-f2")
+				devID := "5555555555555555555555555555555555555555555555555555555555555555"
+
+				// New writer records F0 + dev:fpm(T0|T0|hash(F0)).
+				if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteA, "", "d-desync", devID, "t", f0, net, nil, true, now); err != nil {
+					t.Fatal(err)
+				}
+				// Ban happens at T1.
+				if _, err := s.PutBan(ctx, opentivec.Ban{Host: siteA}, []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: "d-desync", TTLMs: time.Hour.Milliseconds()}}, now.Add(time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				// Old binary / BannedViews=false instance overwrites dev:fp with post-ban F1 without touching dev:fpm.
+				if _, _, err := s.StoreFingerprintWithStatus(ctx, opentivec.Owner(siteA, ""), "d-desync", devID, "t", f1, net, nil, now.Add(2*time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				// New writer later receives F2: digest mismatch must force tombstone, NOT anchor F1!
+				if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteA, "", "d-desync", devID, "t", f2, net, nil, true, now.Add(3*time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				resF1, err := s.RecoverFingerprintViews(ctx, siteA, "", f1, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(4*time.Minute))
+				if err != nil || resF1.Status != opentivec.RecoveryNone {
+					t.Fatalf("post-ban legacy-written F1 became anchor: res=%+v err=%v", resF1, err)
+				}
+			})
+		}
+	})
+
+	t.Run("P2-2 sister-site drift on shared tenant preserves site-a anchor", func(t *testing.T) {
+		s, _ := newTestStore(t, redis.WithClusterHashTags(true))
+		f0 := makeFeatures("r3-sister-f0")
+		f1 := makeFeatures("r3-sister-f1")
+		devID := "6666666666666666666666666666666666666666666666666666666666666666"
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteA, "t1", "d-sis", devID, "t", f0, net, nil, true, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: siteA, Tenant: "t1"}, []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: "d-sis", TTLMs: time.Hour.Milliseconds()}}, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		// Drift on unbanned sister site b.example.com under shared tenant t1.
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteB, "t1", "d-sis", devID, "t", f1, net, nil, true, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		resA, err := s.RecoverFingerprintViews(ctx, siteA, "t1", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(3*time.Minute))
+		if err != nil || resA.Status != opentivec.RecoveryMatched || resA.Match.ID != devID || resA.Match.View != opentivec.RecoverViewAnchor {
+			t.Fatalf("site-a anchor lost after sister-site drift: res=%+v err=%v", resA, err)
+		}
+		resB, err := s.RecoverFingerprintViews(ctx, siteB, "t1", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(3*time.Minute))
+		if err != nil || resB.Status != opentivec.RecoveryNone {
+			t.Fatalf("unbanned sister site b cross-matched site-a anchor: res=%+v err=%v", resB, err)
+		}
+	})
+
+	t.Run("P2-3 PutBan with 10 unanchored devices uses 1 pipelined anchor-owner lookup", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		hook := &cmdCountHook{}
+		client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = client.Close() })
+		client.AddHook(hook)
+		s := redis.New(client)
+
+		var anchorPipes atomic.Int64
+		var anchorGets atomic.Int64
+		client.AddHook(&anchorOpHook{
+			onPipeline: func(cmds []goredis.Cmder) {
+				if len(cmds) > 0 && strings.EqualFold(cmds[0].Name(), "smembers") {
+					anchorPipes.Add(1)
+				}
+			},
+			onCmd: func(cmd goredis.Cmder) {
+				if strings.EqualFold(cmd.Name(), "hget") {
+					for _, arg := range cmd.Args() {
+						if str, ok := arg.(string); ok && strings.Contains(str, "dev:fpv:") {
+							anchorGets.Add(1)
+						}
+					}
+				}
+			},
+		})
+
+		ids := make([]opentivec.Identifier, 10)
+		for i := range ids {
+			ids[i] = opentivec.Identifier{Kind: opentivec.KindDevice, Digest: fmt.Sprintf("d-batch-%02d", i), TTLMs: time.Hour.Milliseconds()}
+		}
+		hook.cmds.Store(0)
+		hook.rtts.Store(0)
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: siteA}, ids, now); err != nil {
+			t.Fatal(err)
+		}
+		if got := anchorPipes.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 pipelined SMEMBERS for 10 devices, got %d", got)
+		}
+		if got := anchorGets.Load(); got != 0 {
+			t.Fatalf("expected 0 dev:fpv HGETs when no anchors exist, got %d", got)
+		}
+	})
+
+	t.Run("P3-1 single-site lift plus new site ban does not overwrite shared tenant anchor", func(t *testing.T) {
+		s, mr := newTestStore(t, redis.WithClusterHashTags(true))
+		f0 := makeFeatures("r3-p31-f0")
+		f1 := makeFeatures("r3-p31-f1")
+		f2 := makeFeatures("r3-p31-f2")
+		devID := "7777777777777777777777777777777777777777777777777777777777777777"
+
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteA, "t1", "d-p31", devID, "t", f0, net, nil, true, now); err != nil {
+			t.Fatal(err)
+		}
+		entTenant, err := s.PutBan(ctx, opentivec.Ban{Host: siteA, Tenant: "t1", TenantScope: true}, []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: "d-p31", TTLMs: 2 * time.Hour.Milliseconds()}}, now.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Initial drift captures F0 in shared tenant anchor.
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteB, "t1", "d-p31", devID, "t", f1, net, nil, true, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		// Single-site lift on siteA via ban:lifted:{siteA}:{entTenant}.
+		if err := mr.Set(s.LiftedKey(siteA, entTenant), "1"); err != nil {
+			t.Fatal(err)
+		}
+		// siteA adds its own site ban and device drifts to F2 on siteA.
+		entSiteA, err := s.PutBan(ctx, opentivec.Ban{Host: siteA, Tenant: "t1"}, []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: "d-p31", TTLMs: time.Hour.Milliseconds()}}, now.Add(3*time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteA, "t1", "d-p31", devID, "t", f2, net, nil, true, now.Add(4*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+
+		// siteB (tenant ban still active) MUST still recover F0!
+		resB, err := s.RecoverFingerprintViews(ctx, siteB, "t1", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(5*time.Minute))
+		if err != nil || resB.Status != opentivec.RecoveryMatched || resB.Match.ID != devID || resB.Match.View != opentivec.RecoverViewAnchor {
+			t.Fatalf("siteB lost shared tenant anchor after siteA single-site lift+reban: res=%+v err=%v", resB, err)
+		}
+
+		// Once siteA also lifts entSiteA, siteA must see RecoveryNone while siteB keeps recovering F0.
+		if err := mr.Set(s.LiftedKey(siteA, entSiteA), "1"); err != nil {
+			t.Fatal(err)
+		}
+		resA, err := s.RecoverFingerprintViews(ctx, siteA, "t1", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(6*time.Minute))
+		if err != nil || resA.Status != opentivec.RecoveryNone {
+			t.Fatalf("siteA with both bans lifted still recovered anchor: res=%+v err=%v", resA, err)
+		}
+		resB2, err := s.RecoverFingerprintViews(ctx, siteB, "t1", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(6*time.Minute))
+		if err != nil || resB2.Status != opentivec.RecoveryMatched || resB2.Match.ID != devID {
+			t.Fatalf("siteB lost anchor after siteA lifted site ban: res=%+v err=%v", resB2, err)
+		}
+	})
+
+	t.Run("P3-2 shared-egress tenant anchor renews even when PutBan omits Tenant", func(t *testing.T) {
+		s, mr := newTestStore(t, redis.WithClusterHashTags(true))
+		f0 := makeFeatures("r3-shared-f0")
+		f1 := makeFeatures("r3-shared-f1")
+		devID := "8888888888888888888888888888888888888888888888888888888888888888"
+
+		// network == "" (shared egress) means dev:lastnets has no entry for this device.
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteA, "t1", "d-shr", devID, "t", f0, "", nil, true, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: siteA}, []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: "d-shr", TTLMs: time.Hour.Milliseconds()}}, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteA, "t1", "d-shr", devID, "t", f1, "", nil, true, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		// Renew ban WITHOUT Tenant field at +45m for 3h.
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: siteA}, []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: "d-shr", TTLMs: (3 * time.Hour).Milliseconds()}}, now.Add(45*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		mr.FastForward(75 * time.Minute) // past original 1h TTL
+		// Recover via account candidate list (shared egress has empty network).
+		res, err := s.RecoverFingerprintViews(ctx, siteA, "t1", f0, "", []string{"d-shr"}, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(75*time.Minute))
+		if err != nil || res.Status != opentivec.RecoveryMatched || res.Match.ID != devID || res.Match.View != opentivec.RecoverViewAnchor {
+			t.Fatalf("shared-egress anchor lost after tenant-omitted PutBan renewal: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("P3-3a external ban with zero SinceMs fails closed to tombstone", func(t *testing.T) {
+		extActive := false
+		checker := func(_ context.Context, _, _, dev string, _ time.Time) ([]opentivec.ActiveBanRef, error) {
+			if !extActive || dev != "d-ext0" {
+				return nil, nil
+			}
+			return []opentivec.ActiveBanRef{{
+				Scope:     "scored:a.example.com",
+				Entity:    "scored-zero-since",
+				SinceMs:   0,
+				ExpiresMs: now.Add(2 * time.Hour).UnixMilli(),
+			}}, nil
+		}
+		s, _ := newTestStore(t, redis.WithClusterHashTags(true), redis.WithExternalBanChecker(checker))
+		f0 := makeFeatures("r3-ext0-f0")
+		f1 := makeFeatures("r3-ext0-f1")
+		devID := "9999999999999999999999999999999999999999999999999999999999999999"
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteA, "", "d-ext0", devID, "t", f0, net, nil, true, now); err != nil {
+			t.Fatal(err)
+		}
+		extActive = true
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteA, "", "d-ext0", devID, "t", f1, net, nil, true, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.RecoverFingerprintViews(ctx, siteA, "", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(3*time.Minute))
+		if err != nil || res.Status != opentivec.RecoveryNone {
+			t.Fatalf("Redis external ban with SinceMs=0 must fail closed to tombstone: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("P3-4 200 sequential entity migrations prune bindings and keep anchor", func(t *testing.T) {
+		s, _ := newTestStore(t, redis.WithClusterHashTags(true))
+		f0 := makeFeatures("r3-mig-f0")
+		f1 := makeFeatures("r3-mig-f1")
+		devID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		cur := now
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteA, "", "d-mig", devID, "t", f0, net, nil, true, cur); err != nil {
+			t.Fatal(err)
+		}
+		dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-mig", TTLMs: time.Hour.Milliseconds()}
+		cur = cur.Add(time.Minute)
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: siteA}, []opentivec.Identifier{dev}, cur); err != nil {
+			t.Fatal(err)
+		}
+		cur = cur.Add(time.Minute)
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, siteA, "", "d-mig", devID, "t", f1, net, nil, true, cur); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 200 {
+			cur = cur.Add(time.Second)
+			subj := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: fmt.Sprintf("sub-%03d", i), TTLMs: (2 * time.Hour).Milliseconds()}
+			if _, err := s.PutBan(ctx, opentivec.Ban{Host: siteA}, []opentivec.Identifier{subj}, cur); err != nil {
+				t.Fatal(err)
+			}
+			cur = cur.Add(time.Second)
+			devExt := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d-mig", TTLMs: (2 * time.Hour).Milliseconds()}
+			if _, err := s.PutBan(ctx, opentivec.Ban{Host: siteA}, []opentivec.Identifier{subj, devExt}, cur); err != nil {
+				t.Fatal(err)
+			}
+		}
+		res, err := s.RecoverFingerprintViews(ctx, siteA, "", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, cur.Add(time.Minute))
+		if err != nil || res.Status != opentivec.RecoveryMatched || res.Match.ID != devID || res.Match.View != opentivec.RecoverViewAnchor {
+			t.Fatalf("after 200 Redis entity migrations: res=%+v err=%v", res, err)
+		}
+	})
+}
+
+type anchorOpHook struct {
+	onCmd      func(goredis.Cmder)
+	onPipeline func([]goredis.Cmder)
+}
+
+func (h *anchorOpHook) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+
+func (h *anchorOpHook) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		if h.onCmd != nil {
+			h.onCmd(cmd)
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *anchorOpHook) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		if h.onPipeline != nil {
+			h.onPipeline(cmds)
+		}
+		return next(ctx, cmds)
+	}
+}
