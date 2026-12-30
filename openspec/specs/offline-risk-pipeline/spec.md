@@ -42,7 +42,7 @@ The risk training pipeline SHALL deduplicate replayed events by idempotency key,
 #### Scenario: Ban and external feedback share one trigger decision
 
 - **WHEN** a triggerless `ban` and `feedback` events without features resolve to the same `decision`
-- **THEN** that trigger yields one sample. A ban, lift or feedback verdict outranks a challenge outcome. Otherwise the later sample wins if the labels differ, and the heavier one if they agree
+- **THEN** that trigger yields one sample. A ban, lift or feedback verdict outranks a challenge outcome. Otherwise the later verdict decides the label, where a false-positive lift counts from the time of the lift, and the heavier sample stays if the labels agree
 
 #### Scenario: Training succeeds but the holdout fails
 

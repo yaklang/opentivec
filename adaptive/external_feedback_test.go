@@ -385,6 +385,8 @@ func TestFeedbackSharesDecisionSampleWithBan(t *testing.T) {
 	fp := feedback("fp", 3*time.Minute, telemetry.FeedbackFalsePositive, "", 0)
 	fn := feedback("fn", 3*time.Minute, telemetry.FeedbackFalseNegative, "", 0)
 	passed := feedback("passed", 3*time.Minute, telemetry.FeedbackChallengeOutcome, "passed", 0)
+	lateBan, lateLift := ban, lift
+	lateBan.Time, lateLift.Time = at(4*time.Minute), at(4*time.Minute+30*time.Second)
 
 	for _, tc := range []struct {
 		name   string
@@ -402,6 +404,10 @@ func TestFeedbackSharesDecisionSampleWithBan(t *testing.T) {
 		{"ban overrides earlier challenge", []telemetry.Event{feedback("passed", 30*time.Second, telemetry.FeedbackChallengeOutcome, "passed", 0), ban}, train.RiskSampleBanTrigger, 1, 1},
 		{"false positive repeats lift", []telemetry.Event{ban, lift, fp}, train.RiskSampleFalsePositiveLift, 0, 2},
 		{"false negative overrides lift", []telemetry.Event{ban, lift, fn}, adaptive.RiskSampleExternalFalseNegative, 1, 2},
+		{"false negative before lift", []telemetry.Event{ban, fn, lateLift}, train.RiskSampleFalsePositiveLift, 0, 2},
+		{"earlier confirmation keeps time of ban", []telemetry.Event{feedback("fn", time.Minute, telemetry.FeedbackFalseNegative, "", 0), fp, lateBan}, adaptive.RiskSampleExternalFalseNegative, 1, 2},
+		{"earlier correction keeps time of lift", []telemetry.Event{ban, feedback("harm", 2*time.Minute, telemetry.FeedbackAPIHarm, "", 0), fn, lateLift}, adaptive.RiskSampleExternalAPIHarm, 0, 2.5},
+		{"false negative after late lift", []telemetry.Event{ban, lateLift, feedback("fn", 5*time.Minute, telemetry.FeedbackFalseNegative, "", 0)}, adaptive.RiskSampleExternalFalseNegative, 1, 2},
 		{"repeated false negative", []telemetry.Event{fn, feedback("fn2", 4*time.Minute, telemetry.FeedbackFalseNegative, "", 0)}, adaptive.RiskSampleExternalFalseNegative, 1, 2},
 		{"later verdict wins", []telemetry.Event{fn, feedback("fp", 4*time.Minute, telemetry.FeedbackFalsePositive, "", 0)}, adaptive.RiskSampleExternalFalsePositive, 0, 2},
 		{"verdict overrides later challenge", []telemetry.Event{fn, feedback("passed", 4*time.Minute, telemetry.FeedbackChallengeOutcome, "passed", 0)}, adaptive.RiskSampleExternalFalseNegative, 1, 2},
@@ -446,5 +452,26 @@ func TestLearnerCountsOneSamplePerDecision(t *testing.T) {
 	if rep.ExternalFeedbackPositives != 0 || rep.ExternalFeedbackNegatives != 1 ||
 		rep.TrainPositives+rep.ValPositives != 0 || rep.TrainNegatives+rep.ValNegatives != 1 {
 		t.Fatalf("expected only the later verdict, got %+v", rep)
+	}
+
+	// A ban after both verdicts makes the decision positive again.
+	l.Ingest(telemetry.Event{
+		ID: "ban", Kind: telemetry.KindBan, Time: riskEpoch.Add(3 * time.Minute), Owner: "app.example",
+		Ban: &telemetry.BanEvent{Scope: "app.example", EntityID: "e1", Identifiers: ids},
+	}, "")
+	rep = l.Step(riskEpoch.Add(20 * time.Minute)).Risk
+	if rep.ExternalFeedbackPositives != 1 || rep.ExternalFeedbackNegatives != 0 ||
+		rep.TrainPositives+rep.ValPositives != 1 || rep.TrainNegatives+rep.ValNegatives != 0 {
+		t.Fatalf("expected the ban to settle the label, got %+v", rep)
+	}
+
+	// So does a false positive lift the other way.
+	l.Ingest(telemetry.Event{
+		ID: "lift", Kind: telemetry.KindLift, Time: riskEpoch.Add(4 * time.Minute), Owner: "app.example",
+		Lift: &telemetry.LiftEvent{Scope: "app.example", EntityID: "e1", FalsePositive: true},
+	}, "")
+	rep = l.Step(riskEpoch.Add(30 * time.Minute)).Risk
+	if rep.ExternalFeedbackPositives != 0 || rep.TrainPositives+rep.ValPositives != 0 || rep.TrainNegatives+rep.ValNegatives != 1 {
+		t.Fatalf("expected the lift to settle the label, got %+v", rep)
 	}
 }
