@@ -250,6 +250,7 @@ type rollingWindow struct {
 	liftLosses            scopedLossTable
 	scopedTriggerLosses   scopedLossTable
 	scopedCandidateLosses scopedLossTable
+	sharedCandidateKeys   int
 
 	// Pure strong-ID co-occurrence graph edges (never emitted as synthetic DecisionEvents).
 	entityLinks *identityLinkTable
@@ -396,14 +397,25 @@ func (w *rollingWindow) lossRetentionHorizon() time.Duration {
 	return max(w.quarantineRetention, w.riskMaturity+w.trainWindow)
 }
 
+func (w *rollingWindow) compactLosses(cutoff time.Time) {
+	w.banLosses.compactBefore(cutoff)
+	w.liftLosses.compactBefore(cutoff)
+	w.scopedTriggerLosses.compactBefore(cutoff)
+	w.scopedCandidateLosses.compactBefore(cutoff)
+	w.sharedCandidateKeys = 0
+	for owner := range w.scopedCandidateLosses {
+		w.sharedCandidateKeys += max(0, w.scopedCandidateLosses.exactKeys(owner)-reservedCandidateKeys)
+	}
+}
+
 // This aggregate is for diagnostics only. Training always receives the
 // individual scoped tables, so it never projects one owner's loss onto another.
 func (w *rollingWindow) allOverflowLosses(now time.Time) []telemetry.TimeRange {
+	if !now.IsZero() {
+		w.compactLosses(now.Add(-w.lossRetentionHorizon()))
+	}
 	var merged lossTracker
 	for _, table := range []*scopedLossTable{&w.banLosses, &w.liftLosses, &w.scopedTriggerLosses, &w.scopedCandidateLosses} {
-		if !now.IsZero() {
-			table.compactBefore(now.Add(-w.lossRetentionHorizon()))
-		}
 		for _, spans := range table.export() {
 			merged.recordAll(spans)
 		}
@@ -451,7 +463,9 @@ func (w *rollingWindow) recordCandidateLoss(ev telemetry.Event) {
 		if r.Kind == "" || r.Digest == "" {
 			continue
 		}
-		w.scopedCandidateLosses.record(ev.Owner+"\x00"+r.Kind+"\x00"+r.Digest, span)
+		if tr := w.candidateTracker(ev.Owner+"\x00"+r.Kind+"\x00"+r.Digest, ev.Time); tr != nil {
+			tr.record(span)
+		}
 	}
 }
 
@@ -1108,11 +1122,7 @@ func (w *rollingWindow) compact(now time.Time) {
 	w.decisionReservoir.compactBefore(decCutoff, func(k string, dev telemetry.Event) {
 		w.releaseRawDecision(k, dev, trigCutoff)
 	})
-	lossCutoff := now.Add(-w.lossRetentionHorizon())
-	w.banLosses.compactBefore(lossCutoff)
-	w.liftLosses.compactBefore(lossCutoff)
-	w.scopedTriggerLosses.compactBefore(lossCutoff)
-	w.scopedCandidateLosses.compactBefore(lossCutoff)
+	w.compactLosses(now.Add(-w.lossRetentionHorizon()))
 	w.entityLinks.compact(now)
 
 	stateHorizon := max(w.feedbackWindow, w.probationTTL)
@@ -1283,7 +1293,7 @@ func (w *rollingWindow) restore(snap WindowSnapshot) {
 	w.banLosses.restore(snap.BanLosses)
 	w.liftLosses.restore(snap.LiftLosses)
 	w.scopedTriggerLosses.restore(snap.ScopedTriggerLosses)
-	w.scopedCandidateLosses.restore(snap.ScopedCandidateLosses)
+	w.restoreCandidateLosses(snap.ScopedCandidateLosses)
 	w.entityLinks = newIdentityLinkTable(max(256, w.maxDecisionEvents), w.quarantineRetention)
 	w.entityLinks.restoreLosses(snap.LinkLosses)
 	w.knownRecovered = make(map[string]time.Time)
