@@ -121,6 +121,9 @@ type RecoverEvent struct {
 	Candidate    fingerprint.Features `json:"candidate"`
 	Current      fingerprint.Features `json:"current"`
 	Account      bool                 `json:"account,omitempty"`
+	// View identifies which stored fingerprint snapshot matched ("" for live baseline, "anchor"
+	// for a preserved pre-ban anchor) so offline training can exclude historical views.
+	View string `json:"view,omitempty"`
 }
 
 // TwinSplitEvent records that a previously issued credential (OldDeviceDigest, OldTokenDigest)

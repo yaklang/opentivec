@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
@@ -32,12 +33,18 @@ const (
 	maxProbationsPerDevice = 16
 	minEgressTracked       = 64
 	maxChurnEvents         = 64
+	maxAnchorBytes         = 8192
+	maxEgressIntervals     = 64
 )
 
 var (
-	_ opentivec.Store           = (*Store)(nil)
-	_ opentivec.DeviceRiskStore = (*Store)(nil)
-	_ opentivec.MachineStore    = (*Store)(nil)
+	_ opentivec.Store                     = (*Store)(nil)
+	_ opentivec.ProbationFingerprintStore = (*Store)(nil)
+	_ opentivec.BannedRecoveryStore       = (*Store)(nil)
+	_ opentivec.FingerprintViewStore      = (*Store)(nil)
+	_ opentivec.EgressActivityStore       = (*Store)(nil)
+	_ opentivec.DeviceRiskStore           = (*Store)(nil)
+	_ opentivec.MachineStore              = (*Store)(nil)
 )
 
 type pointerEntry struct {
@@ -80,6 +87,32 @@ type fpEntry struct {
 	expiresAt time.Time
 }
 
+type fpAnchorEntry struct {
+	scope     string
+	entity    string
+	deviceID  string
+	features  fingerprint.Features
+	empty     bool
+	at        time.Time
+	expiresAt time.Time
+}
+
+type anchorPayload struct {
+	Scope     string               `json:"scope"`
+	Entity    string               `json:"entity"`
+	ID        string               `json:"id,omitempty"`
+	AtMs      int64                `json:"at_ms"`
+	ExpiresMs int64                `json:"exp_ms"`
+	Empty     bool                 `json:"empty,omitempty"`
+	Features  fingerprint.Features `json:"features,omitempty"`
+}
+
+type activeBanRef struct {
+	scope     string
+	entity    string
+	expiresAt time.Time
+}
+
 type netSet struct {
 	devices   map[string]int64
 	expiresAt time.Time
@@ -107,6 +140,11 @@ type egressSet struct {
 	expiresAt time.Time
 }
 
+type egressBucketSet struct {
+	buckets   map[string]map[int64]int64 // deviceDigest -> bucketID -> latest obsMs
+	expiresAt time.Time
+}
+
 // Store is an in-memory opentivec.Store suitable for single-instance deployments and tests.
 type Store struct {
 	mu              sync.RWMutex
@@ -119,6 +157,7 @@ type Store struct {
 	graceKeys       map[string]time.Time
 	edges           map[string]*edgeSet
 	fingerprints    map[string]fpEntry
+	fpAnchors       map[string]fpAnchorEntry
 	networks        map[string]*netSet
 	flaggedNetworks map[string]*netSet
 	banSites        map[string]map[string]struct{}                  // sites that may ban the device, by digest
@@ -128,6 +167,8 @@ type Store struct {
 	signals         map[string]map[string]time.Time
 	recoveries      map[string]*probationTable
 	egressDevs      map[string]*egressSet
+	egressAct       map[string]*egressSet
+	egressBkt       map[string]*egressBucketSet
 	egressBusy      map[string]time.Time
 	nextSweep       time.Time
 }
@@ -144,6 +185,7 @@ func New() *Store {
 		graceKeys:       make(map[string]time.Time),
 		edges:           make(map[string]*edgeSet),
 		fingerprints:    make(map[string]fpEntry),
+		fpAnchors:       make(map[string]fpAnchorEntry),
 		networks:        make(map[string]*netSet),
 		flaggedNetworks: make(map[string]*netSet),
 		banSites:        make(map[string]map[string]struct{}),
@@ -153,6 +195,8 @@ func New() *Store {
 		signals:         make(map[string]map[string]time.Time),
 		recoveries:      make(map[string]*probationTable),
 		egressDevs:      make(map[string]*egressSet),
+		egressAct:       make(map[string]*egressSet),
+		egressBkt:       make(map[string]*egressBucketSet),
 		egressBusy:      make(map[string]time.Time),
 	}
 }
@@ -696,6 +740,103 @@ func (s *Store) StoreFingerprint(ctx context.Context, owner, deviceDigest, devic
 // StoreFingerprintWithStatus saves a device's feature map and reports both the 24h churn count
 // and whether tokenDigest is currently isolated under active recovery probation.
 func (s *Store) StoreFingerprintWithStatus(_ context.Context, owner, deviceDigest, deviceID, tokenDigest string, features fingerprint.Features, network string, matcher fingerprint.Matcher, now time.Time) (int, bool, error) {
+	return s.storeFingerprint("", "", owner, deviceDigest, deviceID, tokenDigest, features, network, matcher, false, now)
+}
+
+// StoreFingerprintWithAnchor implements opentivec.FingerprintViewStore.
+func (s *Store) StoreFingerprintWithAnchor(_ context.Context, host, tenant, deviceDigest, deviceID, tokenDigest string, features fingerprint.Features, network string, matcher fingerprint.Matcher, preserveAnchor bool, now time.Time) (int, bool, error) {
+	return s.storeFingerprint(host, tenant, opentivec.Owner(host, tenant), deviceDigest, deviceID, tokenDigest, features, network, matcher, preserveAnchor, now)
+}
+
+func banScopes(host, tenant string) []string {
+	var scopes []string
+	if host != "" {
+		scopes = append(scopes, opentivec.Owner(host, ""))
+	}
+	if tenant != "" {
+		scopes = append(scopes, opentivec.TenantScope(tenant))
+	}
+	return scopes
+}
+
+func (s *Store) activeDeviceBansLocked(scopes []string, deviceDigest string, now time.Time) []activeBanRef {
+	if len(scopes) == 0 || deviceDigest == "" {
+		return nil
+	}
+	id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: deviceDigest}
+	var out []activeBanRef
+	for _, scope := range scopes {
+		ent, left := s.activeBanLocked(scope, id, now)
+		if ent == nil || left <= 0 {
+			continue
+		}
+		out = append(out, activeBanRef{
+			scope:     scope,
+			entity:    ent.ID,
+			expiresAt: now.Add(left),
+		})
+	}
+	return out
+}
+
+func (s *Store) preserveAnchorLocked(fk, host, tenant, deviceDigest, deviceID string, prev fpEntry, hasPrev bool, now time.Time) {
+	activeBans := s.activeDeviceBansLocked(banScopes(host, tenant), deviceDigest, now)
+	if len(activeBans) == 0 {
+		return
+	}
+	if existing, ok := s.fpAnchors[fk]; ok && now.Before(existing.expiresAt) {
+		for _, ab := range activeBans {
+			if ab.scope == existing.scope && ab.entity == existing.entity {
+				return
+			}
+		}
+	}
+	target := activeBans[0]
+	for _, ab := range activeBans[1:] {
+		if ab.expiresAt.After(target.expiresAt) {
+			target = ab
+		}
+	}
+	anchorExp := now.Add(fingerprintTTL)
+	if target.expiresAt.Before(anchorExp) {
+		anchorExp = target.expiresAt
+	}
+	if !anchorExp.After(now) {
+		return
+	}
+	if hasPrev && len(prev.features) > 0 {
+		aid := cmp.Or(prev.deviceID, deviceID)
+		raw, err := json.Marshal(anchorPayload{
+			Scope:     target.scope,
+			Entity:    target.entity,
+			ID:        aid,
+			AtMs:      now.UnixMilli(),
+			ExpiresMs: anchorExp.UnixMilli(),
+			Features:  prev.features,
+		})
+		if err != nil || len(raw) > maxAnchorBytes {
+			return
+		}
+		s.fpAnchors[fk] = fpAnchorEntry{
+			scope:     target.scope,
+			entity:    target.entity,
+			deviceID:  aid,
+			features:  maps.Clone(prev.features),
+			at:        now,
+			expiresAt: anchorExp,
+		}
+		return
+	}
+	s.fpAnchors[fk] = fpAnchorEntry{
+		scope:     target.scope,
+		entity:    target.entity,
+		empty:     true,
+		at:        now,
+		expiresAt: anchorExp,
+	}
+}
+
+func (s *Store) storeFingerprint(host, tenant, owner, deviceDigest, deviceID, tokenDigest string, features fingerprint.Features, network string, matcher fingerprint.Matcher, preserveAnchor bool, now time.Time) (int, bool, error) {
 	if deviceDigest == "" || len(features) == 0 {
 		return 0, false, nil
 	}
@@ -741,7 +882,9 @@ func (s *Store) StoreFingerprintWithStatus(_ context.Context, owner, deviceDiges
 	lastNet := network
 	lastNetAt := now
 	expiresAt := now.Add(fingerprintTTL)
-	if prev, ok := s.fingerprints[fk]; ok && now.Before(prev.expiresAt) {
+	prev, ok := s.fingerprints[fk]
+	hasPrev := ok && now.Before(prev.expiresAt)
+	if hasPrev {
 		if matcher.Churned(prev.features, features) {
 			churn = s.addChurnLocked(churnKey(owner, deviceDigest), now)
 		}
@@ -755,6 +898,9 @@ func (s *Store) StoreFingerprintWithStatus(_ context.Context, owner, deviceDiges
 	}
 	if lastNet == "" {
 		lastNetAt = time.Time{}
+	}
+	if preserveAnchor {
+		s.preserveAnchorLocked(fk, host, tenant, deviceDigest, deviceID, prev, hasPrev, now)
 	}
 
 	s.fingerprints[fk] = fpEntry{
@@ -896,7 +1042,7 @@ func recentNetwork(m map[string]*netSet, owner, network string, now time.Time) [
 func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (opentivec.RecoverMatch, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	matches, _ := s.matchFingerprintsLocked(owner, features, network, accountDevices, matcher, now)
+	matches, _, _ := s.matchFingerprintsLocked(owner, nil, features, network, accountDevices, matcher, false, now)
 	if len(matches) != 1 {
 		return opentivec.RecoverMatch{}, nil
 	}
@@ -904,40 +1050,111 @@ func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fin
 }
 
 // RecoverBannedFingerprint implements opentivec.BannedRecoveryStore.
-func (s *Store) RecoverBannedFingerprint(_ context.Context, host, tenant string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (opentivec.RecoverMatch, error) {
+func (s *Store) RecoverBannedFingerprint(ctx context.Context, host, tenant string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (opentivec.RecoverMatch, error) {
+	res, err := s.RecoverFingerprintViews(ctx, host, tenant, features, network, accountDevices, matcher, opentivec.RecoveryOptions{PreferBanned: true}, now)
+	if err != nil {
+		return opentivec.RecoverMatch{}, err
+	}
+	return res.Match, nil
+}
+
+// RecoverFingerprintViews implements opentivec.FingerprintViewStore.
+func (s *Store) RecoverFingerprintViews(_ context.Context, host, tenant string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, opts opentivec.RecoveryOptions, now time.Time) (opentivec.RecoveryResult, error) {
+	if len(features) == 0 {
+		return opentivec.RecoveryResult{Status: opentivec.RecoveryNone}, nil
+	}
+	owner := opentivec.Owner(host, tenant)
+	scopes := banScopes(host, tenant)
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	matches, seenAt := s.matchFingerprintsLocked(opentivec.Owner(host, tenant), features, network, accountDevices, matcher, now)
-	if len(matches) == 1 {
-		return matches[0], nil
-	}
-	scopes := []string{opentivec.Owner(host, "")}
-	if tenant != "" {
-		scopes = append(scopes, opentivec.TenantScope(tenant))
-	}
-	var best opentivec.RecoverMatch
-	for _, m := range matches {
-		if m.Account {
-			return opentivec.RecoverMatch{}, nil
+
+	matches, seenAt, truncated := s.matchFingerprintsLocked(owner, scopes, features, network, accountDevices, matcher, opts.IncludeBannedAnchors, now)
+	if len(matches) == 0 {
+		status := opentivec.RecoveryNone
+		if truncated {
+			status = opentivec.RecoveryTruncated
 		}
+		return opentivec.RecoveryResult{Status: status, Truncated: truncated}, nil
+	}
+
+	banned := make(map[string]bool, len(matches))
+	flaggedCount := 0
+	for _, m := range matches {
 		id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: m.Device}
-		banned := slices.ContainsFunc(scopes, func(scope string) bool {
+		isBanned := m.View == opentivec.RecoverViewAnchor || slices.ContainsFunc(scopes, func(scope string) bool {
 			ent, _ := s.activeBanLocked(scope, id, now)
 			return ent != nil
 		})
-		if banned && (best.ID == "" || seenAt[m.Device] > seenAt[best.Device] ||
-			(seenAt[m.Device] == seenAt[best.Device] && m.Device < best.Device)) {
-			best = m
+		if isBanned {
+			banned[m.Device] = true
+			flaggedCount++
+			continue
+		}
+		if entry, ok := s.history[histKey(owner, id)]; ok && now.Before(entry.expiresAt) && entry.count > 0 {
+			flaggedCount++
 		}
 	}
-	return best, nil
+
+	if len(matches) == 1 {
+		return opentivec.RecoveryResult{
+			Match:             matches[0],
+			Status:            opentivec.RecoveryMatched,
+			MatchedCandidates: 1,
+			FlaggedCandidates: flaggedCount,
+			Truncated:         truncated,
+		}, nil
+	}
+
+	if opts.PreferBanned && !slices.ContainsFunc(matches, func(m opentivec.RecoverMatch) bool { return m.Account }) {
+		var best opentivec.RecoverMatch
+		for _, m := range matches {
+			if banned[m.Device] && (best.ID == "" || seenAt[m.Device] > seenAt[best.Device] ||
+				(seenAt[m.Device] == seenAt[best.Device] && m.Device < best.Device)) {
+				best = m
+			}
+		}
+		if best.ID != "" {
+			return opentivec.RecoveryResult{
+				Match:             best,
+				Status:            opentivec.RecoveryMatched,
+				MatchedCandidates: len(matches),
+				FlaggedCandidates: flaggedCount,
+				Truncated:         truncated,
+			}, nil
+		}
+	}
+
+	return opentivec.RecoveryResult{
+		Status:            opentivec.RecoveryAmbiguous,
+		MatchedCandidates: len(matches),
+		FlaggedCandidates: flaggedCount,
+		Truncated:         truncated,
+	}, nil
+}
+
+func (s *Store) anchorActiveLocked(a fpAnchorEntry, scopes []string, deviceDigest string, now time.Time) bool {
+	if a.empty || len(a.features) == 0 || a.deviceID == "" || a.scope == "" || a.entity == "" {
+		return false
+	}
+	if !now.Before(a.expiresAt) || !slices.Contains(scopes, a.scope) {
+		return false
+	}
+	id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: deviceDigest}
+	ptr, ok := s.pointers[ptrKey(a.scope, id)]
+	if !ok || !now.Before(ptr.expiresAt) || ptr.entityID != a.entity {
+		return false
+	}
+	ent, ok := s.entities[a.entity]
+	return ok && now.Before(ent.ExpiresAt)
 }
 
 // matchFingerprintsLocked returns the devices among accountDevices and the recent ones on network
-// whose baseline matches features, and when each device was last seen on network.
-func (s *Store) matchFingerprintsLocked(owner string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) ([]opentivec.RecoverMatch, map[string]int64) {
+// whose baseline (or live active-ban anchor when includeAnchors is true) matches features,
+// when each device was last seen on network, and whether a network index hit maxPerNetwork.
+func (s *Store) matchFingerprintsLocked(owner string, scopes []string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, includeAnchors bool, now time.Time) ([]opentivec.RecoverMatch, map[string]int64, bool) {
 	if len(features) == 0 {
-		return nil, nil
+		return nil, nil, false
 	}
 	if matcher == nil {
 		matcher = fingerprint.DefaultBrowserProfile()
@@ -945,15 +1162,24 @@ func (s *Store) matchFingerprintsLocked(owner string, features fingerprint.Featu
 
 	candidates := append([]string(nil), accountDevices...)
 	seenAt := make(map[string]int64)
+	truncated := false
 	if network != "" {
 		// Lifts and expired bans leave their entries behind.
-		for _, item := range recentNetwork(s.flaggedNetworks, owner, network, now) {
+		flaggedRecent := recentNetwork(s.flaggedNetworks, owner, network, now)
+		if len(flaggedRecent) >= maxPerNetwork {
+			truncated = true
+		}
+		for _, item := range flaggedRecent {
 			if s.deviceFlaggedLocked(owner, item.device, now) {
 				candidates = append(candidates, item.device)
 				seenAt[item.device] = item.ts
 			}
 		}
-		for _, item := range recentNetwork(s.networks, owner, network, now) {
+		netRecent := recentNetwork(s.networks, owner, network, now)
+		if len(netRecent) >= maxPerNetwork {
+			truncated = true
+		}
+		for _, item := range netRecent {
 			candidates = append(candidates, item.device)
 			seenAt[item.device] = max(seenAt[item.device], item.ts)
 		}
@@ -971,22 +1197,45 @@ func (s *Store) matchFingerprintsLocked(owner string, features fingerprint.Featu
 
 	var matches []opentivec.RecoverMatch
 	for _, dev := range unique {
-		entry, ok := s.fingerprints[fpKey(owner, dev)]
-		if !ok || !now.Before(entry.expiresAt) {
+		fk := fpKey(owner, dev)
+		entry, ok := s.fingerprints[fk]
+		hasBase := ok && now.Before(entry.expiresAt)
+		if hasBase && entry.deviceID != "" && matcher.Same(entry.features, features) {
+			known := func(m opentivec.RecoverMatch) bool { return m.ID == entry.deviceID }
+			if !slices.ContainsFunc(matches, known) {
+				matches = append(matches, opentivec.RecoverMatch{
+					ID:        entry.deviceID,
+					Device:    dev,
+					Account:   slices.Contains(accountDevices, dev),
+					Candidate: maps.Clone(entry.features),
+					View:      opentivec.RecoverViewBaseline,
+				})
+			}
 			continue
 		}
-		known := func(m opentivec.RecoverMatch) bool { return m.ID == entry.deviceID }
-		if entry.deviceID == "" || slices.ContainsFunc(matches, known) || !matcher.Same(entry.features, features) {
+		if !includeAnchors {
+			continue
+		}
+		a, ok := s.fpAnchors[fk]
+		if !ok || !s.anchorActiveLocked(a, scopes, dev, now) {
+			continue
+		}
+		if hasBase && entry.deviceID != "" && entry.deviceID != a.deviceID {
+			continue
+		}
+		known := func(m opentivec.RecoverMatch) bool { return m.ID == a.deviceID }
+		if slices.ContainsFunc(matches, known) || !matcher.Same(a.features, features) {
 			continue
 		}
 		matches = append(matches, opentivec.RecoverMatch{
-			ID:        entry.deviceID,
+			ID:        a.deviceID,
 			Device:    dev,
 			Account:   slices.Contains(accountDevices, dev),
-			Candidate: maps.Clone(entry.features),
+			Candidate: maps.Clone(a.features),
+			View:      opentivec.RecoverViewAnchor,
 		})
 	}
-	return matches, seenAt
+	return matches, seenAt, truncated
 }
 
 // sweepLocked drops all expired state at most once per sweepInterval so visitors that never
@@ -1017,6 +1266,7 @@ func (s *Store) sweepLocked(now time.Time) {
 	maps.DeleteFunc(s.graceKeys, func(_ string, exp time.Time) bool { return !now.Before(exp) })
 	maps.DeleteFunc(s.edges, func(_ string, es *edgeSet) bool { return !now.Before(es.expiresAt) })
 	maps.DeleteFunc(s.fingerprints, func(_ string, fp fpEntry) bool { return !now.Before(fp.expiresAt) })
+	maps.DeleteFunc(s.fpAnchors, func(_ string, a fpAnchorEntry) bool { return !now.Before(a.expiresAt) })
 	maps.DeleteFunc(s.deviceOwners, func(digest string, owners map[string]struct{}) bool {
 		maps.DeleteFunc(owners, func(owner string, _ struct{}) bool {
 			_, ok := s.fingerprints[fpKey(owner, digest)]
@@ -1031,6 +1281,8 @@ func (s *Store) sweepLocked(now time.Time) {
 		return len(seen) == 0
 	})
 	maps.DeleteFunc(s.egressDevs, func(_ string, es *egressSet) bool { return !now.Before(es.expiresAt) })
+	maps.DeleteFunc(s.egressAct, func(_ string, es *egressSet) bool { return !now.Before(es.expiresAt) })
+	maps.DeleteFunc(s.egressBkt, func(_ string, bs *egressBucketSet) bool { return !now.Before(bs.expiresAt) })
 	maps.DeleteFunc(s.egressBusy, func(_ string, exp time.Time) bool { return !now.Before(exp) })
 	// An expired entity can still be lifted to clear the history it left behind.
 	maps.DeleteFunc(s.entities, func(_ string, ent *banEntity) bool {
@@ -1310,6 +1562,182 @@ func (s *Store) IsBusyEgress(_ context.Context, owner, ipDigest string, now time
 	exp, ok := s.egressBusy[egressKey(owner, ipDigest)]
 	s.mu.RUnlock()
 	return ok && now.Before(exp), nil
+}
+
+// RecordEgressActivity implements opentivec.EgressActivityStore.
+func (s *Store) RecordEgressActivity(_ context.Context, owner, ipDigest, deviceDigest string, window time.Duration, threshold int, minIntervals int, intervalStep time.Duration, now time.Time) (opentivec.EgressStats, error) {
+	if ipDigest == "" || deviceDigest == "" || window <= 0 || threshold <= 0 {
+		return opentivec.EgressStats{}, nil
+	}
+	if minIntervals < 1 {
+		minIntervals = 1
+	}
+	if minIntervals > maxEgressIntervals {
+		minIntervals = maxEgressIntervals
+	}
+	if intervalStep <= 0 {
+		if minIntervals <= 1 {
+			intervalStep = window
+		} else {
+			intervalStep = max(window/time.Duration(minIntervals+1), time.Second)
+		}
+	}
+	stepMs := max(intervalStep.Milliseconds(), int64(1))
+	nowMs := now.UnixMilli()
+	cutoffMs := now.Add(-window).UnixMilli()
+	bucketID := nowMs / stepMs
+	maxKeep := max(minEgressTracked, threshold)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sweepLocked(now)
+
+	k := egressKey(owner, ipDigest)
+	es := s.egressDevs[k]
+	if es == nil || !now.Before(es.expiresAt) {
+		es = &egressSet{devices: make(map[string]int64)}
+		s.egressDevs[k] = es
+	}
+	if prev, ok := es.devices[deviceDigest]; !ok || nowMs > prev {
+		es.devices[deviceDigest] = nowMs
+	}
+	for dev, ts := range es.devices {
+		if ts <= cutoffMs {
+			delete(es.devices, dev)
+		}
+	}
+	evictOldest(es.devices, maxKeep)
+	es.expiresAt = now.Add(window)
+
+	bs := s.egressBkt[k]
+	if bs == nil || !now.Before(bs.expiresAt) {
+		bs = &egressBucketSet{buckets: make(map[string]map[int64]int64)}
+		s.egressBkt[k] = bs
+	}
+	for dev := range bs.buckets {
+		if _, ok := es.devices[dev]; !ok {
+			delete(bs.buckets, dev)
+		}
+	}
+	if _, kept := es.devices[deviceDigest]; !kept {
+		bs.expiresAt = now.Add(window)
+		act := s.egressAct[k]
+		actCount := 0
+		if act != nil && now.Before(act.expiresAt) {
+			for dev, ts := range act.devices {
+				if ts <= cutoffMs {
+					delete(act.devices, dev)
+				}
+			}
+			actCount = len(act.devices)
+		}
+		return opentivec.EgressStats{
+			RawDevices:    len(es.devices),
+			ActiveDevices: actCount,
+			DeviceActive:  false,
+			Busy:          now.Before(s.egressBusy[k]),
+		}, nil
+	}
+
+	devBuckets := bs.buckets[deviceDigest]
+	if devBuckets == nil {
+		devBuckets = make(map[int64]int64)
+		bs.buckets[deviceDigest] = devBuckets
+	}
+	for b, ts := range devBuckets {
+		if ts <= cutoffMs {
+			delete(devBuckets, b)
+		}
+	}
+	if prev, ok := devBuckets[bucketID]; !ok || nowMs > prev {
+		devBuckets[bucketID] = nowMs
+	}
+	type bEntry struct {
+		id int64
+		ts int64
+	}
+	all := make([]bEntry, 0, len(devBuckets))
+	for b, ts := range devBuckets {
+		all = append(all, bEntry{id: b, ts: ts})
+	}
+	slices.SortFunc(all, func(a, b bEntry) int {
+		return cmp.Or(cmp.Compare(b.ts, a.ts), cmp.Compare(b.id, a.id))
+	})
+	if len(all) > minIntervals {
+		for _, drop := range all[minIntervals:] {
+			delete(devBuckets, drop.id)
+		}
+		all = all[:minIntervals]
+	}
+	bs.expiresAt = now.Add(window)
+	deviceActive := len(all) >= minIntervals
+
+	act := s.egressAct[k]
+	if act == nil || !now.Before(act.expiresAt) {
+		act = &egressSet{devices: make(map[string]int64)}
+		s.egressAct[k] = act
+	}
+	if deviceActive {
+		// Score by the minIntervals-th newest bucket so the device drops out of egressAct
+		// at the exact millisecond its oldest qualifying bucket ages past cutoffMs.
+		qualScore := all[minIntervals-1].ts
+		act.devices[deviceDigest] = qualScore
+	} else {
+		delete(act.devices, deviceDigest)
+	}
+	for dev, ts := range act.devices {
+		if ts <= cutoffMs {
+			delete(act.devices, dev)
+		}
+	}
+	evictOldest(act.devices, maxKeep)
+	act.expiresAt = now.Add(window)
+
+	if len(act.devices) >= threshold {
+		s.egressBusy[k] = now.Add(window)
+	}
+	busy := now.Before(s.egressBusy[k])
+	return opentivec.EgressStats{
+		RawDevices:    len(es.devices),
+		ActiveDevices: len(act.devices),
+		DeviceActive:  deviceActive,
+		Busy:          busy,
+	}, nil
+}
+
+// EgressStats implements opentivec.EgressActivityStore.
+func (s *Store) EgressStats(_ context.Context, owner, ipDigest string, window time.Duration, now time.Time) (opentivec.EgressStats, error) {
+	if ipDigest == "" || window <= 0 {
+		return opentivec.EgressStats{}, nil
+	}
+	cutoffMs := now.Add(-window).UnixMilli()
+	k := egressKey(owner, ipDigest)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	raw := 0
+	if es := s.egressDevs[k]; es != nil && now.Before(es.expiresAt) {
+		for _, ts := range es.devices {
+			if ts > cutoffMs {
+				raw++
+			}
+		}
+	}
+	active := 0
+	if act := s.egressAct[k]; act != nil && now.Before(act.expiresAt) {
+		for _, ts := range act.devices {
+			if ts > cutoffMs {
+				active++
+			}
+		}
+	}
+	busy := now.Before(s.egressBusy[k])
+	return opentivec.EgressStats{
+		RawDevices:    raw,
+		ActiveDevices: active,
+		Busy:          busy,
+	}, nil
 }
 
 // graceActiveLocked reports whether the grace key of ban is active. A release key of the ban's

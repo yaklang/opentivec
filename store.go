@@ -111,6 +111,67 @@ type BannedRecoveryStore interface {
 	RecoverBannedFingerprint(ctx context.Context, host, tenant string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (RecoverMatch, error)
 }
 
+// FingerprintViewStore is an optional extension implemented by Stores that preserve a single
+// immutable pre-ban baseline anchor before an actively banned device overwrites its fingerprint,
+// and return bounded recovery ambiguity summaries. Config.BannedViews needs it.
+// Both store/memory and store/redis implement this interface.
+type FingerprintViewStore interface {
+	// StoreFingerprintWithAnchor saves a device's feature map and network observation like
+	// StoreFingerprintWithStatus. When preserveAnchor is true and tokenDigest is not under active
+	// recovery probation, if the device has an active ban in the site or tenant scope and no live
+	// anchor yet for an active ban entity, the store atomically preserves the pre-overwrite
+	// baseline features as a single anchor bound to that (scope, entity) — or records an empty
+	// marker when no pre-ban baseline existed so a post-ban first report cannot become the anchor.
+	StoreFingerprintWithAnchor(
+		ctx context.Context,
+		host, tenant, deviceDigest, deviceID, tokenDigest string,
+		features fingerprint.Features,
+		network string,
+		matcher fingerprint.Matcher,
+		preserveAnchor bool,
+		now time.Time,
+	) (churn int, probation bool, err error)
+
+	// RecoverFingerprintViews searches accountDevices and recent devices on network for a match
+	// against confirmed baselines (and live active-ban anchors when opts.IncludeBannedAnchors is
+	// true), returning the selected match (if any) together with a bounded candidate summary.
+	RecoverFingerprintViews(
+		ctx context.Context,
+		host, tenant string,
+		features fingerprint.Features,
+		network string,
+		accountDevices []string,
+		matcher fingerprint.Matcher,
+		opts RecoveryOptions,
+		now time.Time,
+	) (RecoveryResult, error)
+}
+
+// EgressActivityStore is an optional extension implemented by Stores that separate raw egress
+// device sightings from devices with repeated cross-interval activity before activating
+// BusyEgress. Config.BusyEgressMinIntervals >= 2 needs it.
+// Both store/memory and store/redis implement this interface.
+type EgressActivityStore interface {
+	// RecordEgressActivity records deviceDigest on ipDigest under owner at now, tracking both raw
+	// distinct devices and per-device distinct activity intervals (each of width intervalStep,
+	// requiring minIntervals distinct live buckets within window to count as an active device).
+	// When active devices reach threshold, marks the IP as a busy egress for window and returns
+	// EgressStats with Busy=true.
+	RecordEgressActivity(
+		ctx context.Context,
+		owner, ipDigest, deviceDigest string,
+		window time.Duration,
+		threshold int,
+		minIntervals int,
+		intervalStep time.Duration,
+		now time.Time,
+	) (EgressStats, error)
+
+	// EgressStats returns the current window's raw/active device counts and busy flag for ipDigest
+	// under owner without mutating state.
+	EgressStats(ctx context.Context, owner, ipDigest string, window time.Duration, now time.Time) (EgressStats, error)
+}
+
 const (
 	// MachineRetention is how long a MachineStore remembers a sighting.
 	MachineRetention = 7 * 24 * time.Hour

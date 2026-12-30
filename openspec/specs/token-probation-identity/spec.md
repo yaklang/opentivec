@@ -78,3 +78,31 @@ The system SHALL preserve an established device's baseline fingerprint while a r
 
 - **WHEN** an original credential returns on an allowed request and the conflicting credential reappears after the seven-day probation window
 - **THEN** the conflict still triggers a split through the last valid second of the recovered credential, without changing the original baseline
+
+### Requirement: Active-ban baseline anchor resists post-ban drift and invalidates on lift
+
+When `Config.BannedViews` is enabled on a `Store` implementing `FingerprintViewStore`, the system SHALL atomically preserve a device's pre-overwrite confirmed baseline fingerprint as a single immutable anchor bound to its active `(scope, entity)` ban before a non-probation fingerprint report overwrites the live baseline, SHALL NOT allow a post-ban first report (with no prior baseline) or a recovery-probation report to populate the anchor, and SHALL validate the anchor against the device's live ban pointer and unexpired entity record on every recovery lookup.
+
+#### Scenario: Banned device overwrites baseline and later reverts after clearing cookies
+
+- **WHEN** a device with a confirmed pre-ban baseline is banned, submits drifted fingerprints under its banned credential, and later clears cookies and returns with its pre-ban fingerprint
+- **THEN** `RecoverFingerprintViews` matches the preserved anchor with `View == "anchor"`, while subsequent post-ban overwrites never replace the anchor or extend its TTL
+
+#### Scenario: Ban lift or external pointer deletion immediately invalidates the anchor
+
+- **WHEN** the ban entity bound to an anchor is lifted or its ban pointer/entity record is removed without touching the anchor key
+- **THEN** the anchor immediately stops matching on recovery, and a subsequent new ban entity does not resurrect the old anchor
+
+#### Scenario: Ambiguous recovery with a flagged candidate emits an advisory signal without merging
+
+- **WHEN** `Config.ReportRecoveryAmbiguity` (or `Config.BannedViews`) is enabled and fingerprint recovery matches multiple distinct devices on the network including at least one flagged or actively banned device (with `PreferBannedRecovery` off)
+- **THEN** the engine issues a fresh device identity without merging identities and emits `SignalRecoveryAmbiguous` with bounded candidate counts and truncation status
+
+### Requirement: Busy egress activation requires clean, optionally cross-interval active devices
+
+The engine SHALL exclude devices with adversarial trust-veto signals, unknown signal state, twin splits, or recent ban history from activating `BusyEgress`. When `Config.BusyEgressMinIntervals >= 2` is configured on a `Store` implementing `EgressActivityStore`, the store SHALL track raw seen devices separately from devices observed in at least `BusyEgressMinIntervals` distinct `BusyEgressActivityInterval` buckets within `BusyEgressWindow`, activating `BusyEgress` only when qualified active devices reach `BusyEgressThreshold`. `BusyEgress` MUST NOT exempt device- or account-level bans.
+
+#### Scenario: Idle shells bursting in one interval do not activate busy egress
+
+- **WHEN** five established devices send requests only within a single `BusyEgressActivityInterval` bucket while `BusyEgressMinIntervals` is 2
+- **THEN** `EgressStats` reports `RawDevices == 5`, `ActiveDevices == 0`, and `Busy == false`, and `BusyEgress` activates only after five devices return in a second distinct interval
