@@ -501,6 +501,21 @@ func TestLinkMachinesDualScreenAcrossShells(t *testing.T) {
 		t.Fatalf("same-screen build must outrank newer cross-screen build: got=%v want [%s %s], err=%v", gotRank, idSameScreen, idCrossScreen, err)
 	}
 
+	// Three-way isolation: a conflicting cross-screen SameMachineBuild candidate must not clear
+	// an already-valid SameHardware match (cur=chromeExt, A=same Chrome with different tz/to via
+	// SameHardware, B=wechatInner with cur's tz via cross-screen SameMachineBuild; A~B fails).
+	engIsolate, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chromeDiffTZ := with(chromeExt, fingerprint.Features{"tz": "tokyo", "to": "-540", "sc": "1920x1080"})
+	idHW, idCrossB, idCurIso := opentivec.NewDeviceID(), opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = engIsolate.LinkMachines(t.Context(), reqWith(idHW), exit, chromeDiffTZ)
+	_, _ = engIsolate.LinkMachines(t.Context(), reqWith(idCrossB), exit, wechatInner)
+	if gotIso, err := engIsolate.LinkMachines(t.Context(), reqWith(idCurIso), exit, chromeExt); err != nil || !slices.Equal(gotIso, []string{idHW}) {
+		t.Fatalf("cross-screen build conflict must not clear valid SameHardware match: got=%v want [%s], err=%v", gotIso, idHW, err)
+	}
+
 	// Custom FingerprintProfile must not be bypassed by cross-screen SameMachineBuild.
 	strictProf := fingerprint.DefaultBrowserProfile()
 	strictProf.SameThreshold = 0.99

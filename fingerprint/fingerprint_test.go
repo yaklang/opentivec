@@ -429,6 +429,13 @@ func TestSameMachineBuild(t *testing.T) {
 	if !SameMachineBuild(chromeExt, override(wechatLaptop, map[string]string{"cv": "cv_dpr", "au": "au1"})) {
 		t.Error("cross-screen SameMachineBuild should tolerate cv shift when pr changed and au matches")
 	}
+	// Missing sc or pr must be rejected in cross-screen SameMachineBuild too.
+	if SameMachineBuild(chromeExt, dropFeatures(wechatLaptop, "sc")) {
+		t.Error("cross-screen SameMachineBuild must reject missing sc")
+	}
+	if SameMachineBuild(chromeExt, dropFeatures(wechatLaptop, "pr")) {
+		t.Error("cross-screen SameMachineBuild must reject missing pr")
+	}
 	// If pr did NOT change (only sc changed), cv contradiction must be rejected even when au matches.
 	if SameMachineBuild(chromeExt, override(wechatLaptop, map[string]string{"pr": "1", "cv": "cv_other", "au": "au1"})) {
 		t.Error("cross-screen SameMachineBuild must reject cv contradiction when pr did not change")

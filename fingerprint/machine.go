@@ -122,7 +122,11 @@ func SameMachineBuild(a, b Features) bool {
 		}
 		return false
 	}
-	// Cross-monitor / cross-scale shell match: require tighter hardware agreement and a rendering anchor.
+	// Cross-monitor / cross-scale shell match: both sides must still report screen and scale,
+	// with tighter hardware agreement and an explicit rendering anchor.
+	if a["sc"] == "" || b["sc"] == "" || a["pr"] == "" || b["pr"] == "" {
+		return false
+	}
 	for _, code := range [...]string{"gp", "mc"} {
 		if va, vb := a[code], b[code]; va != "" && vb != "" && va != vb {
 			return false

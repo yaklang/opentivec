@@ -178,13 +178,13 @@ func buildReport(v visit, all []visit) report {
 	})
 	prediction := classifier.Predict(vector)
 
-	dossierEntries, linked := dossierWithLinkedCount(v, all)
+	dossierEntries, linked, hasNetBuild := dossierWithLinkedCount(v, all)
 
 	r := report{
 		Headline:   headline(v, seen, linked, best),
 		Dossier:    dossierEntries,
 		Identity:   identityBlocks(v),
-		Similarity: buildSimilarity(v, past, last, best),
+		Similarity: buildSimilarity(v, past, last, best, hasNetBuild),
 		Sections:   []section{connectionSection(v, mismatch), browserSection(v), behaviorSection(v), verdictSection(v, prediction)},
 		Features:   features(v, compared),
 		Findings:   findings(v, mismatch),
@@ -538,7 +538,7 @@ func displaySimPct(score, threshold float64, meets bool) int {
 // feature table always describe the same visit. Cross-browser machine peers (when no alike
 // visit exists) and unlinked visitors receive no numeric score at all, eliminating feature-
 // probing side channels against other credentials' fingerprints.
-func buildSimilarity(v visit, past []visit, last *visit, best *match) *similarity {
+func buildSimilarity(v visit, past []visit, last *visit, best *match, hasNetBuild bool) *similarity {
 	if len(v.features) == 0 {
 		return nil
 	}
@@ -560,7 +560,7 @@ func buildSimilarity(v visit, past []visit, last *visit, best *match) *similarit
 			Threshold: fingerprint.SameThreshold,
 		}
 	}
-	if len(sameNetworkBuilds(v, past, nil)) > 0 {
+	if hasNetBuild {
 		return &similarity{
 			Target:    "net_build",
 			Label:     "与同网络硬件一致来访",

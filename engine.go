@@ -1113,11 +1113,11 @@ func (e *Engine) LinkMachine(ctx context.Context, r *http.Request, address strin
 
 // LinkMachines looks for other device identities that may belong to different browsers on the
 // visitor's machine. Standard SameMachine matches come first (most-recent first), followed by
-// mutually compatible same-screen SameMachineBuild matches, then cross-screen SameMachineBuild and
-// SameHardware matches (most-recent first; build and hardware matches only when using the
-// unmodified default browser profile without a learned matcher or custom FingerprintMatcher).
-// Within the last seven days each has to have reported the same address, the public one that a
-// STUN server saw for the browser. A web-only proxy does not change that address.
+// mutually compatible same-screen SameMachineBuild matches, SameHardware matches, and finally
+// cross-screen SameMachineBuild matches (most-recent first; build and hardware matches only when
+// using the unmodified default browser profile without a learned matcher or custom
+// FingerprintMatcher). Within the last seven days each has to have reported the same address, the
+// public one that a STUN server saw for the browser. A web-only proxy does not change that address.
 //
 // It is a hint: two equal computers behind one router look the same, and without STUNVerifier the
 // browser supplies both address and features. It never merges identities and never spreads bans. A
@@ -1158,7 +1158,7 @@ func (e *Engine) LinkMachines(ctx context.Context, r *http.Request, address stri
 	}
 	snap := e.loadModels(ctx)
 	matcher := e.fpProfileMatcher(snap)
-	var envMatches, buildOnly, hwOnly []MachineSighting
+	var envMatches, buildOnly, hwOnly, crossBuildOnly []MachineSighting
 	allowHW := e.usesDefaultBrowserProfile(snap)
 	sameScreen := func(a, b fingerprint.Features) bool {
 		return a["sc"] != "" && a["sc"] == b["sc"] && a["pr"] != "" && a["pr"] == b["pr"]
@@ -1166,8 +1166,11 @@ func (e *Engine) LinkMachines(ctx context.Context, r *http.Request, address stri
 	sameEnv := func(a, b fingerprint.Features) bool {
 		return fingerprint.SameMachine(a, b, matcher) || (allowHW && sameScreen(a, b) && fingerprint.SameMachineBuild(a, b))
 	}
+	sameHW := func(a, b fingerprint.Features) bool {
+		return sameEnv(a, b) || fingerprint.SameHardware(a, b)
+	}
 	sameHWOrBuild := func(a, b fingerprint.Features) bool {
-		return sameEnv(a, b) || fingerprint.SameMachineBuild(a, b) || fingerprint.SameHardware(a, b)
+		return sameHW(a, b) || fingerprint.SameMachineBuild(a, b)
 	}
 	for _, d := range devices {
 		if d.DeviceID == claims.DeviceID {
@@ -1177,8 +1180,10 @@ func (e *Engine) LinkMachines(ctx context.Context, r *http.Request, address stri
 			envMatches = append(envMatches, d)
 		} else if allowHW && sameScreen(d.Features, features) && fingerprint.SameMachineBuild(d.Features, features) {
 			buildOnly = append(buildOnly, d)
-		} else if allowHW && (fingerprint.SameMachineBuild(d.Features, features) || fingerprint.SameHardware(d.Features, features)) {
+		} else if allowHW && fingerprint.SameHardware(d.Features, features) {
 			hwOnly = append(hwOnly, d)
+		} else if allowHW && fingerprint.SameMachineBuild(d.Features, features) {
+			crossBuildOnly = append(crossBuildOnly, d)
 		}
 	}
 	sortSightings := func(xs []MachineSighting) {
@@ -1194,66 +1199,37 @@ func (e *Engine) LinkMachines(ctx context.Context, r *http.Request, address stri
 			}
 		}
 	}
+	appendCompatibleLayer := func(matched, cands []MachineSighting, compat func(a, b fingerprint.Features) bool) []MachineSighting {
+		if len(cands) == 0 {
+			return matched
+		}
+		sortSightings(cands)
+		var kept []MachineSighting
+		for _, cand := range cands {
+			ok := true
+			for _, prev := range matched {
+				if !compat(prev.Features, cand.Features) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				kept = append(kept, cand)
+			}
+		}
+		for i, a := range kept {
+			for _, b := range kept[i+1:] {
+				if !compat(a.Features, b.Features) {
+					return matched
+				}
+			}
+		}
+		return append(matched, kept...)
+	}
 	matched := envMatches
-	if len(buildOnly) > 0 {
-		sortSightings(buildOnly)
-		var buildCompat []MachineSighting
-		for _, cand := range buildOnly {
-			compatible := true
-			for _, kept := range matched {
-				if !sameEnv(kept.Features, cand.Features) {
-					compatible = false
-					break
-				}
-			}
-			if compatible {
-				buildCompat = append(buildCompat, cand)
-			}
-		}
-		for i, a := range buildCompat {
-			for _, b := range buildCompat[i+1:] {
-				if !sameEnv(a.Features, b.Features) {
-					buildCompat = nil
-					break
-				}
-			}
-			if buildCompat == nil {
-				break
-			}
-		}
-		matched = append(matched, buildCompat...)
-	}
-	if len(hwOnly) > 0 {
-		sortSightings(hwOnly)
-		// Keep only cross-screen build or hardware-only candidates compatible with every matched
-		// sighting, then require the remaining candidates to be mutually compatible; never discard matched.
-		var hwCompat []MachineSighting
-		for _, cand := range hwOnly {
-			compatible := true
-			for _, kept := range matched {
-				if !sameHWOrBuild(kept.Features, cand.Features) {
-					compatible = false
-					break
-				}
-			}
-			if compatible {
-				hwCompat = append(hwCompat, cand)
-			}
-		}
-		for i, a := range hwCompat {
-			for _, b := range hwCompat[i+1:] {
-				if !sameHWOrBuild(a.Features, b.Features) {
-					hwCompat = nil
-					break
-				}
-			}
-			if hwCompat == nil {
-				break
-			}
-		}
-		// Keep stronger same-screen envMatches and buildCompat ahead of cross-screen/hardware-only matches.
-		matched = append(matched, hwCompat...)
-	}
+	matched = appendCompatibleLayer(matched, buildOnly, sameEnv)
+	matched = appendCompatibleLayer(matched, hwOnly, sameHW)
+	matched = appendCompatibleLayer(matched, crossBuildOnly, sameHWOrBuild)
 	if len(matched) == 0 {
 		return nil, nil
 	}

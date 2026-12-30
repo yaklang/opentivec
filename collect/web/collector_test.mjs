@@ -1272,11 +1272,14 @@ test("collector.js finishes webrtcProof promptly after receiving a 403 error fro
     globals: { RTCPeerConnection: Turn403Peer },
     fingerResponse: { d: "tok-403", su: "u-403", sp: "p-403" },
   });
-  await new Promise((r) => setTimeout(r, 250));
+  // Before the 500ms dual-stack settle window finishes, the peer stays open so a slower
+  // second address family can still complete its 403 challenge.
+  assert.equal(closed, false);
+  await new Promise((r) => setTimeout(r, 600));
   const elapsed = Date.now() - t0;
   const posts = env.posts.filter((p) => p.body.type === "webrtc").map((p) => p.body.data);
   assert.equal(posts.length, 1);
   assert.equal(posts[0].proof, "u-403");
   assert.equal(closed, true);
-  assert.ok(elapsed < 1500, `expected webrtcProof to settle promptly after 403, took ${elapsed}ms`);
+  assert.ok(elapsed < 1800, `expected webrtcProof to settle promptly after 403, took ${elapsed}ms`);
 });
