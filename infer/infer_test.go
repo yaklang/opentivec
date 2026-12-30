@@ -328,6 +328,60 @@ func TestSameBaseProfileAndDeterministicModelDigests(t *testing.T) {
 	if !SameBaseProfile(base, fingerprint.DefaultBrowserProfile()) {
 		t.Fatal("expected identical default profiles to pass SameBaseProfile")
 	}
+	if !SameBaseProfile(base, &fingerprint.Profile{}) {
+		t.Fatal("expected zero Profile to match DefaultBrowserProfile under SameBaseProfile")
+	}
+	disabledA := fingerprint.DefaultBrowserProfile()
+	disabledA.MaxStableMismatch = -1
+	disabledB := fingerprint.DefaultBrowserProfile()
+	disabledB.MaxStableMismatch = -5
+	if SameBaseProfile(base, disabledA) {
+		t.Fatal("expected SameBaseProfile to reject default vs disabled MaxStableMismatch")
+	}
+	if !SameBaseProfile(disabledA, disabledB) {
+		t.Fatal("expected SameBaseProfile to treat negative MaxStableMismatch values identically")
+	}
+	if got := NormalizeProfile(&fingerprint.Profile{SameThreshold: 0.82}).MaxStableMismatch; got != fingerprint.MaxStableMismatch {
+		t.Fatalf("NormalizeProfile MaxStableMismatch = %d, want %d", got, fingerprint.MaxStableMismatch)
+	}
+	if got := NormalizeProfile(disabledB).MaxStableMismatch; got != -1 {
+		t.Fatalf("NormalizeProfile negative MaxStableMismatch = %d, want -1", got)
+	}
+	// Legacy JSON without MaxStableMismatch field defaults to fingerprint.MaxStableMismatch.
+	var legacyModel MatcherModel
+	if err := json.Unmarshal([]byte(`{"profile":{"SameThreshold":0.82},"learned":false}`), &legacyModel); err != nil {
+		t.Fatalf("unmarshal legacy model: %v", err)
+	}
+	legacyMatcher, err := NewMatcher(legacyModel)
+	if err != nil {
+		t.Fatalf("NewMatcher legacy: %v", err)
+	}
+	if got := legacyMatcher.Profile().MaxStableMismatch; got != fingerprint.MaxStableMismatch {
+		t.Fatalf("legacy JSON matcher MaxStableMismatch = %d, want %d", got, fingerprint.MaxStableMismatch)
+	}
+	if !SameBaseProfile(base, legacyMatcher.Profile()) {
+		t.Fatal("expected legacy JSON matcher profile to match DefaultBrowserProfile")
+	}
+	// Disabled veto (-1) survives JSON round-trip.
+	disabledMatcher, err := NewMatcher(MatcherModel{Profile: *disabledA, Learned: false})
+	if err != nil {
+		t.Fatalf("NewMatcher disabled: %v", err)
+	}
+	rawDisabled, err := json.Marshal(disabledMatcher)
+	if err != nil {
+		t.Fatalf("marshal disabled matcher: %v", err)
+	}
+	var roundTripModel MatcherModel
+	if err := json.Unmarshal(rawDisabled, &roundTripModel); err != nil {
+		t.Fatalf("unmarshal disabled matcher: %v", err)
+	}
+	roundTripMatcher, err := NewMatcher(roundTripModel)
+	if err != nil {
+		t.Fatalf("NewMatcher round-trip: %v", err)
+	}
+	if got := roundTripMatcher.Profile().MaxStableMismatch; got != -1 {
+		t.Fatalf("round-trip disabled MaxStableMismatch = %d, want -1", got)
+	}
 
 	mA, err := NewMatcher(MatcherModel{
 		Profile:        *base,

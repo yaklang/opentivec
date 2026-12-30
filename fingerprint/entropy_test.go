@@ -43,11 +43,29 @@ func TestProfileMaxStableMismatchRejectsEnterpriseTwins(t *testing.T) {
 	pc1 := makeEnterprisePC(1, true, false, false, true)
 	pc2 := makeEnterprisePC(2, true, false, false, true)
 
-	// Without MaxStableMismatch (legacy behavior), they would falsely merge.
-	legacy := fingerprint.DefaultBrowserProfile()
-	legacy.MaxStableMismatch = 0
-	if !legacy.Same(pc1, pc2) {
-		t.Fatalf("expected legacy profile without MaxStableMismatch to merge 22/24 twins")
+	// With MaxStableMismatch disabled (< 0), they merge based on weighted share alone.
+	disabled := fingerprint.DefaultBrowserProfile()
+	disabled.MaxStableMismatch = -1
+	if !disabled.Same(pc1, pc2) {
+		t.Fatalf("expected profile with negative MaxStableMismatch to disable stable mismatch veto")
+	}
+
+	// Zero / omitted MaxStableMismatch defaults to fingerprint.MaxStableMismatch (2).
+	for _, tc := range []struct {
+		name string
+		prof *fingerprint.Profile
+	}{
+		{"zero_profile", &fingerprint.Profile{}},
+		{"custom_threshold_only", &fingerprint.Profile{SameThreshold: 0.82}},
+		{"explicit_zero", &fingerprint.Profile{MaxStableMismatch: 0}},
+		{"with_features", (&fingerprint.Profile{}).WithFeatures(map[string]int{"x1": 1})},
+	} {
+		if tc.prof.Same(pc1, pc2) {
+			t.Fatalf("%s: expected omitted/zero MaxStableMismatch to default to %d and reject 2 stable mismatches", tc.name, fingerprint.MaxStableMismatch)
+		}
+		if fingerprint.NewEntropyMatcher(tc.prof).Same(pc1, pc2) {
+			t.Fatalf("%s: expected EntropyMatcher to enforce default MaxStableMismatch=%d", tc.name, fingerprint.MaxStableMismatch)
+		}
 	}
 
 	// DefaultBrowserProfile with MaxStableMismatch=2 rejects the false merge.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -156,4 +157,87 @@ func TestUpdateIdentityBaseline(t *testing.T) {
 	}
 	wg.Wait()
 	update("++++++++", "")
+}
+
+// Hosts up to the longest valid length stay on the key earlier versions use, so instances of
+// both versions share one baseline during a rolling upgrade. Longer hosts get a bounded key.
+func TestSharedBaselineKeysAcrossVersions(t *testing.T) {
+	label := strings.Repeat("a", 63)
+	longest := strings.Join([]string{label, label, label, label[:61]}, ".") + ":65535"
+	hosts := []string{"app.example.com", "sha256:443", strings.Repeat("a", 63) + "." + strings.Repeat("b", 57) + ".example.com", longest}
+
+	for _, tagged := range []bool{false, true} {
+		t.Run(map[bool]string{false: "plain", true: "cluster_tags"}[tagged], func(t *testing.T) {
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			store, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+			evaluate := func(host, ua string) opentivec.Decision {
+				t.Helper()
+				// A new Engine has no local baselines, as after an upgrade.
+				eng, err := opentivec.NewEngine(opentivec.Config{
+					Secret:          "upgrade-secret",
+					Store:           store,
+					SubjectResolver: func(r *http.Request) string { return r.Header.Get("X-User") },
+					Resolver:        opentivec.ResolverConfig{DriftConfirmHits: 1},
+					Now:             func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := httptest.NewRequest(http.MethodGet, "https://placeholder/", nil)
+				r.Host = host
+				r.Header.Set("X-User", "alice")
+				r.Header.Set("User-Agent", ua)
+				dec, err := eng.Evaluate(httptest.NewRecorder(), r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return dec
+			}
+			baselineKeys := func() []string {
+				var keys []string
+				for _, k := range mr.Keys() {
+					if strings.HasPrefix(k, "otv:ident:") {
+						keys = append(keys, k)
+					}
+				}
+				return keys
+			}
+
+			// Learn the record and strongID an earlier version stores.
+			evaluate("seed.example.com", macChrome)
+			keys := baselineKeys()
+			if len(keys) != 1 {
+				t.Fatalf("baseline keys = %v, want one", keys)
+			}
+			record, err := mr.Get(keys[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, host := range hosts {
+				mr.FlushAll()
+				key := strings.Replace(keys[0], "seed.example.com", opentivec.Owner(host, ""), 1)
+				if err := mr.Set(key, record); err != nil {
+					t.Fatal(err)
+				}
+				mr.SetTTL(key, 30*time.Minute)
+				if dec := evaluate(host, winFirefox); !dec.Entity.DriftDetected {
+					t.Errorf("%d-byte host: existing baseline ignored", len(host))
+				}
+				if got := baselineKeys(); len(got) != 1 || got[0] != key {
+					t.Errorf("%d-byte host: baseline keys = %v, want only %q", len(host), got, key)
+				}
+			}
+
+			mr.FlushAll()
+			huge := strings.Repeat("h", 64*1024) + ".example.com"
+			evaluate(huge, macChrome)
+			if got := baselineKeys(); len(got) != 1 || len(got[0]) > 256 {
+				t.Errorf("oversized host: got %d baseline keys, want one bounded key", len(got))
+			}
+			if dec := evaluate(huge, winFirefox); !dec.Entity.DriftDetected {
+				t.Error("oversized host: baseline not shared between engines")
+			}
+		})
+	}
 }

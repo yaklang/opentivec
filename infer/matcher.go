@@ -476,6 +476,11 @@ func NormalizeProfile(p *fingerprint.Profile) *fingerprint.Profile {
 	if out.MinStableEqual <= 0 {
 		out.MinStableEqual = def.MinStableEqual
 	}
+	if out.MaxStableMismatch == 0 {
+		out.MaxStableMismatch = def.MaxStableMismatch
+	} else if out.MaxStableMismatch < 0 {
+		out.MaxStableMismatch = -1
+	}
 	if out.MinCommon <= 0 {
 		out.MinCommon = def.MinCommon
 	}
