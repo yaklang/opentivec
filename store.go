@@ -177,6 +177,8 @@ const (
 	MachineRetention = 7 * 24 * time.Hour
 	// MaxMachineSightings is how many sightings a MachineStore keeps per network.
 	MaxMachineSightings = 64
+	// DefaultMaxMachineNetworks bounds the networks retained per owner by the built-in stores.
+	DefaultMaxMachineNetworks = 4096
 )
 
 // MachineSighting is what one device identity last reported from a network.
@@ -189,6 +191,9 @@ type MachineSighting struct {
 // MachineStore is an optional extension implemented by Stores that remember which device identities
 // shared a network. Engine.LinkMachine needs it. Sightings are apart from the fingerprints of
 // StoreFingerprint, so they never affect churn, recovery or risk.
+// At capacity the built-in stores evict the network with the least recent activity
+// for that owner. Configure the limit with memory.NewWithMachineNetworkLimit or
+// redis.WithMachineNetworkLimit.
 type MachineStore interface {
 	// RecordMachine saves s as the sighting of its device on network, in place of an earlier one. It
 	// returns the sightings it keeps there, including s, in any order and without those older than

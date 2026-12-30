@@ -186,6 +186,8 @@ type LiftEvent struct {
 // (such as false_positive, false_negative, api_harm, attacker_verdict, challenge_outcome,
 // or manual_lift) without coupling to any specific detection engine or rule format.
 type FeedbackEvent struct {
+	// Set Scope to the ban's site when reporting an EntityID for a
+	// site-scoped ban under a tenant owner.
 	Scope       string                `json:"scope,omitempty"`
 	EntityID    string                `json:"entity_id,omitempty"`
 	Label       FeedbackLabel         `json:"label"`

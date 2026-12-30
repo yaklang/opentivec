@@ -4690,6 +4690,70 @@ func TestMovedIdentifierKeepsConcurrentExtension(t *testing.T) {
 	}
 }
 
+func TestMachineNetworkLimit(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprint("tagged=", tagged), func(t *testing.T) {
+			s, mr := newTestStore(t, redis.WithMachineNetworkLimit(2), redis.WithClusterHashTags(tagged))
+			now := time.Unix(1800000000, 0)
+			record := func(owner, network, device string, sec int) int {
+				t.Helper()
+				got, err := s.RecordMachine(t.Context(), owner, network, opentivec.MachineSighting{
+					DeviceID: device, SeenAt: now.Add(time.Duration(sec) * time.Second),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return len(got)
+			}
+			legacy := "otv:machine:a:one"
+			if tagged {
+				legacy = "otv:machine:{a:one}"
+			}
+			mr.HSet(legacy, "first", fmt.Sprintf("%d|{}", now.UnixMilli()))
+			if record("a", "one", "legacy", 0) != 2 {
+				t.Fatal("missing legacy sighting")
+			}
+			record("b", "one", "first", 0)
+			record("a", "one", "first", 1)
+			record("a", "two", "first", 2)
+			record("a", "one", "first", 3)
+			record("a", "three", "first", 4)
+			if record("a", "one", "next", 5) != 3 || record("b", "one", "next", 6) != 2 {
+				t.Fatal("lost a refreshed network or another owner's sightings")
+			}
+			if record("a", "two", "next", 7) != 1 {
+				t.Fatal("least recently seen network survived eviction")
+			}
+			if len(mr.Keys()) != 5 {
+				t.Fatalf("unexpected network hashes or indexes: %v", mr.Keys())
+			}
+			for _, key := range mr.Keys() {
+				if mr.TTL(key) != opentivec.MachineRetention {
+					t.Fatalf("wrong retention for %s", key)
+				}
+			}
+			if tagged {
+				if mr.Exists(legacy) {
+					t.Fatal("legacy hash was not retired")
+				}
+				var ownerKeys []string
+				for _, key := range mr.Keys() {
+					if strings.Contains(key, "{o61}") {
+						ownerKeys = append(ownerKeys, key)
+					}
+				}
+				if len(ownerKeys) != 3 || redisHashSlot(ownerKeys[0]) != redisHashSlot(ownerKeys[1]) || redisHashSlot(ownerKeys[1]) != redisHashSlot(ownerKeys[2]) {
+					t.Fatalf("expected two hashes and their index in one owner slot: %v", ownerKeys)
+				}
+			}
+			mr.FastForward(opentivec.MachineRetention)
+			if len(mr.Keys()) != 0 {
+				t.Fatalf("stale machine state: %v", mr.Keys())
+			}
+		})
+	}
+}
+
 func TestRecordMachine(t *testing.T) {
 	s, _ := newTestStore(t)
 	ctx, now := context.Background(), time.UnixMilli(1_800_000_000_000)

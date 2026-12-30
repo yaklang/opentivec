@@ -3,6 +3,7 @@ package memory
 
 import (
 	"cmp"
+	"container/heap"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -179,9 +180,10 @@ type Store struct {
 	fpAnchors          map[string]fpAnchorEntry
 	networks           map[string]*netSet
 	flaggedNetworks    map[string]*netSet
-	banSites           map[string]map[string]struct{}                  // sites that may ban the device, by digest
-	deviceOwners       map[string]map[string]struct{}                  // owners with a fingerprint of the device, by digest
-	machines           map[string]map[string]opentivec.MachineSighting // by network, then device ID
+	banSites           map[string]map[string]struct{} // sites that may ban the device, by digest
+	deviceOwners       map[string]map[string]struct{} // owners with a fingerprint of the device, by digest
+	machines           map[string]*machineOwner
+	maxMachineNets     int
 	churns             map[string][]time.Time
 	signals            map[string]map[string]time.Time
 	recoveries         map[string]*probationTable
@@ -194,6 +196,15 @@ type Store struct {
 
 // New creates an initialized in-memory Store.
 func New(opts ...Option) *Store {
+	return NewWithMachineNetworkLimit(opentivec.DefaultMaxMachineNetworks, opts...)
+}
+
+// NewWithMachineNetworkLimit limits the number of networks remembered per owner.
+// Nonpositive values select opentivec.DefaultMaxMachineNetworks.
+func NewWithMachineNetworkLimit(limit int, opts ...Option) *Store {
+	if limit <= 0 {
+		limit = opentivec.DefaultMaxMachineNetworks
+	}
 	s := &Store{
 		pointers:        make(map[string]pointerEntry),
 		lastEntity:      make(map[string]lastEntityEntry),
@@ -209,7 +220,8 @@ func New(opts ...Option) *Store {
 		flaggedNetworks: make(map[string]*netSet),
 		banSites:        make(map[string]map[string]struct{}),
 		deviceOwners:    make(map[string]map[string]struct{}),
-		machines:        make(map[string]map[string]opentivec.MachineSighting),
+		machines:        make(map[string]*machineOwner),
+		maxMachineNets:  limit,
 		churns:          make(map[string][]time.Time),
 		signals:         make(map[string]map[string]time.Time),
 		recoveries:      make(map[string]*probationTable),
@@ -1553,9 +1565,14 @@ func (s *Store) sweepLocked(now time.Time) {
 	})
 	maps.DeleteFunc(s.networks, func(_ string, ns *netSet) bool { return !now.Before(ns.expiresAt) })
 	maps.DeleteFunc(s.flaggedNetworks, func(_ string, ns *netSet) bool { return !now.Before(ns.expiresAt) })
-	maps.DeleteFunc(s.machines, func(_ string, seen map[string]opentivec.MachineSighting) bool {
-		dropOldSightings(seen, now)
-		return len(seen) == 0
+	maps.DeleteFunc(s.machines, func(_ string, o *machineOwner) bool {
+		for len(o.oldest) > 0 && now.Sub(o.oldest[0].last) >= opentivec.MachineRetention {
+			o.evict()
+		}
+		for _, n := range o.networks {
+			dropOldSightings(n.seen, now)
+		}
+		return len(o.networks) == 0
 	})
 	maps.DeleteFunc(s.egressDevs, func(_ string, es *egressSet) bool { return !now.Before(es.expiresAt) })
 	maps.DeleteFunc(s.egressAct, func(_ string, es *egressSet) bool { return !now.Before(es.expiresAt) })
@@ -1584,6 +1601,49 @@ func (s *Store) sweepLocked(now time.Time) {
 	})
 }
 
+type machineOwner struct {
+	networks map[string]*machineNetwork
+	oldest   machineHeap
+}
+
+type machineNetwork struct {
+	name  string
+	last  time.Time
+	index int
+	seen  map[string]opentivec.MachineSighting
+}
+
+// Keep one entry per network, ordered like the Redis sorted set.
+type machineHeap []*machineNetwork
+
+func (h machineHeap) Len() int { return len(h) }
+func (h machineHeap) Less(i, j int) bool {
+	if h[i].last.Equal(h[j].last) {
+		return h[i].name < h[j].name
+	}
+	return h[i].last.Before(h[j].last)
+}
+func (h machineHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+func (h *machineHeap) Push(x any) {
+	n := x.(*machineNetwork)
+	n.index = len(*h)
+	*h = append(*h, n)
+}
+func (h *machineHeap) Pop() any {
+	i := len(*h) - 1
+	n := (*h)[i]
+	(*h)[i] = nil
+	*h = (*h)[:i]
+	return n
+}
+func (o *machineOwner) evict() {
+	n := heap.Pop(&o.oldest).(*machineNetwork)
+	delete(o.networks, n.name)
+}
+
 func dropOldSightings(seen map[string]opentivec.MachineSighting, now time.Time) {
 	maps.DeleteFunc(seen, func(_ string, m opentivec.MachineSighting) bool {
 		return now.Sub(m.SeenAt) >= opentivec.MachineRetention
@@ -1596,13 +1656,25 @@ func (s *Store) RecordMachine(_ context.Context, owner, network string, m openti
 	defer s.mu.Unlock()
 	s.sweepLocked(m.SeenAt)
 
-	k := netKey(owner, network)
-	seen := s.machines[k]
-	if seen == nil {
-		seen = make(map[string]opentivec.MachineSighting)
-		s.machines[k] = seen
-	}
 	m.SeenAt = time.UnixMilli(m.SeenAt.UnixMilli())
+	o := s.machines[owner]
+	if o == nil {
+		o = &machineOwner{networks: make(map[string]*machineNetwork)}
+		s.machines[owner] = o
+	}
+	n := o.networks[network]
+	if n == nil {
+		if len(o.networks) >= s.maxMachineNets {
+			o.evict()
+		}
+		n = &machineNetwork{name: network, last: m.SeenAt, seen: make(map[string]opentivec.MachineSighting)}
+		o.networks[network] = n
+		heap.Push(&o.oldest, n)
+	} else if m.SeenAt.After(n.last) {
+		n.last = m.SeenAt
+		heap.Fix(&o.oldest, n.index)
+	}
+	seen := n.seen
 	if seen[m.DeviceID].SeenAt.After(m.SeenAt) {
 		return nil, nil
 	}

@@ -12,6 +12,11 @@ const (
 	maxScopedExactKeys    = 16384
 	maxScopedPerKeySpans  = 8
 	maxScopedOwnerSpans   = 32
+
+	// Reserve two exact candidate losses for every admitted owner. Larger
+	// partitions share a pool, still subject to the individual owner limit.
+	reservedCandidateKeys  = 2
+	maxSharedCandidateKeys = 65536
 )
 
 // lossTracker maintains a bounded set of supervision-loss intervals using conservative
@@ -146,12 +151,57 @@ func (lt *lossTracker) export() []telTimeRange {
 	return slices.Clone(lt.spans)
 }
 
-// Budgets are local to a namespace. Filling one partition must not change
-// another's precision, even when the noisy stream arrives first. Once full,
-// coalesce only new keys. This needs no LRU order in the checkpoint.
+// Existing exact keys keep their precision. Only new keys can coalesce,
+// and only within their own namespace.
 type scopedLossTable map[string]map[string]*lossTracker
 
 const ownerWildcard = "\x00*\x00*"
+
+func (t scopedLossTable) exactKeys(owner string) int {
+	partition := t[owner]
+	n := len(partition)
+	if partition[owner+ownerWildcard] != nil {
+		n--
+	}
+	return n
+}
+
+// The namespace limit bounds the number of reservations and wildcards.
+// Apply the same admission and key limits to live drops and older checkpoints.
+func (w *rollingWindow) candidateTracker(key string, at time.Time) *lossTracker {
+	owner, _, _ := strings.Cut(key, "\x00")
+	if !w.trackRiskNamespace(owner, at) {
+		return nil
+	}
+	if tr := w.scopedCandidateLosses[owner][key]; tr != nil {
+		return tr
+	}
+	exact := w.scopedCandidateLosses.exactKeys(owner)
+	if exact >= reservedCandidateKeys && exact < maxScopedExactKeys && key != owner+ownerWildcard {
+		if w.sharedCandidateKeys >= maxSharedCandidateKeys {
+			key = owner + ownerWildcard
+		} else {
+			w.sharedCandidateKeys++
+		}
+	}
+	return w.scopedCandidateLosses.tracker(key)
+}
+
+func (w *rollingWindow) restoreCandidateLosses(in map[string][]telTimeRange) {
+	w.scopedCandidateLosses = nil
+	w.sharedCandidateKeys = 0
+	for _, key := range slices.Sorted(maps.Keys(in)) {
+		var last time.Time
+		for _, span := range in[key] {
+			if span.End.After(last) {
+				last = span.End
+			}
+		}
+		if tr := w.candidateTracker(key, last); tr != nil {
+			tr.recordAll(in[key])
+		}
+	}
+}
 
 func (t *scopedLossTable) tracker(key string) *lossTracker {
 	owner, _, _ := strings.Cut(key, "\x00")
@@ -168,10 +218,7 @@ func (t *scopedLossTable) tracker(key string) *lossTracker {
 	}
 	limit := maxScopedPerKeySpans
 	wildcard := owner + ownerWildcard
-	exact := len(partition)
-	if partition[wildcard] != nil {
-		exact--
-	}
+	exact := t.exactKeys(owner)
 	if exact >= maxScopedExactKeys || key == wildcard {
 		key = wildcard
 		if tr := partition[key]; tr != nil {
