@@ -29,6 +29,11 @@ The system SHALL record both the matched baseline `Candidate` features and the i
 - **WHEN** client B recovers device A's identity and is later split into a new device identity upon twin detection
 - **THEN** the emitted `twin_split` event's `OldDeviceDigest` and `OldTokenDigest` match the prior `recover` event's `DeviceDigest` and `TokenDigest`, preserving `(Candidate, Current)` as the true cross-device pair
 
+#### Scenario: Anchor-view recovery marks view and stays out of hard-negative training pairs
+
+- **WHEN** recovery matches a preserved pre-ban anchor (`RecoverMatch.View == "anchor"`)
+- **THEN** the emitted `recover` event sets `View` to `"anchor"`, and offline dataset construction excludes that recovery from `PairHardNegative` extraction while continuing to treat the recovered credential's probation observations as non-clean
+
 ### Requirement: Telemetry captures point-in-time risk decisions, bans, and explicit lift reasons without raw identifiers
 
 The system SHALL support `decision`, `ban`, and `lift` telemetry events containing digested identifiers, point-in-time `RiskFeatures`, ban `Scope`/`EntityID`, and explicit `FalsePositive` lift classification, and MUST NOT persist raw IP addresses, raw tokens, or raw user identifiers.

@@ -418,7 +418,7 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 			continue
 		}
 		rPayload := rec.ev.Recover
-		if len(rPayload.Candidate) == 0 || len(rPayload.Current) == 0 {
+		if rPayload.View != "" || len(rPayload.Candidate) == 0 || len(rPayload.Current) == 0 {
 			ds.AmbiguousRecovers++
 			continue
 		}

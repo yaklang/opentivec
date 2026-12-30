@@ -78,3 +78,31 @@ The system SHALL preserve an established device's baseline fingerprint while a r
 
 - **WHEN** an original credential returns on an allowed request and the conflicting credential reappears after the seven-day probation window
 - **THEN** the conflict still triggers a split through the last valid second of the recovered credential, without changing the original baseline
+
+### Requirement: Active-ban baseline anchor resists post-ban drift and invalidates on lift
+
+When `Config.BannedViews` is enabled on a `Store` implementing `FingerprintViewStore`, the system SHALL atomically preserve a device's pre-overwrite confirmed baseline fingerprint as a single immutable anchor bound to its active `(scope, entity)` bans (only when the baseline's recorded write timestamp strictly predates all active bans with known `SinceMs > 0` and its content matches the metadata digest) before a non-probation fingerprint report overwrites the live baseline, SHALL NOT allow a post-ban first report (with no prior baseline), an undated/desynced baseline, or a recovery-probation report to populate the anchor, SHALL sync and prune anchor bindings and storage TTL across ban renewals, entity takeovers, and secondary active scope bans only while an existing binding remains live, and SHALL validate the anchor against the device's live ban pointer, unexpired entity, site-level lift mark (`ban:lifted`), and optional `ExternalBanChecker` on every recovery lookup.
+
+#### Scenario: Banned device overwrites baseline and later reverts after clearing cookies or ban renewal
+
+- **WHEN** a device with a confirmed pre-ban baseline is banned, submits drifted fingerprints under its banned credential, has its ban extended or merged into another active entity, and later clears cookies and returns with its pre-ban fingerprint
+- **THEN** `RecoverFingerprintViews` matches the preserved anchor with `View == "anchor"`, while subsequent post-ban overwrites never replace the anchor's features
+
+#### Scenario: Ban lift, single-site tenant lift, or external pointer deletion immediately invalidates the anchor
+
+- **WHEN** the ban entity bound to an anchor is lifted (globally or via `ban:lifted:{site}:{entity}` for a tenant ban on one site) or its ban pointer/entity record is removed without touching the anchor key
+- **THEN** the anchor immediately stops matching on the lifted site, and a subsequent new ban entity does not resurrect the old anchor
+
+#### Scenario: Ambiguous recovery with a flagged candidate emits an advisory signal without merging
+
+- **WHEN** `Config.ReportRecoveryAmbiguity` (or `Config.BannedViews`) is enabled and fingerprint recovery matches multiple distinct devices on the network including at least one flagged or actively banned device (with `PreferBannedRecovery` off)
+- **THEN** the engine issues a fresh device identity without merging identities and emits `SignalRecoveryAmbiguous` with bounded candidate counts and truncation status
+
+### Requirement: Busy egress activation requires clean, optionally cross-interval active devices
+
+The engine SHALL exclude devices with adversarial trust-veto signals, unknown signal state, twin splits, or recent ban history (including established devices younger than `TrustConfig.MinDeviceAge`) from activating `BusyEgress`. When `Config.BusyEgressMinIntervals >= 2` is configured on a `Store` implementing `EgressActivityStore`, the store SHALL track raw seen devices separately from devices observed in at least `BusyEgressMinIntervals` distinct `BusyEgressActivityInterval` buckets within `BusyEgressWindow` (decoupled from the 64-device raw cap so large offices reliably activate), activating `BusyEgress` only when qualified active devices reach `BusyEgressThreshold`. `BusyEgress` continues to spare established pre-ban devices from collateral IP-only bans while MUST NOT exempting device- or account-level bans.
+
+#### Scenario: Idle shells bursting in one interval do not activate busy egress, while large offices do
+
+- **WHEN** five established devices send requests only within a single `BusyEgressActivityInterval` bucket while `BusyEgressMinIntervals` is 2
+- **THEN** `EgressStats` reports `RawDevices == 5`, `ActiveDevices == 0`, and `Busy == false`, and `BusyEgress` activates once five devices (even behind an office NAT with >64 concurrent devices) return in a second distinct interval

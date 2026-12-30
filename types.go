@@ -42,6 +42,26 @@ const (
 	SignalWebRTCMismatch     = "webrtc_mismatch"
 	// SignalPossibleSameMachine is not an anomaly, see Engine.LinkMachine.
 	SignalPossibleSameMachine = "possible_same_machine"
+	// SignalRecoveryAmbiguous reports that fingerprint recovery matched multiple distinct devices
+	// (including at least one flagged or actively banned device) and therefore declined to recover
+	// an identity. It is strictly advisory (not a trust veto and never triggers a ban on its own).
+	SignalRecoveryAmbiguous = "recovery_ambiguous"
+)
+
+// Fingerprint view names reported on RecoverMatch.View and telemetry.RecoverEvent.View.
+const (
+	RecoverViewBaseline = ""
+	RecoverViewAnchor   = "anchor"
+)
+
+// RecoveryStatus classifies the outcome of a fingerprint recovery search.
+type RecoveryStatus string
+
+const (
+	RecoveryNone      RecoveryStatus = "none"
+	RecoveryMatched   RecoveryStatus = "matched"
+	RecoveryAmbiguous RecoveryStatus = "ambiguous"
+	RecoveryTruncated RecoveryStatus = "truncated"
 )
 
 // Shared network classification reasons.
@@ -109,8 +129,59 @@ type RecoverMatch struct {
 	ID        string
 	Device    string               // device digest
 	Account   bool                 // true if matched among the verified account's devices
-	Candidate fingerprint.Features // matched baseline fingerprint features
+	Candidate fingerprint.Features // matched baseline or preserved pre-ban anchor features
+	// View identifies which stored fingerprint snapshot matched: RecoverViewBaseline ("") for the
+	// live baseline, or RecoverViewAnchor ("anchor") for a preserved pre-ban anchor.
+	View string
 }
+
+// RecoveryOptions controls how FingerprintViewStore.RecoverFingerprintViews searches candidates.
+type RecoveryOptions struct {
+	// IncludeBannedAnchors matches each candidate's preserved pre-ban anchor view (only while still
+	// backed by an active ban in the request's site or tenant scope) when its live baseline does
+	// not match.
+	IncludeBannedAnchors bool
+	// PreferBanned settles an ambiguous non-account match in favor of the most recently seen
+	// actively banned device (matching Config.PreferBannedRecovery).
+	PreferBanned bool
+}
+
+// RecoveryResult carries the selected RecoverMatch (if any) together with a bounded summary of
+// the candidate search so callers can distinguish clean misses from multi-device ambiguity or
+// truncated network indexes without merging identities.
+type RecoveryResult struct {
+	Match             RecoverMatch
+	Status            RecoveryStatus
+	MatchedCandidates int  // distinct devices matching features
+	FlaggedCandidates int  // subset of MatchedCandidates that are banned or recently flagged
+	Truncated         bool // true if a network candidate index reached its retention cap
+}
+
+// EgressStats reports bounded distinct device counts observed on one exit IP within the
+// busy-egress rolling window, separating raw seen devices from cross-interval active devices.
+type EgressStats struct {
+	RawDevices    int  // distinct established devices observed on this IP in window
+	ActiveDevices int  // distinct devices active across at least MinIntervals buckets in window
+	DeviceActive  bool // whether the recorded device (if any) currently qualifies as active
+	Busy          bool // whether the IP is currently flagged as a busy egress
+}
+
+// ActiveBanRef identifies one currently active (non-lifted, unexpired) ban backing a preserved
+// pre-ban fingerprint anchor.
+type ActiveBanRef struct {
+	Scope     string
+	Entity    string
+	SinceMs   int64 // when this device's ban began (Unix ms); must be > 0 to qualify a pre-ban baseline
+	ExpiresMs int64 // when this ban expires (Unix ms)
+}
+
+// ExternalBanChecker optionally resolves additional active bans for a device (such as an upper
+// layer's scored-entity ban store outside opentivec's built-in ban:id pointers) so pre-ban
+// anchors can bind to and validate against external bans as well. Returned entries must already
+// exclude lifted or expired bans for (host, tenant) at now and set SinceMs > 0 (entries with
+// SinceMs <= 0 fail closed to an empty anchor marker so post-ban baselines are never promoted).
+// External ban TTL extensions are synced on the next StoreFingerprintWithAnchor report.
+type ExternalBanChecker func(ctx context.Context, host, tenant, deviceDigest string, now time.Time) ([]ActiveBanRef, error)
 
 // Signal is an anti-fingerprint or environment risk signal observed on a device/visitor.
 type Signal struct {
