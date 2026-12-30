@@ -73,24 +73,28 @@ func SameHardware(a, b Features) bool {
 
 // SameMachineBuild reports whether a and b come from two different builds or browser shells of the
 // same engine family (same "sr", for example desktop Chrome and an embedded Chromium shell such as
-// WeChat or Edge) on the same computer. Both share the machine environment (pf, tz, sc, pr) and
-// core OS/hardware fingerprints, while browser-build features such as deviceMemory caps ("dm": 8 vs
-// 32 across Chromium releases), JS math library precision ("mp": e.g. 1-ULP V8 expm1 change across
-// Chromium versions), audio stack ("au"), cloud speech voices ("vo"), Intl/languages ("it", "lg"),
-// and storage quota ("sq") can differ enough to fall below SameThreshold or hit MaxStableMismatch.
+// WeChat or Edge) on the same computer. Both share platform, time zone and core OS/hardware
+// fingerprints, while browser-build features such as deviceMemory caps ("dm": 8 vs 32 across
+// Chromium releases), JS math library precision ("mp": e.g. 1-ULP V8 expm1 change across Chromium
+// versions), audio stack ("au"), cloud speech voices ("vo"), Intl/languages ("it", "lg"), and
+// storage quota ("sq") can differ enough to fall below SameThreshold or hit MaxStableMismatch.
 //
 // It requires:
-//   - all machineCodes ("pf", "tz", "sc", "pr") present and equal,
-//   - equal non-empty browser vendor ("sr") and GPU ("gl"),
+//   - equal non-empty platform ("pf"), time zone ("tz"), browser vendor ("sr") and GPU ("gl"),
 //   - zero contradictions on core OS/hardware/display features ("gx", "ft", "hc", "wg",
-//     "sv", "to", "cd", "tp", "pt"),
-//   - at least 5 equal hardware features among {"gl", "gx", "ft", "hc", "mp", "gp", "mc"}, and
-//   - at least 1 equal engine/driver feature among {"cv", "au", "gp", "mc"}.
+//     "sv", "to", "cd", "tp", "pt").
+//
+// When both browsers share the same screen ("sc") and pixel ratio ("pr"), it requires at least
+// 5 equal hardware features among {"gl", "gx", "ft", "hc", "mp", "gp", "mc"} and at least 1 equal
+// engine/driver feature among {"cv", "au", "gp", "mc"}.
+//
+// When they are on different monitors or scales (e.g. a laptop built-in screen and an external
+// monitor), it tightens the check: zero contradictions on "gp" and "mc" as well, at least 6 equal
+// hardware features among those 7, and an explicit rendering anchor ("cv" equal, or "au" equal when
+// "cv" is missing or shifted alongside a "pr" change).
 func SameMachineBuild(a, b Features) bool {
-	for _, code := range machineCodes {
-		if a[code] == "" || a[code] != b[code] {
-			return false
-		}
+	if a["pf"] == "" || a["pf"] != b["pf"] || a["tz"] == "" || a["tz"] != b["tz"] {
+		return false
 	}
 	if a["sr"] == "" || a["sr"] != b["sr"] || a["gl"] == "" || a["gl"] != b["gl"] {
 		return false
@@ -106,15 +110,35 @@ func SameMachineBuild(a, b Features) bool {
 			hwEqual++
 		}
 	}
-	if hwEqual < 5 {
+	sameScreen := a["sc"] != "" && a["sc"] == b["sc"] && a["pr"] != "" && a["pr"] == b["pr"]
+	if sameScreen {
+		if hwEqual < 5 {
+			return false
+		}
+		for _, code := range [...]string{"cv", "au", "gp", "mc"} {
+			if va := a[code]; va != "" && va == b[code] {
+				return true
+			}
+		}
 		return false
 	}
-	for _, code := range [...]string{"cv", "au", "gp", "mc"} {
-		if va := a[code]; va != "" && va == b[code] {
-			return true
+	// Cross-monitor / cross-scale shell match: require tighter hardware agreement and a rendering anchor.
+	for _, code := range [...]string{"gp", "mc"} {
+		if va, vb := a[code], b[code]; va != "" && vb != "" && va != vb {
+			return false
 		}
 	}
-	return false
+	if hwEqual < 6 {
+		return false
+	}
+	cvA, cvB := a["cv"], b["cv"]
+	cvEqual := cvA != "" && cvA == cvB
+	auEqual := a["au"] != "" && a["au"] == b["au"]
+	if cvA != "" && cvB != "" && !cvEqual {
+		scaleChanged := a["pr"] != "" && b["pr"] != "" && a["pr"] != b["pr"]
+		return scaleChanged && auEqual
+	}
+	return cvEqual || auEqual
 }
 
 // SameMachine reports whether a and b may come from different browsers on one machine. Browsers with

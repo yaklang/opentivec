@@ -485,6 +485,8 @@ func prompt(v visit, r report) string {
 		switch {
 		case s.Target == "machine":
 			line("指纹相似度", s.Label+"（跨浏览器静态指纹差异大，靠 UDP 出口与系统环境关联）")
+		case s.Target == "net_build":
+			line("指纹相似度", s.Label+"（跨浏览器静态指纹差异大，未拿到完整 UDP 出口，靠公网出口与核心硬件关联）")
 		case s.Score == nil || s.Detail == nil:
 			line("指纹相似度", fmt.Sprintf("%s（未达到 %d%% 关联阈值或核心硬件一致条件）", s.Label, thr))
 		default:
@@ -555,6 +557,13 @@ func buildSimilarity(v visit, past []visit, last *visit, best *match) *similarit
 		return &similarity{
 			Target:    "machine",
 			Label:     "与同机关联来访",
+			Threshold: fingerprint.SameThreshold,
+		}
+	}
+	if len(sameNetworkBuilds(v, past, nil)) > 0 {
+		return &similarity{
+			Target:    "net_build",
+			Label:     "与同网络硬件一致来访",
 			Threshold: fingerprint.SameThreshold,
 		}
 	}

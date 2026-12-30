@@ -435,3 +435,83 @@ func TestLinkMachineRespectsCustomProfileAndThreeWayMix(t *testing.T) {
 		t.Fatalf("conflicting hardware-only candidates returned %v, want empty, err=%v", gotK3, err)
 	}
 }
+
+func TestLinkMachinesDualScreenAcrossShells(t *testing.T) {
+	const exit = "171.212.112.121"
+	reqWith := func(id string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "https://example.com/", nil)
+		r.AddCookie(&http.Cookie{
+			Name:  opentivec.DefaultDeviceCookieName,
+			Value: opentivec.SealDeviceToken("secret", "example.com", id, time.Now().Add(opentivec.DefaultDeviceLifetime)),
+		})
+		return r
+	}
+
+	// Real-world laptop: Chrome 159 on external 2K monitor (2560x1440 @ 1x) +
+	// WeChat XWeb Chr144 on built-in screen (1707x1067 @ 1.5x).
+	chromeExt := fingerprint.Features{
+		"gl": "rtx3060m", "gp": "gp3060", "gx": "gx3060", "ft": "ft_roboto", "hc": "20", "dm": "16",
+		"pf": "win32", "mp": "mp_159", "mc": "mc_full", "cv": "cv_same", "au": "au_chrome",
+		"tz": "shanghai", "to": "-480", "it": "it1", "vo": "vo_google", "sr": "blink",
+		"wg": "ampere", "sv": "win11_19", "sc": "2560x1440", "sa": "2560x1392",
+		"cd": "24", "pr": "1", "tp": "10", "pt": "101", "lg": "zh_en_ja", "sq": "33",
+	}
+	wechatInner := with(chromeExt, fingerprint.Features{
+		"dm": "8", "mp": "mp_144", "au": "au_xweb", "vo": "vo_ms", "sv": "",
+		"sc": "1707x1067", "sa": "1707x1019", "pr": "1.5", "lg": "zh_only", "sq": "38",
+	})
+	delete(wechatInner, "sv")
+	otherPC := with(wechatInner, fingerprint.Features{"gl": "rtx4070", "gp": "gp4070", "wg": "lovelace"})
+
+	now := time.Now()
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret", Store: memory.New(),
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idWeChat, idOther, idChrome := opentivec.NewDeviceID(), opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = eng.LinkMachines(t.Context(), reqWith(idWeChat), exit, wechatInner)
+	now = now.Add(time.Second)
+	_, _ = eng.LinkMachines(t.Context(), reqWith(idOther), exit, otherPC)
+	now = now.Add(time.Second)
+	got, err := eng.LinkMachines(t.Context(), reqWith(idChrome), exit, chromeExt)
+	if err != nil || !slices.Equal(got, []string{idWeChat}) {
+		t.Fatalf("dual-screen Chrome -> WeChat link = %v, want [%s], err=%v", got, idWeChat, err)
+	}
+
+	// Same-screen SameMachineBuild must outrank a more recent cross-screen SameMachineBuild.
+	now = time.Now()
+	engRank, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret", Store: memory.New(),
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wechatExt := with(wechatInner, fingerprint.Features{"sc": "2560x1440", "sa": "2560x1392", "pr": "1"})
+	idSameScreen, idCrossScreen, idCur := opentivec.NewDeviceID(), opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = engRank.LinkMachines(t.Context(), reqWith(idSameScreen), exit, wechatExt)
+	now = now.Add(time.Minute)
+	_, _ = engRank.LinkMachines(t.Context(), reqWith(idCrossScreen), exit, wechatInner)
+	now = now.Add(time.Minute)
+	gotRank, err := engRank.LinkMachines(t.Context(), reqWith(idCur), exit, chromeExt)
+	if err != nil || len(gotRank) != 2 || gotRank[0] != idSameScreen || gotRank[1] != idCrossScreen {
+		t.Fatalf("same-screen build must outrank newer cross-screen build: got=%v want [%s %s], err=%v", gotRank, idSameScreen, idCrossScreen, err)
+	}
+
+	// Custom FingerprintProfile must not be bypassed by cross-screen SameMachineBuild.
+	strictProf := fingerprint.DefaultBrowserProfile()
+	strictProf.SameThreshold = 0.99
+	engStrict, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret", Store: memory.New(), FingerprintProfile: strictProf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = engStrict.LinkMachines(t.Context(), reqWith(idWeChat), exit, wechatInner)
+	if gotStrict, err := engStrict.LinkMachines(t.Context(), reqWith(idChrome), exit, chromeExt); err != nil || len(gotStrict) != 0 {
+		t.Fatalf("custom profile bypassed by cross-screen SameMachineBuild: got=%v err=%v", gotStrict, err)
+	}
+}

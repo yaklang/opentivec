@@ -1247,3 +1247,36 @@ test("collector.js reports the STUN address only when a STUN server is configure
   assert.deepEqual(turnConfigs, [{ urls: "turn:example.com:3478?transport=udp", username: "u-proof-1", credential: "p-secret-1" }]);
   assert.deepEqual(webrtc(verified), [{ proof: "u-proof-1", f: vf }]);
 });
+
+test("collector.js finishes webrtcProof promptly after receiving a 403 error from STUNVerifier", async () => {
+  let closed = false;
+  class Turn403Peer {
+    createDataChannel() {}
+    async createOffer() {
+      return {};
+    }
+    async setLocalDescription() {
+      // Simulate a host with extra slow virtual interfaces that never fire candidate=null
+      // quickly, while STUNVerifier immediately replies 403 Forbidden after verifying the proof.
+      setTimeout(() => {
+        if (this.onicecandidateerror) this.onicecandidateerror({ errorCode: 701 });
+        if (this.onicecandidateerror) this.onicecandidateerror({ errorCode: 403 });
+      }, 10);
+    }
+    close() {
+      closed = true;
+    }
+  }
+  const t0 = Date.now();
+  const env = await runCollector(source.replace("__OTV_STUN_SERVER__", "example.com:3478"), {
+    globals: { RTCPeerConnection: Turn403Peer },
+    fingerResponse: { d: "tok-403", su: "u-403", sp: "p-403" },
+  });
+  await new Promise((r) => setTimeout(r, 250));
+  const elapsed = Date.now() - t0;
+  const posts = env.posts.filter((p) => p.body.type === "webrtc").map((p) => p.body.data);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].proof, "u-403");
+  assert.equal(closed, true);
+  assert.ok(elapsed < 1500, `expected webrtcProof to settle promptly after 403, took ${elapsed}ms`);
+});

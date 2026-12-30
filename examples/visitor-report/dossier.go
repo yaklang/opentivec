@@ -41,6 +41,7 @@ const (
 	kindMarker      = "marker"
 	kindFingerprint = "fingerprint"
 	kindNetwork     = "network"
+	kindNetBuild    = "net_build"
 )
 
 func (v visit) entry() dossier.Visit {
@@ -188,6 +189,9 @@ func dossierWithLinkedCount(v visit, all []visit) ([]entry, int) {
 	for otherKey, peer := range machinePeer {
 		tie(peer, dossier.Possible, kindMachine, machineText[otherKey])
 	}
+	for _, peer := range sameNetworkBuilds(v, all, machinePeer) {
+		tie(peer.visit, dossier.Common, kindNetBuild, peer.text)
+	}
 	vIdx := max(0, slices.IndexFunc(all, func(x visit) bool { return x.id == v.id }))
 	past := all[:vIdx]
 	best := closest(v, past)
@@ -281,6 +285,9 @@ func related(v visit, r dossier.Related, carriers map[string]visit, best *match)
 		case kindNetwork:
 			title = "一位连接特征很像的旧访客"
 			text = "网络出口、TLS 握手和 HTTP 协议指纹都一致，即使未运行页面脚本也能看出。同一网络里使用同类客户端的人也会这样。"
+		case kindNetBuild:
+			title = "同一网络里硬件一致的另一个浏览器"
+			text = cmp.Or(reason.Text, "网页出口 IP、系统平台、时区、核心硬件和渲染指纹一致（未拿到完整 UDP 出口，仅靠网页 IP 与硬件特征看出）。同一网络里型号和配置相同的两台机器也会这样。")
 		}
 		out.Title = cmp.Or(out.Title, title)
 		if text != "" {
@@ -291,6 +298,10 @@ func related(v visit, r dossier.Related, carriers map[string]visit, best *match)
 	return out
 }
 
+func sameScreen(a, b fingerprint.Features) bool {
+	return a["sc"] != "" && a["sc"] == b["sc"] && a["pr"] != "" && a["pr"] == b["pr"]
+}
+
 // machineMatchBasis classifies how a and b matched on the same machine, returning a priority rank
 // (lower is preferred when a visitor has multiple visits) and an honest explanation string.
 func machineMatchBasis(a, b visit) (int, string) {
@@ -298,7 +309,10 @@ func machineMatchBasis(a, b visit) (int, string) {
 		return 0, "UDP 出口、系统平台、时区和屏幕都一致。同一网络里配置相同的两台机器也会这样。"
 	}
 	if fingerprint.SameMachineBuild(a.features, b.features) {
-		return 0, "UDP 出口、系统平台、时区、屏幕和核心硬件都一致（同内核不同浏览器或版本也会这样）。同一网络里配置相同的两台机器也会这样。"
+		if sameScreen(a.features, b.features) {
+			return 0, "UDP 出口、系统平台、时区、屏幕和核心硬件都一致（同内核不同浏览器或版本也会这样）。同一网络里配置相同的两台机器也会这样。"
+		}
+		return 1, "UDP 出口、系统平台、时区、核心硬件和渲染指纹一致（即使换了屏幕或用同内核的不同浏览器也会这样）。同一网络里型号和配置相同的两台机器也会这样。"
 	}
 	if fingerprint.SameHardware(a.features, b.features) {
 		if cvA, cvB := a.features["cv"], b.features["cv"]; cvA != "" && cvB != "" && cvA != cvB {
@@ -308,6 +322,122 @@ func machineMatchBasis(a, b visit) (int, string) {
 	}
 	// Fallback when features were omitted or earlier visits matched under another view of the device.
 	return 2, "UDP 出口一致，之前的比对认为可能是同一台机器。同一网络里配置相同的两台机器也会这样。"
+}
+
+type netBuildMatch struct {
+	visit visit
+	rank  int
+	text  string
+}
+
+func hasExit(v visit, netKey string) bool {
+	return slices.ContainsFunc(v.stun, func(s string) bool { return networkOf(s) == netKey })
+}
+
+func tcpOSContradicts(a, b visit) bool {
+	if a.obs.TCP == nil || b.obs.TCP == nil {
+		return false
+	}
+	_, _, _, _, osA := collect.InferTCPOS(*a.obs.TCP)
+	_, _, _, _, osB := collect.InferTCPOS(*b.obs.TCP)
+	return osA != "" && osB != "" && osA != osB
+}
+
+func netBuildCandidate(v, p visit, netKey string) (int, string, bool) {
+	if p.uri != "" || len(p.features) == 0 || p.sameCredential(v) {
+		return 0, "", false
+	}
+	// When both sides have STUN exits, rely on STUN matching alone so two users behind the same
+	// HTTP proxy with different UDP exits are never linked by HTTP IP.
+	if len(v.stun) > 0 && len(p.stun) > 0 {
+		return 0, "", false
+	}
+	if p.decision.SharedNetwork || p.decision.BusyEgress || !isIndividualPublic(p.ip) || webrtcMismatch(p) {
+		return 0, "", false
+	}
+	if networkOf(p.ip) != netKey {
+		return 0, "", false
+	}
+	if len(p.stun) > 0 && !hasExit(p, netKey) {
+		return 0, "", false
+	}
+	if tcpOSContradicts(v, p) {
+		return 0, "", false
+	}
+	if !fingerprint.SameMachineBuild(v.features, p.features) {
+		return 0, "", false
+	}
+	if sameScreen(v.features, p.features) {
+		return 0, "网页出口 IP、系统平台、时区、屏幕和核心硬件一致（未拿到完整 UDP 出口，仅靠网页 IP 与硬件特征看出）。同一网络里配置相同的两台机器也会这样。", true
+	}
+	return 1, "网页出口 IP、系统平台、时区、核心硬件和渲染指纹一致（即使换了屏幕或用同内核的不同浏览器也会这样；未拿到完整 UDP 出口，仅靠网页 IP 与硬件特征看出）。同一网络里型号和配置相同的两台机器也会这样。", true
+}
+
+// sameNetworkBuilds finds other browser identities on the same individual public IP that share
+// core hardware/rendering traits via SameMachineBuild when at least one side lacks a STUN exit.
+// Matches stay at Common level, never count toward linked visits, and reveal no similarity score.
+func sameNetworkBuilds(v visit, scope []visit, alreadyLinked map[string]visit) map[string]netBuildMatch {
+	if v.uri != "" || len(v.features) == 0 || !isIndividualPublic(v.ip) || v.decision.SharedNetwork || v.decision.BusyEgress || webrtcMismatch(v) {
+		return nil
+	}
+	netKey := networkOf(v.ip)
+	vHasSTUN := len(v.stun) > 0
+	if vHasSTUN && !hasExit(v, netKey) {
+		return nil
+	}
+	// Check every visit in scope on this network so an earlier pre-STUN visit of either side
+	// cannot bypass the both-have-STUN or proxy-exit guard.
+	key := v.entry().Key()
+	otherHasSTUN := map[string]bool{}
+	otherOffExit := map[string]bool{}
+	for _, p := range scope {
+		if p.uri != "" || networkOf(p.ip) != netKey {
+			continue
+		}
+		pk := p.entry().Key()
+		if pk == key || p.sameCredential(v) {
+			if len(p.stun) > 0 {
+				vHasSTUN = true
+				if !hasExit(p, netKey) {
+					return nil
+				}
+			}
+			if webrtcMismatch(p) {
+				return nil
+			}
+			continue
+		}
+		if len(p.stun) > 0 {
+			otherHasSTUN[pk] = true
+			if !hasExit(p, netKey) {
+				otherOffExit[pk] = true
+			}
+		}
+		if webrtcMismatch(p) {
+			otherOffExit[pk] = true
+		}
+	}
+	out := map[string]netBuildMatch{}
+	for _, p := range slices.Backward(scope) {
+		otherKey := p.entry().Key()
+		if otherKey == key || p.sameCredential(v) {
+			continue
+		}
+		if _, linked := alreadyLinked[otherKey]; linked {
+			continue
+		}
+		if otherOffExit[otherKey] || (vHasSTUN && otherHasSTUN[otherKey]) {
+			continue
+		}
+		rank, text, ok := netBuildCandidate(v, p, netKey)
+		if !ok {
+			continue
+		}
+		if prev, exists := out[otherKey]; !exists || rank < prev.rank {
+			out[otherKey] = netBuildMatch{visit: p, rank: rank, text: text}
+		}
+	}
+	return out
 }
 
 // sameNetworkClient falls back to server-observed transport and HTTP fingerprints when at least one

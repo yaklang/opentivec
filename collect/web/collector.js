@@ -571,24 +571,41 @@
       const peer = new RTCPeerConnection({
         iceServers: [{ urls: `turn:${stunServer}?transport=udp`, username, credential: password }],
       });
+      let doneTimer = null;
+      let maxTimer = null;
       try {
         peer.createDataChannel("");
-        await settle(
-          new Promise((resolve, reject) => {
-            peer.onicecandidate = guard(({ candidate }) => {
-              if (!candidate) resolve();
-            });
-            peer.onicegatheringstatechange = guard(() => {
-              if (peer.iceGatheringState === "complete") resolve();
-            });
-            peer.onicecandidateerror = guard(() => {});
-            peer
-              .createOffer()
-              .then((offer) => peer.setLocalDescription(offer))
-              .catch(reject);
-          })
-        );
+        await new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (doneTimer) clearTimeout(doneTimer);
+            if (maxTimer) clearTimeout(maxTimer);
+            resolve();
+          };
+          maxTimer = setTimeout(finish, 4000);
+          peer.onicecandidate = guard(({ candidate }) => {
+            if (!candidate) finish();
+          });
+          peer.onicegatheringstatechange = guard(() => {
+            if (peer.iceGatheringState === "complete") finish();
+          });
+          // STUNVerifier answers a verified Allocate with 403 Forbidden; give dual-stack sockets
+          // a short window to finish instead of waiting on unrelated virtual interfaces.
+          peer.onicecandidateerror = guard((ev) => {
+            if (ev && ev.errorCode === 403 && !doneTimer) {
+              doneTimer = setTimeout(finish, 150);
+            }
+          });
+          peer
+            .createOffer()
+            .then((offer) => peer.setLocalDescription(offer))
+            .catch(finish);
+        });
       } finally {
+        if (doneTimer) clearTimeout(doneTimer);
+        if (maxTimer) clearTimeout(maxTimer);
         peer.close();
       }
       return true;
