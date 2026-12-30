@@ -146,7 +146,8 @@ func AssessTrust(in TrustInput, cfg TrustConfig) TrustAssessment {
 	if in.SignalsUnknown {
 		return TrustAssessment{Level: TrustNone, VetoReason: "signals_unknown"}
 	}
-	if cfg.MaxFeatureMissingRate > 0 && in.HasFingerprint && in.FeatureMissingRate > cfg.MaxFeatureMissingRate {
+	if !math.IsNaN(cfg.MaxFeatureMissingRate) && !math.IsInf(cfg.MaxFeatureMissingRate, 0) &&
+		cfg.MaxFeatureMissingRate > 0 && in.HasFingerprint && in.FeatureMissingRate > cfg.MaxFeatureMissingRate {
 		return TrustAssessment{Level: TrustNone, VetoReason: "incomplete_fingerprint"}
 	}
 

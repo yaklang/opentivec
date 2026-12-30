@@ -5914,3 +5914,109 @@ func TestProbationReportRefreshesNetworkIndex(t *testing.T) {
 		t.Fatalf("RecoverFingerprint after probation refresh = %+v, want id=%q with baseline preserved", match, id)
 	}
 }
+
+func TestRecordEgressDedupActivity(t *testing.T) {
+	for _, cluster := range []bool{false, true} {
+		name := "standalone"
+		if cluster {
+			name = "cluster"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			var s *redis.Store
+			var mr *miniredis.Miniredis
+			if cluster {
+				s, mr = newTestStore(t, redis.WithClusterHashTags(true))
+			} else {
+				s, mr = newTestStore(t)
+			}
+			now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+			window := 24 * time.Hour
+
+			// Single device rotating its slot (feature tweak or subject rotation) must never
+			// occupy more than one active deduplicated slot.
+			for i := range 6 {
+				stats, err := s.RecordEgressDedupActivity(
+					ctx, "a.com", "ip1", "dev-single", fmt.Sprintf("fp:rot-%d", i),
+					window, 3, 1, 0, now.Add(time.Duration(i)*time.Minute),
+				)
+				if err != nil {
+					t.Fatalf("rotate %d: %v", i, err)
+				}
+				if stats.RawDevices != 1 || stats.ActiveDevices != 1 || !stats.DeviceActive || stats.Busy {
+					t.Fatalf("rotate %d: got %+v, want raw=1 active=1 deviceActive=true busy=false", i, stats)
+				}
+			}
+
+			// Five distinct devices sharing one fingerprint slot must collapse to one active slot.
+			for i := range 5 {
+				stats, err := s.RecordEgressDedupActivity(
+					ctx, "a.com", "ip2", fmt.Sprintf("clone-%d", i), "fp:shared",
+					window, 3, 1, 0, now.Add(time.Duration(i)*time.Minute),
+				)
+				if err != nil {
+					t.Fatalf("clone %d: %v", i, err)
+				}
+				if stats.RawDevices != i+1 || stats.ActiveDevices != 1 || stats.Busy {
+					t.Fatalf("clone %d: got %+v, want raw=%d active=1 busy=false", i, stats, i+1)
+				}
+			}
+			// Two additional distinct devices with distinct slots bring active slots to 3 -> busy.
+			for i, sl := range []string{"fp:other-1", "fp:other-2"} {
+				stats, err := s.RecordEgressDedupActivity(
+					ctx, "a.com", "ip2", fmt.Sprintf("real-%d", i), sl,
+					window, 3, 1, 0, now.Add(time.Duration(10+i)*time.Minute),
+				)
+				if err != nil {
+					t.Fatalf("real %d: %v", i, err)
+				}
+				wantBusy := i == 1
+				if stats.ActiveDevices != i+2 || stats.Busy != wantBusy {
+					t.Fatalf("real %d: got %+v, want active=%d busy=%t", i, stats, i+2, wantBusy)
+				}
+			}
+			gotStats, err := s.EgressStats(ctx, "a.com", "ip2", window, now.Add(15*time.Minute))
+			if err != nil {
+				t.Fatalf("EgressStats: %v", err)
+			}
+			if gotStats.RawDevices != 7 || gotStats.ActiveDevices != 3 || !gotStats.Busy {
+				t.Fatalf("EgressStats = %+v, want raw=7 active=3 busy=true", gotStats)
+			}
+
+			// Cross-interval deduplication (minIntervals=2): two clones sharing a slot across two
+			// intervals count as 1 active slot; a second distinct slot across two intervals hits threshold=2.
+			step := time.Hour
+			for _, dev := range []string{"m-clone-1", "m-clone-2"} {
+				st, err := s.RecordEgressDedupActivity(ctx, "a.com", "ip3", dev, "fp:same", window, 2, 2, step, now)
+				if err != nil || st.DeviceActive || st.ActiveDevices != 0 || st.Busy {
+					t.Fatalf("bucket1 %s: st=%+v err=%v", dev, st, err)
+				}
+			}
+			t2 := now.Add(step + time.Minute)
+			mr.FastForward(step + time.Minute)
+			for _, dev := range []string{"m-clone-1", "m-clone-2"} {
+				st, err := s.RecordEgressDedupActivity(ctx, "a.com", "ip3", dev, "fp:same", window, 2, 2, step, t2)
+				if err != nil || !st.DeviceActive || st.ActiveDevices != 1 || st.Busy {
+					t.Fatalf("bucket2 %s: st=%+v err=%v", dev, st, err)
+				}
+			}
+			st, err := s.RecordEgressDedupActivity(ctx, "a.com", "ip3", "m-real", "fp:distinct", window, 2, 2, step, t2)
+			if err != nil || st.DeviceActive || st.ActiveDevices != 1 || st.Busy {
+				t.Fatalf("m-real bucket1: st=%+v err=%v", st, err)
+			}
+			t3 := t2.Add(step + time.Minute)
+			mr.FastForward(step + time.Minute)
+			st, err = s.RecordEgressDedupActivity(ctx, "a.com", "ip3", "m-real", "fp:distinct", window, 2, 2, step, t3)
+			if err != nil || !st.DeviceActive || st.ActiveDevices != 2 || !st.Busy {
+				t.Fatalf("m-real bucket2: st=%+v err=%v", st, err)
+			}
+			if cluster {
+				for _, k := range mr.Keys() {
+					if strings.Contains(k, "egress:") && !isClusterTaggedKey(k) {
+						t.Fatalf("untagged egress key under cluster hash tags: %q", k)
+					}
+				}
+			}
+		})
+	}
+}

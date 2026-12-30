@@ -1,10 +1,13 @@
 package opentivec
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/yaklang/opentivec/fingerprint"
 )
 
 func TestAssessTrustFailClosedNoStrongIdentity(t *testing.T) {
@@ -227,11 +230,28 @@ func TestTrustRequireFingerprintAndMissingRate(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected NewEngine error when Trust.RequireFingerprint is set without DeviceRiskStore")
 	}
-	if _, err := NewEngine(Config{
-		Secret: "secret",
-		Store:  &stubStore{},
-		Trust:  TrustConfig{MaxFeatureMissingRate: 0.5},
-	}); err == nil {
-		t.Fatal("expected NewEngine error when Trust.MaxFeatureMissingRate is set without DeviceRiskStore")
+	// NewEngine rejects invalid MaxFeatureMissingRate values (NaN, Inf, < 0, > 1).
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.1, 1.5, 50} {
+		if _, err := NewEngine(Config{
+			Secret: "secret",
+			Store:  &stubStore{},
+			Trust:  TrustConfig{MaxFeatureMissingRate: bad},
+		}); err == nil {
+			t.Fatalf("expected NewEngine error for MaxFeatureMissingRate=%v", bad)
+		}
 	}
+
+	// Optional-only features (wg/sv) must not satisfy RequireFingerprint or bypass MaxFeatureMissingRate.
+	optOnly := DeviceRisk{Features: []string{"sv", "wg"}}
+	eng := &Engine{fpProfile: defaultBrowserProfileForTest()}
+	if eng.hasRequiredFingerprint(optOnly) {
+		t.Fatal("optional-only features should not count as a required fingerprint")
+	}
+	if !eng.hasRequiredFingerprint(DeviceRisk{Features: []string{"gl", "wg"}}) {
+		t.Fatal("required profile feature should count as a fingerprint")
+	}
+}
+
+func defaultBrowserProfileForTest() *fingerprint.Profile {
+	return fingerprint.DefaultBrowserProfile()
 }

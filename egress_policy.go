@@ -107,6 +107,8 @@ type EgressEvaluationInput struct {
 	BusyEgress           bool
 	HasVerifiedSubject   bool
 	HasDeviceIdentity    bool
+	HasFingerprint       bool
+	FeatureMissingRate   float64
 	DeviceAge            time.Duration
 	Trust                TrustAssessment
 	TrustConfig          *TrustConfig // optional trust scoring config used when re-evaluating collateral IP bans
@@ -157,6 +159,8 @@ func EgressInputFromDecision(dec Decision, risk RiskSnapshot, certainty Evidence
 		BusyEgress:         dec.BusyEgress || dec.SharedReason == SharedReasonBusyEgress,
 		HasVerifiedSubject: dec.Subject != "",
 		HasDeviceIdentity:  dec.DeviceID != "",
+		HasFingerprint:     dec.HasFingerprint,
+		FeatureMissingRate: dec.FeatureMissingRate,
 		DeviceAge:          deviceAge,
 		Trust:              dec.Trust,
 		TrustConfig:        cfgCopy,
@@ -183,7 +187,7 @@ func (e *Engine) BuildEgressInput(ctx context.Context, r *http.Request, dec Deci
 		return in
 	}
 	needsFlagCheck := in.EgressIPHitOnly ||
-		(in.HasDeviceIdentity && (dec.Trust.VetoReason == "device_too_new" || dec.Trust.VetoReason == "missing_fingerprint"))
+		(in.HasDeviceIdentity && dec.Trust.Level == TrustNone)
 	if !needsFlagCheck {
 		return in
 	}
@@ -422,6 +426,8 @@ func effectiveTrustForEgress(in EgressEvaluationInput, shared, hasAdversarialSig
 		return AssessTrust(TrustInput{
 			HasVerifiedSubject: in.HasVerifiedSubject,
 			HasDeviceIdentity:  in.HasDeviceIdentity,
+			HasFingerprint:     in.HasFingerprint,
+			FeatureMissingRate: in.FeatureMissingRate,
 			DeviceAge:          in.DeviceAge,
 			CleanHistoryAge:    in.DeviceAge,
 		}, trustCfg)

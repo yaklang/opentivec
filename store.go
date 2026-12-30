@@ -172,6 +172,27 @@ type EgressActivityStore interface {
 	EgressStats(ctx context.Context, owner, ipDigest string, window time.Duration, now time.Time) (EgressStats, error)
 }
 
+// EgressDeduplicationStore is an optional extension implemented by Stores that deduplicate
+// egress devices by a secondary slot key (such as a fingerprint digest) while preserving strict
+// per-device identity tracking so a single device rotating its slot can never inflate counts.
+// Config.BusyEgressDeduplicateFingerprint needs it.
+// Both store/memory and store/redis implement this interface.
+type EgressDeduplicationStore interface {
+	// RecordEgressDedupActivity records deviceDigest with its current deduplication slot on
+	// ipDigest under owner at now. Each device maps to at most one live slot (updating on
+	// rotation), so distinct slot counts are always <= distinct qualified device counts.
+	// When distinct qualified slots reach threshold, marks the IP as a busy egress for window.
+	RecordEgressDedupActivity(
+		ctx context.Context,
+		owner, ipDigest, deviceDigest, slot string,
+		window time.Duration,
+		threshold int,
+		minIntervals int,
+		intervalStep time.Duration,
+		now time.Time,
+	) (EgressStats, error)
+}
+
 const (
 	// MachineRetention is how long a MachineStore remembers a sighting.
 	MachineRetention = 7 * 24 * time.Hour

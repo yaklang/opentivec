@@ -216,11 +216,13 @@ type Decision struct {
 	Signals       []string
 	// SignalsUnknown is true when the signals remembered for the device could not be read,
 	// so Signals may be incomplete.
-	SignalsUnknown bool
-	RiskScore      float64
-	RiskLearned    bool
-	Trust          TrustAssessment
-	Entity         ResolvedEntity
+	SignalsUnknown     bool
+	HasFingerprint     bool
+	FeatureMissingRate float64
+	RiskScore          float64
+	RiskLearned        bool
+	Trust              TrustAssessment
+	Entity             ResolvedEntity
 }
 
 // IdentifierExtractor extracts additional custom strong identifiers (e.g. app_device, api_key, openid, ja4)

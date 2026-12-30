@@ -415,7 +415,7 @@ func TestBusyEgressFingerprintDeduplicationOptIn(t *testing.T) {
 		}
 	})
 
-	t.Run("requires DeviceRiskStore", func(t *testing.T) {
+	t.Run("requires DeviceRiskStore and EgressDeduplicationStore", func(t *testing.T) {
 		bare := struct{ opentivec.Store }{memory.New()}
 		if _, err := opentivec.NewEngine(opentivec.Config{
 			Secret:                           "hardening-secret",
@@ -423,6 +423,238 @@ func TestBusyEgressFingerprintDeduplicationOptIn(t *testing.T) {
 			BusyEgressDeduplicateFingerprint: true,
 		}); err == nil {
 			t.Fatal("expected error when Store does not implement DeviceRiskStore")
+		}
+		riskOnly := struct {
+			opentivec.Store
+			opentivec.DeviceRiskStore
+		}{memory.New(), memory.New()}
+		if _, err := opentivec.NewEngine(opentivec.Config{
+			Secret:                           "hardening-secret",
+			Store:                            riskOnly,
+			BusyEgressDeduplicateFingerprint: true,
+		}); err == nil {
+			t.Fatal("expected error when Store does not implement EgressDeduplicationStore")
+		}
+	})
+
+	t.Run("single cookie rotating low-weight features or subjects cannot inflate slot count", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:                           "hardening-secret",
+			Store:                            memory.New(),
+			BusyEgressThreshold:              3,
+			BusyEgressDeviceAge:              time.Hour,
+			BusyEgressDeduplicateFingerprint: true,
+			SubjectResolver:                  func(r *http.Request) string { return r.Header.Get("X-Verified-User") },
+			Now:                              func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Issue one device cookie and age it past BusyEgressDeviceAge.
+		rec := httptest.NewRecorder()
+		req := hardeningRequest("", nil)
+		if _, _, _, _, err := eng.ProcessFingerReport(rec, req, "", reportFeatures(t, eng, req, "single-host", nil)); err != nil {
+			t.Fatal(err)
+		}
+		cookie := deviceCookie(rec)
+		now = now.Add(2 * time.Hour)
+
+		// Rotate low-weight "sa" feature 5 times (no churn): must stay 1 device / 1 slot.
+		for i := range 5 {
+			sa := string([]byte{'a' + byte(i), '0', '0', '0', '0', '0', '0', '1'})
+			r := hardeningRequest("", cookie)
+			if _, _, _, _, err := eng.ProcessFingerReport(httptest.NewRecorder(), r, "", reportFeatures(t, eng, r, "single-host", map[string]string{"sa": sa})); err != nil {
+				t.Fatal(err)
+			}
+			dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", cookie))
+			if err != nil || dec.BusyEgress {
+				t.Fatalf("feature rotation #%d inflated busy egress: dec=%+v err=%v", i, dec, err)
+			}
+		}
+
+		// Rotate 5 distinct verified subjects on the same single cookie: must still stay 1 device / 1 slot.
+		for _, user := range []string{"u1", "u2", "u3", "u4", "u5"} {
+			dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest(user, cookie))
+			if err != nil || dec.BusyEgress {
+				t.Fatalf("subject rotation (%s) on one cookie inflated busy egress: dec=%+v err=%v", user, dec, err)
+			}
+		}
+
+		// Empty-fingerprint cookies cannot bypass deduplication.
+		for range 5 {
+			emptyCookie := issuedDeviceCookie(t, opentivec.NewDeviceID(), now.Add(-2*time.Hour))
+			dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", emptyCookie))
+			if err != nil || dec.BusyEgress {
+				t.Fatalf("empty-fingerprint cookie bypassed dedup: dec=%+v err=%v", dec, err)
+			}
+		}
+	})
+
+	t.Run("flagged device negative cache does not suppress clean peer with identical fingerprint", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:                           "hardening-secret",
+			Store:                            memory.New(),
+			BusyEgressThreshold:              2,
+			BusyEgressDeviceAge:              time.Hour,
+			BusyEgressDeduplicateFingerprint: true,
+			Now:                              func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sameFeats := reportFeatures(t, eng, hardeningRequest("", nil), "shared-img", nil)
+		otherFeats := reportFeatures(t, eng, hardeningRequest("", nil), "distinct-machine-profile", map[string]string{"gl": "99998888"})
+		reg := func(feats map[string]string) *http.Cookie {
+			rec := httptest.NewRecorder()
+			if _, _, _, _, err := eng.ProcessFingerReport(rec, hardeningRequest("", nil), "", feats); err != nil {
+				t.Fatal(err)
+			}
+			return deviceCookie(rec)
+		}
+		flaggedA := reg(sameFeats)
+		cleanB := reg(sameFeats)
+		cleanC := reg(otherFeats)
+
+		banReq := hardeningRequest("", flaggedA)
+		banReq.RemoteAddr = ""
+		if _, err := eng.BanVisitor(t.Context(), banReq, "test", "abuse", time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(2 * time.Hour)
+
+		// Flagged device A hits first (recording its own 1m flagged negative cache).
+		if dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", flaggedA)); err != nil || dec.BusyEgress {
+			t.Fatalf("flagged A should not activate busy egress: dec=%+v err=%v", dec, err)
+		}
+		// Clean peer B (same fingerprint as A) + clean peer C (distinct fingerprint) must still activate BusyEgress immediately.
+		for _, c := range []*http.Cookie{cleanB, cleanC} {
+			if _, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", c)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", cleanB))
+		if err != nil || !dec.BusyEgress {
+			t.Fatalf("clean peer B was suppressed by flagged device A's negative cache: dec=%+v err=%v", dec, err)
+		}
+	})
+}
+
+func TestBusyEgressIncompleteFingerprintStillChecksFlaggedAndSharedEgressTrust(t *testing.T) {
+	// P1-1: incomplete_fingerprint veto in AssessTrust must not skip Flagged check for BusyEgress.
+	t.Run("incomplete_fingerprint does not bypass 7d Flagged check", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:              "hardening-secret",
+			Store:               memory.New(),
+			BusyEgressThreshold: 2,
+			BusyEgressDeviceAge: time.Hour,
+			Trust:               opentivec.TrustConfig{MaxFeatureMissingRate: 0.5},
+			Now:                 func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sparse := func(gl string) *http.Cookie {
+			rec := httptest.NewRecorder()
+			req := hardeningRequest("", nil)
+			feats := eng.ParseFingerprint("gl:"+gl+",gp:22222222,gx:33333333,ft:44444444", req)
+			if _, _, _, _, err := eng.ProcessFingerReport(rec, req, "", feats); err != nil {
+				t.Fatal(err)
+			}
+			c := deviceCookie(rec)
+			banReq := hardeningRequest("", c)
+			banReq.RemoteAddr = ""
+			if _, err := eng.BanVisitor(t.Context(), banReq, "test", "abuse", time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			return c
+		}
+		d1 := sparse("11111111")
+		d2 := sparse("22222222")
+		now = now.Add(8 * time.Hour)
+		for _, c := range []*http.Cookie{d1, d2} {
+			dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", c))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec.Trust.VetoReason != "incomplete_fingerprint" {
+				t.Fatalf("expected incomplete_fingerprint trust veto, got %+v", dec.Trust)
+			}
+			if dec.BusyEgress {
+				t.Fatalf("flagged sparse device bypassed Flagged check and activated BusyEgress: %+v", dec)
+			}
+		}
+	})
+
+	// P1-3: shared-egress IP-only ban re-evaluation must preserve HasFingerprint and FeatureMissingRate.
+	t.Run("shared egress IP-only re-evaluation preserves fingerprint trust constraints", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		st := memory.New()
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:      "hardening-secret",
+			Store:       st,
+			SharedCIDRs: []string{busyEgressTestIP + "/32"},
+			Trust: opentivec.TrustConfig{
+				RequireFingerprint:    true,
+				MaxFeatureMissingRate: 0.5,
+			},
+			SubjectResolver: func(r *http.Request) string { return r.Header.Get("X-Verified-User") },
+			Now:             func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Register one complete-fingerprint device and one sparse-fingerprint device.
+		fullRec := httptest.NewRecorder()
+		if _, _, _, _, err := eng.ProcessFingerReport(fullRec, hardeningRequest("", nil), "", reportFeatures(t, eng, hardeningRequest("", nil), "full-dev", nil)); err != nil {
+			t.Fatal(err)
+		}
+		fullCookie := deviceCookie(fullRec)
+
+		sparseRec := httptest.NewRecorder()
+		sparseReq := hardeningRequest("", nil)
+		sparseFeats := eng.ParseFingerprint("gl:11111111,gp:22222222,gx:33333333,ft:44444444", sparseReq)
+		if _, _, _, _, err := eng.ProcessFingerReport(sparseRec, sparseReq, "", sparseFeats); err != nil {
+			t.Fatal(err)
+		}
+		sparseCookie := deviceCookie(sparseRec)
+
+		// Age both devices to established trust, then place an active collateral IP-only ban.
+		now = now.Add(24 * time.Hour)
+		if _, err := st.PutBan(t.Context(), opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{busyEgressIPRef()}, now); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Minute)
+		policy := opentivec.DefaultEgressIsolationPolicy()
+
+		// Complete-fingerprint device must stay protected (ActionAllow), not downgraded to missing_fingerprint.
+		decFull, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", fullCookie))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(decFull.Hits) != 1 || decFull.Trust.VetoReason != "active_ban" {
+			t.Fatalf("expected active IP ban hit for full device, got dec=%+v", decFull)
+		}
+		egFull := eng.EvaluateEgress(t.Context(), hardeningRequest("", fullCookie), decFull, opentivec.RiskSnapshot{}, "", policy)
+		if egFull.Action != opentivec.ActionAllow || !egFull.Protected {
+			t.Fatalf("complete-fingerprint device lost shared-egress protection: dec=%+v eg=%+v", decFull, egFull)
+		}
+
+		// Sparse-fingerprint device (even with a verified subject) must NOT be protected (ActionChallenge).
+		decSparse, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("alice", sparseCookie))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(decSparse.Hits) != 1 || decSparse.Trust.VetoReason != "active_ban" {
+			t.Fatalf("expected active IP ban hit for sparse device, got dec=%+v", decSparse)
+		}
+		egSparse := eng.EvaluateEgress(t.Context(), hardeningRequest("alice", sparseCookie), decSparse, opentivec.RiskSnapshot{}, "", policy)
+		if egSparse.Action != opentivec.ActionChallenge || egSparse.Protected {
+			t.Fatalf("sparse-fingerprint device bypassed incomplete_fingerprint under shared egress: dec=%+v eg=%+v", decSparse, egSparse)
 		}
 	})
 }
