@@ -446,7 +446,9 @@ func isEstablishedCleanEntity(in EgressEvaluationInput, trust TrustAssessment, h
 		return true
 	}
 	if in.HasDeviceIdentity && in.DeviceAge >= p.MinEstablishedDeviceAge {
-		return true
+		if in.TrustConfig == nil || !in.TrustConfig.RequireFingerprint || in.HasFingerprint {
+			return true
+		}
 	}
 	return false
 }

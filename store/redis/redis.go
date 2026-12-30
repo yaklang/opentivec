@@ -4753,11 +4753,38 @@ else
 end
 
 redis.call("ZREMRANGEBYSCORE", actKey, "-inf", cutoffMs)
+redis.call("HSET", slotKey, dev, slot)
+
+local devMembers = redis.call("ZRANGE", devKey, 0, -1)
+local allSlots = redis.call("HGETALL", slotKey)
+local slotByDev = {}
+for i = 1, #allSlots, 2 do
+	slotByDev[allSlots[i]] = allSlots[i + 1]
+end
+
+local actWithScores = redis.call("ZRANGE", actKey, 0, -1, "WITHSCORES")
+local bestBySlot = {}
+for i = 1, #actWithScores, 2 do
+	local d = actWithScores[i]
+	local sc = tonumber(actWithScores[i + 1]) or 0
+	local sl = slotByDev[d]
+	if not sl or sl == "" then
+		sl = d
+	end
+	local cur = bestBySlot[sl]
+	if not cur then
+		bestBySlot[sl] = {dev = d, score = sc}
+	elseif sc > cur.score or (sc == cur.score and d > cur.dev) then
+		redis.call("ZREM", actKey, cur.dev)
+		bestBySlot[sl] = {dev = d, score = sc}
+	else
+		redis.call("ZREM", actKey, d)
+	end
+end
+
 redis.call("ZREMRANGEBYRANK", actKey, 0, -(maxKeep + 1))
 
-redis.call("HSET", slotKey, dev, slot)
 local actMembers = redis.call("ZRANGE", actKey, 0, -1)
-local devMembers = redis.call("ZRANGE", devKey, 0, -1)
 local liveDevs = {}
 for i = 1, #devMembers do
 	liveDevs[devMembers[i]] = true
@@ -4765,31 +4792,13 @@ end
 for i = 1, #actMembers do
 	liveDevs[actMembers[i]] = true
 end
-
-local allSlots = redis.call("HGETALL", slotKey)
-local slotByDev = {}
-for i = 1, #allSlots, 2 do
-	local d = allSlots[i]
-	if liveDevs[d] then
-		slotByDev[d] = allSlots[i + 1]
-	else
+for d, _ in pairs(slotByDev) do
+	if not liveDevs[d] then
 		redis.call("HDEL", slotKey, d)
 	end
 end
 
-local seenSlots = {}
-local distinctCount = 0
-for i = 1, #actMembers do
-	local d = actMembers[i]
-	local sl = slotByDev[d]
-	if not sl or sl == "" then
-		sl = d
-	end
-	if not seenSlots[sl] then
-		seenSlots[sl] = true
-		distinctCount = distinctCount + 1
-	end
-end
+local distinctCount = #actMembers
 
 redis.call("PEXPIRE", devKey, windowMs)
 redis.call("PEXPIRE", slotKey, windowMs)

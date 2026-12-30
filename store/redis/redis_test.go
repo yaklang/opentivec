@@ -6010,6 +6010,26 @@ func TestRecordEgressDedupActivity(t *testing.T) {
 			if err != nil || !st.DeviceActive || st.ActiveDevices != 2 || !st.Busy {
 				t.Fatalf("m-real bucket2: st=%+v err=%v", st, err)
 			}
+
+			// 200 cloned devices sharing one slot must not evict earlier distinct real slots
+			// from the 64-entry active set.
+			tFlood := t3.Add(time.Minute)
+			for i := range 3 {
+				st, err := s.RecordEgressDedupActivity(ctx, "a.com", "ip4", fmt.Sprintf("real-%d", i), fmt.Sprintf("fp:real-%d", i), window, 5, 1, 0, tFlood.Add(time.Duration(i)*time.Second))
+				if err != nil || st.ActiveDevices != i+1 || st.Busy {
+					t.Fatalf("flood real-%d: st=%+v err=%v", i, st, err)
+				}
+			}
+			for i := range 200 {
+				st, err := s.RecordEgressDedupActivity(ctx, "a.com", "ip4", fmt.Sprintf("clone-%03d", i), "fp:clone", window, 5, 1, 0, tFlood.Add(time.Duration(10+i)*time.Second))
+				if err != nil || st.ActiveDevices != 4 || st.Busy {
+					t.Fatalf("flood clone-%d: st=%+v err=%v", i, st, err)
+				}
+			}
+			st, err = s.RecordEgressDedupActivity(ctx, "a.com", "ip4", "real-3", "fp:real-3", window, 5, 1, 0, tFlood.Add(250*time.Second))
+			if err != nil || st.ActiveDevices != 5 || !st.Busy {
+				t.Fatalf("flood 4th real: st=%+v err=%v", st, err)
+			}
 			if cluster {
 				for _, k := range mr.Keys() {
 					if strings.Contains(k, "egress:") && !isClusterTaggedKey(k) {

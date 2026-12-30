@@ -2071,8 +2071,6 @@ func (s *Store) recordEgressActivity(owner, ipDigest, deviceDigest, slot string,
 			delete(act.devices, dev)
 		}
 	}
-	evictOldest(act.devices, maxKeep)
-	act.expiresAt = now.Add(window)
 
 	activeCount := len(act.devices)
 	if dedup {
@@ -2082,6 +2080,29 @@ func (s *Store) recordEgressActivity(owner, ipDigest, deviceDigest, slot string,
 			s.egressSlots[k] = ss
 		}
 		ss.slots[deviceDigest] = slot
+		// Collapse duplicate devices sharing the same slot before truncating so a flood of
+		// cloned cookies can only occupy one active slot and never evict distinct real slots.
+		type bestEntry struct {
+			dev string
+			ts  int64
+		}
+		bestBySlot := make(map[string]bestEntry, len(act.devices))
+		for dev, ts := range act.devices {
+			sl := ss.slots[dev]
+			if sl == "" {
+				sl = dev
+			}
+			cur, ok := bestBySlot[sl]
+			if !ok {
+				bestBySlot[sl] = bestEntry{dev: dev, ts: ts}
+			} else if ts > cur.ts || (ts == cur.ts && dev > cur.dev) {
+				delete(act.devices, cur.dev)
+				bestBySlot[sl] = bestEntry{dev: dev, ts: ts}
+			} else {
+				delete(act.devices, dev)
+			}
+		}
+		evictOldest(act.devices, maxKeep)
 		for dev := range ss.slots {
 			if _, inAct := act.devices[dev]; !inAct {
 				if _, inDev := es.devices[dev]; !inDev {
@@ -2090,16 +2111,12 @@ func (s *Store) recordEgressActivity(owner, ipDigest, deviceDigest, slot string,
 			}
 		}
 		ss.expiresAt = now.Add(window)
-		seenSlots := make(map[string]struct{}, len(act.devices))
-		for dev := range act.devices {
-			sl := ss.slots[dev]
-			if sl == "" {
-				sl = dev
-			}
-			seenSlots[sl] = struct{}{}
-		}
-		activeCount = len(seenSlots)
+		activeCount = len(act.devices)
+	} else {
+		evictOldest(act.devices, maxKeep)
+		activeCount = len(act.devices)
 	}
+	act.expiresAt = now.Add(window)
 
 	if activeCount >= threshold {
 		s.egressBusy[k] = now.Add(window)

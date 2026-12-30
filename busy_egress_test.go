@@ -3,6 +3,7 @@ package opentivec_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -538,6 +539,77 @@ func TestBusyEgressFingerprintDeduplicationOptIn(t *testing.T) {
 		dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", cleanB))
 		if err != nil || !dec.BusyEgress {
 			t.Fatalf("clean peer B was suppressed by flagged device A's negative cache: dec=%+v err=%v", dec, err)
+		}
+	})
+	// 200 cloned anonymous cookies sharing one fingerprint must not evict 8 distinct real devices
+	// from the active deduplicated slot set.
+	t.Run("clone flood cannot evict distinct real slots", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+		st := memory.New()
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:                           "hardening-secret",
+			Store:                            st,
+			BusyEgressThreshold:              5,
+			BusyEgressDeviceAge:              time.Hour,
+			BusyEgressDeduplicateFingerprint: true,
+			Now:                              func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cloneFeats := reportFeatures(t, eng, hardeningRequest("", nil), "clone-fp", nil)
+		clones := make([]*http.Cookie, 200)
+		for i := range clones {
+			rec := httptest.NewRecorder()
+			if _, _, _, _, err := eng.ProcessFingerReport(rec, hardeningRequest("", nil), "", cloneFeats); err != nil {
+				t.Fatal(err)
+			}
+			clones[i] = deviceCookie(rec)
+		}
+		reals := make([]*http.Cookie, 8)
+		for i := range reals {
+			rec := httptest.NewRecorder()
+			feats := reportFeatures(t, eng, hardeningRequest("", nil), fmt.Sprintf("real-%d", i), map[string]string{"gl": fmt.Sprintf("%08x", 0x1000+i)})
+			if _, _, _, _, err := eng.ProcessFingerReport(rec, hardeningRequest("", nil), "", feats); err != nil {
+				t.Fatal(err)
+			}
+			reals[i] = deviceCookie(rec)
+		}
+
+		now = now.Add(2 * time.Hour)
+		// First 3 real devices arrive, then 200 clones flood the same egress IP, then 2 more real devices arrive.
+		for i := range 3 {
+			now = now.Add(time.Second)
+			if _, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", reals[i])); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range clones {
+			now = now.Add(time.Second)
+			if _, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", clones[i])); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 1 clone slot + 3 real slots = 4 < threshold 5 -> still not busy.
+		stats, err := eng.EgressStats(t.Context(), hardeningRequest("", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stats.ActiveDevices != 4 || stats.Busy {
+			t.Fatalf("after 3 real + 200 clones: stats=%+v, want active=4 busy=false", stats)
+		}
+		// 4th distinct real device brings distinct active slots to 5 -> busy!
+		now = now.Add(time.Second)
+		dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", reals[3]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats, err = eng.EgressStats(t.Context(), hardeningRequest("", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !stats.Busy || stats.ActiveDevices != 5 {
+			t.Fatalf("after 4th real device: stats=%+v dec.BusyEgress=%t, want active=5 busy=true", stats, dec.BusyEgress)
 		}
 	})
 }
