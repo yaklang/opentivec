@@ -28,6 +28,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -63,6 +64,7 @@ const (
 	maxChurnEvents         = 64
 	pendingPoll            = 2 * time.Millisecond
 	baselineAttempts       = 16
+	maxBaselineKeyPart     = 128
 )
 
 var (
@@ -324,6 +326,11 @@ func (s *Store) recKey(owner, deviceDigest string) string {
 }
 
 func (s *Store) baselineKey(owner, strongID string) string {
+	if len(owner) > maxBaselineKeyPart || len(strongID) > maxBaselineKeyPart ||
+		strings.HasPrefix(owner, "sha256:") || strings.HasPrefix(strongID, "sha256:") {
+		sum := sha256.Sum256([]byte(owner + "\x00" + strongID))
+		return s.prefix + "ident:base2:" + s.tag(hex.EncodeToString(sum[:]))
+	}
 	return s.prefix + "ident:base:" + s.tag(owner+":"+strongID)
 }
 

@@ -145,3 +145,50 @@ func TestSharedBaselineAcceptsOversizedStoredValues(t *testing.T) {
 		t.Fatal("stored record was not reduced")
 	}
 }
+
+func TestSharedBaselineBoundsOwnerAndStrongID(t *testing.T) {
+	now := time.Date(2026, 12, 12, 2, 0, 0, 0, time.UTC)
+	longA := strings.Repeat("a", 4*maxRetainedBytes) + ".1"
+	longB := strings.Repeat("a", 4*maxRetainedBytes) + ".2"
+	longID := "sub:" + strings.Repeat("b", 4*maxRetainedBytes)
+
+	var seenOwners, seenIDs []string
+	store := recordStore{}
+	recorder := baselineFuncStore(func(ctx context.Context, owner, strongID string, ttl time.Duration, update func([]byte) []byte) error {
+		seenOwners = append(seenOwners, owner)
+		seenIDs = append(seenIDs, strongID)
+		return store.UpdateIdentityBaseline(ctx, owner, strongID, ttl, update)
+	})
+
+	er := NewEntityResolver(ResolverConfig{DriftConfirmHits: 1})
+	mac := ClientProfile{OSFamily: "macos", BrowserFamily: "chrome"}
+	win := ClientProfile{OSFamily: "windows", BrowserFamily: "firefox"}
+
+	if res, err := er.resolveStrongShared(t.Context(), recorder, longA, longID, mac, now); err != nil || res.DriftDetected {
+		t.Fatalf("first longA: res=%+v err=%v", res, err)
+	}
+	if len(seenOwners) != 1 || len(seenOwners[0]) > maxRetainedBytes || len(seenIDs[0]) > maxRetainedBytes {
+		t.Fatalf("oversized key parts passed to store: owner=%d strongID=%d", len(seenOwners[0]), len(seenIDs[0]))
+	}
+	// Distinct oversized owners stay isolated.
+	if res, err := er.resolveStrongShared(t.Context(), recorder, longB, longID, win, now); err != nil || res.DriftDetected {
+		t.Fatalf("longB collided with longA: res=%+v err=%v", res, err)
+	}
+	// A literal owner equal to the bounded digest of longA does not collide with longA.
+	if res, err := er.resolveStrongShared(t.Context(), recorder, seenOwners[0], longID, win, now); err != nil || res.DriftDetected {
+		t.Fatalf("literal digest owner collided with longA: res=%+v err=%v", res, err)
+	}
+	// Normal short owner and strongID are passed unchanged.
+	if _, err := er.resolveStrongShared(t.Context(), recorder, "app", "sub:a", mac, now); err != nil {
+		t.Fatal(err)
+	}
+	if seenOwners[len(seenOwners)-1] != "app" || seenIDs[len(seenIDs)-1] != "sub:a" {
+		t.Fatalf("short key parts changed: owner=%q strongID=%q", seenOwners[len(seenOwners)-1], seenIDs[len(seenIDs)-1])
+	}
+}
+
+type baselineFuncStore func(ctx context.Context, owner, strongID string, ttl time.Duration, update func([]byte) []byte) error
+
+func (f baselineFuncStore) UpdateIdentityBaseline(ctx context.Context, owner, strongID string, ttl time.Duration, update func([]byte) []byte) error {
+	return f(ctx, owner, strongID, ttl, update)
+}

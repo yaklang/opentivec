@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -156,4 +157,59 @@ func TestUpdateIdentityBaseline(t *testing.T) {
 	}
 	wg.Wait()
 	update("++++++++", "")
+}
+
+func TestUpdateIdentityBaselineBoundsKeyLength(t *testing.T) {
+	ctx := context.Background()
+	longA := strings.Repeat("a", 512) + ".1"
+	longB := strings.Repeat("a", 512) + ".2"
+	longID := "device:" + strings.Repeat("b", 512)
+
+	for _, tagged := range []bool{false, true} {
+		t.Run(map[bool]string{false: "plain", true: "cluster_tags"}[tagged], func(t *testing.T) {
+			s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+			write := func(owner, id, val string) {
+				t.Helper()
+				if err := s.UpdateIdentityBaseline(ctx, owner, id, time.Minute, func([]byte) []byte { return []byte(val) }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := func(owner, id string) string {
+				t.Helper()
+				var got string
+				if err := s.UpdateIdentityBaseline(ctx, owner, id, time.Minute, func(prev []byte) []byte {
+					got = string(prev)
+					return prev
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+
+			// Normal short inputs keep the existing key layout.
+			write("example.com", "subject:d1", "short")
+			wantShort := "otv:ident:base:example.com:subject:d1"
+			if tagged {
+				wantShort = "otv:ident:base:{example.com:subject:d1}"
+			}
+			if !mr.Exists(wantShort) {
+				t.Fatalf("expected existing short key %q, keys=%v", wantShort, mr.Keys())
+			}
+
+			// Oversized inputs produce bounded, distinct keys.
+			write(longA, longID, "A")
+			write(longB, longID, "B")
+			if got := read(longA, longID); got != "A" {
+				t.Fatalf("longA = %q, want A", got)
+			}
+			if got := read(longB, longID); got != "B" {
+				t.Fatalf("longB = %q, want B", got)
+			}
+			for _, k := range mr.Keys() {
+				if len(k) > 128 {
+					t.Errorf("redis baseline key too long (%d bytes): %q", len(k), k[:64])
+				}
+			}
+		})
+	}
 }

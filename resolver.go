@@ -384,6 +384,17 @@ func retained(s string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+// boundedBaselinePart bounds an owner or strongID passed to an IdentityBaselineStore
+// while keeping normal short values unchanged and preventing collisions with literal
+// digest-prefixed values.
+func boundedBaselinePart(s string) string {
+	if len(s) <= maxRetainedBytes && !strings.HasPrefix(s, "sha256:") {
+		return strings.Clone(s)
+	}
+	sum := sha256.Sum256([]byte(s))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
 // retained returns p with every string in the form the resolver keeps.
 func (p ClientProfile) retained() ClientProfile {
 	p.JA4Stable = retained(p.JA4Stable)
@@ -482,7 +493,7 @@ func (er *EntityResolver) resolveStrongShared(ctx context.Context, store Identit
 
 	var next strongBaseline
 	var reason string
-	err := store.UpdateIdentityBaseline(ctx, owner, strongID, er.cfg.Window, func(prev []byte) []byte {
+	err := store.UpdateIdentityBaseline(ctx, boundedBaselinePart(owner), boundedBaselinePart(strongID), er.cfg.Window, func(prev []byte) []byte {
 		next = initial
 		var rec baselineRecord
 		if json.Unmarshal(prev, &rec) == nil && rec.Version == baselineRecordVersion {
