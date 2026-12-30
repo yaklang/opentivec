@@ -178,12 +178,18 @@ func TestSharedBaselineBoundsOwnerAndStrongID(t *testing.T) {
 	if res, err := er.resolveStrongShared(t.Context(), recorder, seenOwners[0], longID, win, now); err != nil || res.DriftDetected {
 		t.Fatalf("literal digest owner collided with longA: res=%+v err=%v", res, err)
 	}
-	// Normal short owner and strongID are passed unchanged.
+	// Normal short owner and strongID (including host:port values like "sha256:443") are passed unchanged.
 	if _, err := er.resolveStrongShared(t.Context(), recorder, "app", "sub:a", mac, now); err != nil {
 		t.Fatal(err)
 	}
 	if seenOwners[len(seenOwners)-1] != "app" || seenIDs[len(seenIDs)-1] != "sub:a" {
 		t.Fatalf("short key parts changed: owner=%q strongID=%q", seenOwners[len(seenOwners)-1], seenIDs[len(seenIDs)-1])
+	}
+	if _, err := er.resolveStrongShared(t.Context(), recorder, "sha256:443", "sub:a", mac, now); err != nil {
+		t.Fatal(err)
+	}
+	if seenOwners[len(seenOwners)-1] != "sha256:443" {
+		t.Fatalf("short host:port owner changed: owner=%q, want %q", seenOwners[len(seenOwners)-1], "sha256:443")
 	}
 }
 

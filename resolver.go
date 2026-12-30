@@ -384,15 +384,35 @@ func retained(s string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+// isSHA256Digest reports whether s has the exact shape produced by boundedBaselinePart.
+func isSHA256Digest(s string) bool {
+	if len(s) != len("sha256:")+sha256.Size*2 || !strings.HasPrefix(s, "sha256:") {
+		return false
+	}
+	for i := len("sha256:"); i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // boundedBaselinePart bounds an owner or strongID passed to an IdentityBaselineStore
 // while keeping normal short values unchanged and preventing collisions with literal
-// digest-prefixed values.
+// digest-shaped values.
 func boundedBaselinePart(s string) string {
-	if len(s) <= maxRetainedBytes && !strings.HasPrefix(s, "sha256:") {
+	if len(s) <= maxRetainedBytes && !isSHA256Digest(s) {
 		return strings.Clone(s)
 	}
 	sum := sha256.Sum256([]byte(s))
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// selfBoundingBaselineStore is implemented by IdentityBaselineStore backends (such as
+// store/redis) that bound oversized keys themselves and migrate legacy baseline keys.
+type selfBoundingBaselineStore interface {
+	BoundsIdentityBaselineKeys() bool
 }
 
 // retained returns p with every string in the form the resolver keeps.
@@ -493,7 +513,12 @@ func (er *EntityResolver) resolveStrongShared(ctx context.Context, store Identit
 
 	var next strongBaseline
 	var reason string
-	err := store.UpdateIdentityBaseline(ctx, boundedBaselinePart(owner), boundedBaselinePart(strongID), er.cfg.Window, func(prev []byte) []byte {
+	storeOwner, storeID := owner, strongID
+	if sb, ok := store.(selfBoundingBaselineStore); !ok || !sb.BoundsIdentityBaselineKeys() {
+		storeOwner = boundedBaselinePart(owner)
+		storeID = boundedBaselinePart(strongID)
+	}
+	err := store.UpdateIdentityBaseline(ctx, storeOwner, storeID, er.cfg.Window, func(prev []byte) []byte {
 		next = initial
 		var rec baselineRecord
 		if json.Unmarshal(prev, &rec) == nil && rec.Version == baselineRecordVersion {

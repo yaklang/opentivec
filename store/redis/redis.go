@@ -62,9 +62,10 @@ const (
 	maxProbationsPerDevice = 16
 	minEgressTracked       = 64
 	maxChurnEvents         = 64
-	pendingPoll            = 2 * time.Millisecond
-	baselineAttempts       = 16
-	maxBaselineKeyPart     = 128
+	pendingPoll              = 2 * time.Millisecond
+	baselineAttempts         = 16
+	maxBaselineKeyPart       = 128
+	maxLegacyBaselineKeyPart = 4096
 )
 
 var (
@@ -332,13 +333,22 @@ func (s *Store) recKey(owner, deviceDigest string) string {
 	return s.prefix + "dev:probation:" + s.tag(owner+":"+deviceDigest)
 }
 
+// BoundsIdentityBaselineKeys reports that UpdateIdentityBaseline bounds oversized
+// owner and strongID values itself and migrates legacy ident:base: keys on read.
+func (s *Store) BoundsIdentityBaselineKeys() bool {
+	return true
+}
+
+func (s *Store) legacyBaselineKey(owner, strongID string) string {
+	return s.prefix + "ident:base:" + s.tag(owner+":"+strongID)
+}
+
 func (s *Store) baselineKey(owner, strongID string) string {
-	if len(owner) > maxBaselineKeyPart || len(strongID) > maxBaselineKeyPart ||
-		strings.HasPrefix(owner, "sha256:") || strings.HasPrefix(strongID, "sha256:") {
+	if len(owner) > maxBaselineKeyPart || len(strongID) > maxBaselineKeyPart {
 		sum := sha256.Sum256([]byte(owner + "\x00" + strongID))
 		return s.prefix + "ident:base2:" + s.tag(hex.EncodeToString(sum[:]))
 	}
-	return s.prefix + "ident:base:" + s.tag(owner+":"+strongID)
+	return s.legacyBaselineKey(owner, strongID)
 }
 
 func (s *Store) egressDevKey(owner, ipDigest string) string {
@@ -393,10 +403,12 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	}
 
 	pointers := make([]string, len(localIDs))
+	ownerKeys := make([]string, len(localIDs))
 	for i, id := range localIDs {
 		pointers[i] = s.idKey(scope, id)
+		ownerKeys[i] = s.idOwnerKey(scope, id)
 	}
-	pointed, lasts, err := readPointers(ctx, s.client, pointers)
+	pointed, lasts, lastOwners, err := readPointersAndOwners(ctx, s.client, pointers, ownerKeys)
 	if err != nil {
 		return "", "", err
 	}
@@ -467,7 +479,8 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	limits := make([]time.Duration, len(localIDs))
 	owners := recorded.byIdentifier(known)
 	sources := make(map[string]activeBan)
-	moved := make(map[string][]opentivec.Identifier) // Active entity -> identifiers leaving it.
+	moved := make(map[string][]opentivec.Identifier)      // Active entity -> identifiers leaving it.
+	staleMoved := make(map[string][]opentivec.Identifier) // Older entity -> expired identifiers leaving it.
 	for i := range localIDs {
 		localIDs[i].TTLMs = scaleTTL(localIDs[i].TTLMs, level)
 		source, _ := pointed[i].(string)
@@ -486,12 +499,17 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 			owners[key] = addOwners(owners[key], others.of(localIDs[i]))
 			sources[source] = current
 			moved[source] = append(moved[source], localIDs[i])
+		} else if current.leftMs <= 0 {
+			if prevOwner, _, _ := parseIDOwner(lastOwners[i]); prevOwner != "" && prevOwner != entity {
+				staleMoved[prevOwner] = append(staleMoved[prevOwner], localIDs[i])
+			}
 		}
 		expiresMs = max(expiresMs, nowMs+localIDs[i].TTLMs)
 	}
 	merged, added := mergeIdentifiers(known, localIDs)
 	encoded, _ := json.Marshal(merged)
 	entityTTL := max(time.Duration(expiresMs-nowMs)*time.Millisecond, time.Second)
+	ownerTTL := max(entityTTL, historyWindow)
 
 	setEntity := func(pipe goredis.Pipeliner) {
 		pipe.HSet(ctx, s.entityKey(entity),
@@ -515,15 +533,19 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	setPointers := func(pipe goredis.Pipeliner) {
 		for _, id := range localIDs {
 			ttl := time.Duration(id.TTLMs) * time.Millisecond
+			claimedMs := createdMs
+			if ms, ok := since[memberKey(id)]; ok {
+				claimedMs = ms
+			}
 			pipe.Set(ctx, s.idKey(scope, id), entity, ttl)
-			pipe.Set(ctx, s.idOwnerKey(scope, id), entity, max(ttl, historyWindow))
+			pipe.Set(ctx, s.idOwnerKey(scope, id), formatIDOwner(entity, claimedMs), ownerTTL)
 		}
 		pipe.ZAdd(ctx, s.indexKey(scope), goredis.Z{Score: float64(expiresMs), Member: entity})
 		pipe.ZRemRangeByScore(ctx, s.indexKey(scope), "-inf", strconv.FormatInt(nowMs, 10))
 	}
 
 	if target == "" {
-		if err := s.createBan(ctx, entity, graceKeys, pointers, entities, history, level, setEntity, setPointers); err != nil {
+		if err := s.createBan(ctx, entity, graceKeys, pointers, entities, history, level, staleMoved, setEntity, setPointers); err != nil {
 			return "", "", err
 		}
 		return entity, "", nil
@@ -536,8 +558,16 @@ func (s *Store) tryPutBan(ctx context.Context, ban opentivec.Ban, ids []opentive
 	update := pointerUpdate{keys: pointers, read: pointed, limits: limits, sources: sources, moved: moved, history: history, write: setPointers}
 	entity, err = s.commitBan(ctx, entity, active[entity], graceKeys, update, func(hash, refs goredis.Pipeliner) {
 		setEntity(hash)
+		for _, id := range known {
+			if !slices.ContainsFunc(localIDs, func(cur opentivec.Identifier) bool { return memberKey(cur) == memberKey(id) }) {
+				refreshOwnerTTLScript.Eval(ctx, refs, []string{s.idOwnerKey(scope, id)}, entity, ownerTTL.Milliseconds())
+			}
+		}
 		for source, ids := range moved {
 			s.removeIdentifiers(ctx, refs, source, sources[source].fields, ids)
+		}
+		for prev, gone := range staleMoved {
+			s.queueRemoval(ctx, refs, prev, nil, 0, gone)
 		}
 	})
 	return entity, target, err
@@ -741,9 +771,48 @@ func addOwners(owners, more []string) []string {
 	return out
 }
 
+func formatIDOwner(entity string, claimedMs int64) string {
+	return entity + ":" + strconv.FormatInt(claimedMs, 10)
+}
+
+func parseIDOwner(raw string) (entity string, claimedMs int64, hasMs bool) {
+	if raw == "" {
+		return "", 0, false
+	}
+	if i := strings.LastIndexByte(raw, ':'); i > 0 {
+		if ms, err := strconv.ParseInt(raw[i+1:], 10, 64); err == nil {
+			return raw[:i], ms, true
+		}
+	}
+	return raw, 0, false
+}
+
+// refreshOwnerTTLScript extends an idowner key's TTL while it still belongs to ARGV[1],
+// so the ownership record outlives renewals of that entity via other members.
+var refreshOwnerTTLScript = goredis.NewScript(`
+local cur = redis.call("GET", KEYS[1])
+if not cur or cur == "" then
+	return 0
+end
+local owner = string.match(cur, "^(.*):%d+$") or cur
+if owner == ARGV[1] then
+	local ttl = redis.call("PTTL", KEYS[1])
+	local want = tonumber(ARGV[2])
+	if ttl >= 0 and ttl < want then
+		redis.call("PEXPIRE", KEYS[1], want)
+	end
+end
+return 0
+`)
+
 // readPointers returns the entity that each pointer references, or nil, and how long the
 // pointer lasts.
 func readPointers(ctx context.Context, client goredis.Cmdable, keys []string) ([]any, []time.Duration, error) {
+	values, lasts, _, err := readPointersAndOwners(ctx, client, keys, nil)
+	return values, lasts, err
+}
+
+func readPointersAndOwners(ctx context.Context, client goredis.Cmdable, keys, ownerKeys []string) ([]any, []time.Duration, []string, error) {
 	pipe := client.Pipeline()
 	gets := make([]*goredis.StringCmd, len(keys))
 	ttls := make([]*goredis.DurationCmd, len(keys))
@@ -751,8 +820,12 @@ func readPointers(ctx context.Context, client goredis.Cmdable, keys []string) ([
 		gets[i] = pipe.Get(ctx, key)
 		ttls[i] = pipe.PTTL(ctx, key)
 	}
+	ownerGets := make([]*goredis.StringCmd, len(ownerKeys))
+	for i, key := range ownerKeys {
+		ownerGets[i] = pipe.Get(ctx, key)
+	}
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	values := make([]any, len(keys))
 	lasts := make([]time.Duration, len(keys))
@@ -762,14 +835,25 @@ func readPointers(ctx context.Context, client goredis.Cmdable, keys []string) ([
 			continue
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if lasts[i], err = ttls[i].Result(); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		values[i] = value
 	}
-	return values, lasts, nil
+	owners := make([]string, len(ownerKeys))
+	for i := range ownerKeys {
+		val, err := ownerGets[i].Result()
+		if errors.Is(err, goredis.Nil) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		owners[i] = val
+	}
+	return values, lasts, owners, nil
 }
 
 // pointerUpdate replaces pointers of one scope, based on a snapshot of them and of the
@@ -828,7 +912,7 @@ func (s *Store) checkSnapshot(ctx context.Context, client goredis.Cmdable, u poi
 
 // createBan publishes a new entity and counts its offenses, unless the pointers no longer
 // reference exactly the inactive entities in stale or the history no longer yields level.
-func (s *Store) createBan(ctx context.Context, entity string, graceKeys, pointers, stale, history []string, level int, setEntity, setPointers func(goredis.Pipeliner)) error {
+func (s *Store) createBan(ctx context.Context, entity string, graceKeys, pointers, stale, history []string, level int, staleMoved map[string][]opentivec.Identifier, setEntity, setPointers func(goredis.Pipeliner)) error {
 	watch := pointers
 	if s.clusterHashTags {
 		active, err := graceActive(ctx, s.client, graceKeys)
@@ -886,6 +970,9 @@ func (s *Store) createBan(ctx context.Context, entity string, graceKeys, pointer
 			for _, key := range history {
 				recordHistory(ctx, pipe, key)
 			}
+			for prev, gone := range staleMoved {
+				s.queueRemoval(ctx, pipe, prev, nil, 0, gone)
+			}
 			return nil
 		})
 		return err
@@ -901,6 +988,15 @@ func (s *Store) createBan(ctx context.Context, entity string, graceKeys, pointer
 	}
 	if err != nil {
 		return err
+	}
+	if len(staleMoved) > 0 {
+		pipe := s.client.Pipeline()
+		for prev, gone := range staleMoved {
+			s.queueRemoval(ctx, pipe, prev, nil, 0, gone)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return err
+		}
 	}
 	return s.recordUnrecorded(ctx, entity)
 }
@@ -1485,7 +1581,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 		leftMs := ban.pointerLeftMs(pttl)
 
 		toKey := s.idKey(scope, to)
-		pointed, lasts, err := readPointers(ctx, s.client, []string{toKey})
+		pointed, lasts, toLastOwners, err := readPointersAndOwners(ctx, s.client, []string{toKey}, []string{s.idOwnerKey(scope, to)})
 		if err != nil {
 			return err
 		}
@@ -1497,6 +1593,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 		toOwners := recorded.of(from)
 		sources := make(map[string]activeBan)
 		moved := make(map[string][]opentivec.Identifier)
+		stalePrev := ""
 		source, _ := pointed[0].(string)
 		current := ban
 		if source != "" && source != entity {
@@ -1513,6 +1610,10 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 			toOwners = addOwners(toOwners, others.of(to))
 			sources[source] = current
 			moved[source] = []opentivec.Identifier{to}
+		} else if source == "" || current.leftMs <= 0 {
+			if prevOwner, _, _ := parseIDOwner(toLastOwners[0]); prevOwner != "" && prevOwner != entity {
+				stalePrev = prevOwner
+			}
 		}
 		leftMs = max(leftMs, current.pointerLeftMs(lasts[0]))
 		left := time.Duration(leftMs) * time.Millisecond
@@ -1541,6 +1642,12 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 		if moving {
 			limit = lasts[0] // Any extension changes the entity being left.
 		}
+		entLeftMs := max(ban.leftMs, leftMs)
+		ownerTTL := max(time.Duration(entLeftMs)*time.Millisecond, historyWindow)
+		claimedMs := createdMs
+		if ms, ok := since[memberKey(to)]; ok {
+			claimedMs = ms
+		}
 		update := pointerUpdate{
 			keys:    []string{fromKey, toKey},
 			read:    []any{entity, pointed[0]},
@@ -1552,7 +1659,7 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 					pipe.ZAdd(ctx, s.indexKey(scope), goredis.Z{Score: float64(nowMs + leftMs), Member: entity})
 				}
 				pipe.Set(ctx, toKey, entity, left)
-				pipe.Set(ctx, s.idOwnerKey(scope, to), entity, max(left, historyWindow))
+				pipe.Set(ctx, s.idOwnerKey(scope, to), formatIDOwner(entity, claimedMs), ownerTTL)
 			},
 		}
 		_, err = s.commitBan(ctx, entity, ban, nil, update, func(hash, refs goredis.Pipeliner) {
@@ -1565,9 +1672,17 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 			if leftMs > ban.leftMs {
 				hash.HSet(ctx, s.entityKey(entity), "expires_ms", nowMs+leftMs)
 				hash.PExpire(ctx, s.entityKey(entity), left)
+				for _, id := range known {
+					if memberKey(id) != memberKey(to) {
+						refreshOwnerTTLScript.Eval(ctx, refs, []string{s.idOwnerKey(scope, id)}, entity, ownerTTL.Milliseconds())
+					}
+				}
 			}
 			if moving {
 				s.removeIdentifiers(ctx, refs, source, current.fields, moved[source])
+			}
+			if stalePrev != "" {
+				s.queueRemoval(ctx, refs, stalePrev, nil, 0, []opentivec.Identifier{to})
 			}
 		})
 		if err != nil {
@@ -1579,10 +1694,15 @@ func (s *Store) InheritBan(ctx context.Context, host, tenant string, from, to op
 }
 
 // A later ban can reassign an identifier to another entity, so an identifier is
-// released only when its pointer (KEYS[1]) is gone or references the lifted entity
-// and, for regular bans (ARGV[5] == "1"), its last-owner key (KEYS[2]) is absent
-// or also references the lifted entity. KEYS[2] is left intact so lifting an older
-// entity later still sees the reassignment and retried lifts remain idempotent.
+// released only when:
+//   - its live pointer (KEYS[1]) points to the lifted entity (taking precedence over any
+//     stale last-owner record written before an older binary created this entity), OR
+//   - its live pointer is gone and, for regular bans (ARGV[5] == "1"), its last-owner key
+//     (KEYS[2]) is absent, references the lifted entity, or carries a strictly older claim
+//     timestamp than ARGV[6].
+// When a regular ban releases an identifier, KEYS[2] is updated to ARGV[1]:ARGV[6] with
+// at least ARGV[7] ms TTL so stale records are healed, older entities lifted later still
+// see the reassignment, and retried lifts remain idempotent.
 // Without cluster hash tags, history, edge and release keys are updated atomically too:
 // KEYS[1] and KEYS[3..ARGV[4]] are deleted and a key after them receives the release mark.
 var releaseIdentifierScript = goredis.NewScript(`
@@ -1590,13 +1710,35 @@ local owner = redis.call("GET", KEYS[1])
 if owner and owner ~= ARGV[1] then
 	return 0
 end
-if ARGV[5] == "1" then
-	local lastOwner = redis.call("GET", KEYS[2])
-	if lastOwner and lastOwner ~= ARGV[1] then
-		return 0
+local checkLast = ARGV[5] == "1"
+if checkLast and not owner then
+	local raw = redis.call("GET", KEYS[2])
+	if raw and raw ~= "" then
+		local lastOwner, lastMsStr = string.match(raw, "^(.*):(%d+)$")
+		local lastMs = tonumber(lastMsStr)
+		if not lastOwner then
+			lastOwner = raw
+		end
+		local claimedMs = tonumber(ARGV[6])
+		if lastOwner ~= ARGV[1] then
+			if (not lastMs) or (not claimedMs) or lastMs >= claimedMs then
+				return 0
+			end
+		end
 	end
 end
 redis.call("DEL", KEYS[1])
+if checkLast then
+	local ownerVal = ARGV[1] .. ":" .. ARGV[6]
+	local cur = redis.call("GET", KEYS[2])
+	local curPttl = redis.call("PTTL", KEYS[2])
+	local wantPttl = tonumber(ARGV[7])
+	if cur ~= ownerVal then
+		redis.call("SET", KEYS[2], ownerVal, "PX", math.max(wantPttl, curPttl))
+	elseif curPttl >= 0 and curPttl < wantPttl then
+		redis.call("PEXPIRE", KEYS[2], wantPttl)
+	end
+end
 local deletions = tonumber(ARGV[4])
 for i = 3, deletions do
 	redis.call("DEL", KEYS[i])
@@ -1606,6 +1748,124 @@ if KEYS[deletions + 1] then
 end
 return 1
 `)
+
+// reassignedWithoutOwnerKey returns indices of ids whose pointer and idowner keys are both
+// absent (e.g. pre-upgrade entities) yet another active regular entity in scope claimed the
+// same identifier more recently.
+func (s *Store) reassignedWithoutOwnerKey(ctx context.Context, scope, entityID string, fields map[string]string, since map[string]int64, ids []opentivec.Identifier, now time.Time) (map[int]bool, error) {
+	pipe := s.client.Pipeline()
+	ptrCmds := make([]*goredis.StringCmd, len(ids))
+	ownerCmds := make([]*goredis.StringCmd, len(ids))
+	for i, id := range ids {
+		ptrCmds[i] = pipe.Get(ctx, s.idKey(scope, id))
+		ownerCmds[i] = pipe.Get(ctx, s.idOwnerKey(scope, id))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return nil, err
+	}
+
+	ambiguous := make(map[string]int)
+	for i, id := range ids {
+		if ptrCmds[i].Val() == "" && ownerCmds[i].Val() == "" {
+			ambiguous[memberKey(id)] = i
+		}
+	}
+	if len(ambiguous) == 0 {
+		return nil, nil
+	}
+
+	nowMs := now.UnixMilli()
+	otherIDs, err := s.client.ZRangeByScore(ctx, s.indexKey(scope), &goredis.ZRangeBy{
+		Min: "(" + strconv.FormatInt(nowMs, 10),
+		Max: "+inf",
+	}).Result()
+	if err != nil {
+		return nil, err
+	}
+	otherIDs = slices.DeleteFunc(otherIDs, func(id string) bool { return id == entityID })
+	if len(otherIDs) == 0 {
+		return nil, nil
+	}
+
+	pipe = s.client.Pipeline()
+	otherCmds := make([]*goredis.MapStringStringCmd, len(otherIDs))
+	for i, oid := range otherIDs {
+		otherCmds[i] = pipe.HGetAll(ctx, s.entityKey(oid))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return nil, err
+	}
+
+	type candidate struct {
+		id      string
+		members []opentivec.Identifier
+		matched []int
+		ptrs    []*goredis.StringCmd
+	}
+	var candidates []candidate
+	for i, oid := range otherIDs {
+		of := otherCmds[i].Val()
+		if len(of) == 0 || of["scored_key"] != "" {
+			continue
+		}
+		expMs, _ := strconv.ParseInt(of["expires_ms"], 10, 64)
+		if expMs <= nowMs {
+			continue
+		}
+		var otherMembers []opentivec.Identifier
+		if err := json.Unmarshal([]byte(of["ids"]), &otherMembers); err != nil {
+			continue
+		}
+		otherSince, _ := entitySince(of)
+		var matched []int
+		for _, m := range otherMembers {
+			idx, ok := ambiguous[memberKey(m)]
+			if !ok {
+				continue
+			}
+			myClaimed := earliestSince(fields, since, ids[idx])
+			otherClaimed := earliestSince(of, otherSince, m)
+			if otherClaimed > myClaimed || (otherClaimed == myClaimed && oid > entityID) {
+				matched = append(matched, idx)
+			}
+		}
+		if len(matched) > 0 {
+			candidates = append(candidates, candidate{id: oid, members: otherMembers, matched: matched})
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	// Only skip when the newer candidate entity still has at least one active pointer.
+	pipe = s.client.Pipeline()
+	for i := range candidates {
+		candidates[i].ptrs = make([]*goredis.StringCmd, len(candidates[i].members))
+		for j, m := range candidates[i].members {
+			candidates[i].ptrs[j] = pipe.Get(ctx, s.idKey(scope, m))
+		}
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+		return nil, err
+	}
+
+	skipped := make(map[int]bool)
+	for _, c := range candidates {
+		active := false
+		for _, cmd := range c.ptrs {
+			if cmd.Val() == c.id {
+				active = true
+				break
+			}
+		}
+		if active {
+			for _, idx := range c.matched {
+				skipped[idx] = true
+			}
+		}
+	}
+	return skipped, nil
+}
 
 // LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
 // and writes a 10-minute release mark for its identifiers in the ban's scope. History and edges
@@ -1669,13 +1929,24 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	}
 
 	nowMsStr := strconv.FormatInt(now.UnixMilli(), 10)
+	since, _ := entitySince(fields)
 	checkLastOwner := "1"
 	if fields["scored_key"] != "" {
 		checkLastOwner = "0"
 	}
+	var skipped map[int]bool
+	if checkLastOwner == "1" && len(ids) > 0 {
+		skipped, err = s.reassignedWithoutOwnerKey(ctx, entScope, entityID, fields, since, ids, now)
+		if err != nil {
+			return nil, err
+		}
+	}
 	released := make([]*goredis.Cmd, len(ids))
 	release := func(refs goredis.Pipeliner) {
 		for i, id := range ids {
+			if skipped[i] {
+				continue
+			}
 			keys := []string{s.idKey(entScope, id), s.idOwnerKey(entScope, id)}
 			if !s.clusterHashTags {
 				for _, owner := range owners.of(id) {
@@ -1686,7 +1957,10 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 			if !s.clusterHashTags && releaseScope != "" {
 				keys = append(keys, s.releaseKey(releaseScope, id))
 			}
-			released[i] = releaseIdentifierScript.Eval(ctx, refs, keys, entityID, nowMsStr, releaseTTL.Milliseconds(), deletions, checkLastOwner)
+			claimedMs := earliestSince(fields, since, id)
+			released[i] = releaseIdentifierScript.Eval(ctx, refs, keys,
+				entityID, nowMsStr, releaseTTL.Milliseconds(), deletions, checkLastOwner,
+				strconv.FormatInt(claimedMs, 10), historyWindow.Milliseconds())
 		}
 		refs.ZRem(ctx, s.indexKey(entScope), entityID)
 		if scope != entScope {
@@ -1715,7 +1989,7 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	// These keys can live in different slots from the pointer.
 	pipe := s.client.Pipeline()
 	for i, id := range ids {
-		if released[i].Val() != int64(1) {
+		if released[i] == nil || released[i].Val() != int64(1) {
 			continue
 		}
 		for _, owner := range owners.of(id) {
@@ -1784,7 +2058,30 @@ func (s *Store) ListBans(ctx context.Context, scope string, now time.Time) ([]op
 		return nil, err
 	}
 
-	out := make([]opentivec.BanRecord, 0, len(entityIDs))
+	type memberClaim struct {
+		entityID   string
+		activePtr  bool
+		exactOwner bool
+		claimedMs  int64
+	}
+	betterClaim := func(a, b memberClaim) bool {
+		if a.activePtr != b.activePtr {
+			return a.activePtr
+		}
+		if a.exactOwner != b.exactOwner {
+			return a.exactOwner
+		}
+		if a.claimedMs != b.claimedMs {
+			return a.claimedMs > b.claimedMs
+		}
+		return a.entityID > b.entityID
+	}
+
+	// First pass: find active entities and pick the single owning regular entity for each
+	// member, deduplicating pre-upgrade or expired-owner-key duplicates by claim timestamp.
+	activeEntity := make([]bool, len(entityIDs))
+	sinceByEntity := make([]map[string]int64, len(entityIDs))
+	winners := make(map[string]memberClaim)
 	for i, id := range entityIDs {
 		fields := cmds[i].Val()
 		if len(fields) == 0 {
@@ -1794,25 +2091,73 @@ func (s *Store) ListBans(ctx context.Context, scope string, now time.Time) ([]op
 		if expiresMs <= nowMs {
 			continue
 		}
-		createdMs, _ := strconv.ParseInt(fields["created_ms"], 10, 64)
-		level, _ := strconv.Atoi(fields["level"])
-		// An expired identifier can have been banned again under another entity. With cluster
-		// hash tags, one can also briefly be recorded in an entity it is not part of.
 		banned := false
-		var ids []opentivec.Identifier
-		for j, member := range members[i] {
-			current := pointers[i][j].Val()
-			banned = banned || current == id
-			lastOwner := ""
-			if j < len(lastOwners[i]) {
-				lastOwner = lastOwners[i][j].Val()
-			}
-			if current == id || (current == "" && (lastOwner == "" || lastOwner == id)) {
-				ids = append(ids, member)
+		for j := range members[i] {
+			if pointers[i][j].Val() == id {
+				banned = true
+				break
 			}
 		}
 		if !banned {
 			continue
+		}
+		activeEntity[i] = true
+		if fields["scored_key"] != "" {
+			continue
+		}
+		sinceByEntity[i], _ = entitySince(fields)
+		for j, member := range members[i] {
+			current := pointers[i][j].Val()
+			claimedMs := earliestSince(fields, sinceByEntity[i], member)
+			var claim memberClaim
+			if current == id {
+				claim = memberClaim{entityID: id, activePtr: true, claimedMs: claimedMs}
+			} else if current == "" {
+				var rawOwner string
+				if j < len(lastOwners[i]) {
+					rawOwner = lastOwners[i][j].Val()
+				}
+				lastOwner, lastMs, hasMs := parseIDOwner(rawOwner)
+				if lastOwner != "" && lastOwner != id && (!hasMs || lastMs >= claimedMs) {
+					continue
+				}
+				claim = memberClaim{
+					entityID:   id,
+					exactOwner: lastOwner == id,
+					claimedMs:  claimedMs,
+				}
+			} else {
+				continue
+			}
+			mk := memberKey(member)
+			if prev, exists := winners[mk]; !exists || betterClaim(claim, prev) {
+				winners[mk] = claim
+			}
+		}
+	}
+
+	out := make([]opentivec.BanRecord, 0, len(entityIDs))
+	for i, id := range entityIDs {
+		if !activeEntity[i] {
+			continue
+		}
+		fields := cmds[i].Val()
+		expiresMs, _ := strconv.ParseInt(fields["expires_ms"], 10, 64)
+		createdMs, _ := strconv.ParseInt(fields["created_ms"], 10, 64)
+		level, _ := strconv.Atoi(fields["level"])
+		isolated := fields["scored_key"] != ""
+		var ids []opentivec.Identifier
+		for j, member := range members[i] {
+			if isolated {
+				current := pointers[i][j].Val()
+				if current == id || current == "" {
+					ids = append(ids, member)
+				}
+				continue
+			}
+			if w, ok := winners[memberKey(member)]; ok && w.entityID == id {
+				ids = append(ids, member)
+			}
 		}
 		out = append(out, opentivec.BanRecord{
 			ID:          id,
@@ -2931,6 +3276,11 @@ func (s *Store) UpdateIdentityBaseline(ctx context.Context, owner, strongID stri
 	defer cancel()
 
 	key := s.baselineKey(owner, strongID)
+	var legacyKey string
+	if (len(owner) > maxBaselineKeyPart || len(strongID) > maxBaselineKeyPart) &&
+		len(owner) <= maxLegacyBaselineKeyPart && len(strongID) <= maxLegacyBaselineKeyPart {
+		legacyKey = s.legacyBaselineKey(owner, strongID)
+	}
 	ttlMs := max(ttl.Milliseconds(), 1)
 	for range baselineAttempts {
 		pipe := s.client.Pipeline()
@@ -2940,18 +3290,35 @@ func (s *Store) UpdateIdentityBaseline(ctx context.Context, owner, strongID stri
 			return err
 		}
 		var prev []byte
+		migrating := false
 		if get.Err() == nil {
 			prev = []byte(get.Val())
+		} else if legacyKey != "" {
+			val, err := s.client.Get(ctx, legacyKey).Result()
+			if err != nil && !errors.Is(err, goredis.Nil) {
+				return err
+			}
+			if err == nil {
+				prev = []byte(val)
+				migrating = true
+			}
 		}
 		next := update(prev)
-		if bytes.Equal(prev, next) {
+		if !migrating && bytes.Equal(prev, next) {
 			return nil
 		}
-		swapped, err := swapBaselineScript.Run(ctx, s.client, []string{key}, prev, next, ttlMs).Bool()
+		expected := prev
+		if migrating {
+			expected = nil
+		}
+		swapped, err := swapBaselineScript.Run(ctx, s.client, []string{key}, expected, next, ttlMs).Bool()
 		if err != nil {
 			return err
 		}
 		if swapped {
+			if migrating {
+				_ = s.client.Del(ctx, legacyKey).Err()
+			}
 			return nil
 		}
 	}

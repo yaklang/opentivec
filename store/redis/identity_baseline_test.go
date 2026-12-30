@@ -213,3 +213,177 @@ func TestUpdateIdentityBaselineBoundsKeyLength(t *testing.T) {
 		})
 	}
 }
+
+func TestIdentityBaselineUpgradeCompatibilityAndMigration(t *testing.T) {
+	domain133 := strings.Repeat("a", 121) + ".example.com"
+	if len(domain133) != 133 {
+		t.Fatalf("len(domain133) = %d, want 133", len(domain133))
+	}
+
+	for _, tagged := range []bool{false, true} {
+		t.Run(map[bool]string{false: "plain", true: "cluster_tags"}[tagged], func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			store := redis.New(client, redis.WithClusterHashTags(tagged))
+			eng, err := opentivec.NewEngine(opentivec.Config{
+				Secret:          "upgrade-secret",
+				Store:           store,
+				SubjectResolver: func(r *http.Request) string { return r.Header.Get("X-User") },
+				Resolver:        opentivec.ResolverConfig{DriftConfirmHits: 1},
+				Now:             func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Capture the exact baseline payload and strongID produced for macChrome on a short host.
+			seedReq := httptest.NewRequest(http.MethodGet, "https://seed.example.com/", nil)
+			seedReq.Header.Set("X-User", "alice")
+			seedReq.Header.Set("User-Agent", macChrome)
+			if dec, err := eng.Evaluate(httptest.NewRecorder(), seedReq); err != nil || dec.Entity.DriftDetected {
+				t.Fatalf("seed request: dec=%+v err=%v", dec, err)
+			}
+			var seedPayload, strongID string
+			for _, k := range mr.Keys() {
+				if strings.Contains(k, "ident:base:") {
+					val, err := mr.Get(k)
+					if err != nil {
+						t.Fatal(err)
+					}
+					seedPayload = val
+					trimmed := strings.TrimPrefix(k, "otv:ident:base:")
+					trimmed = strings.TrimPrefix(trimmed, "{")
+					trimmed = strings.TrimSuffix(trimmed, "}")
+					strongID = strings.TrimPrefix(trimmed, "seed.example.com:")
+					break
+				}
+			}
+			if seedPayload == "" || strongID == "" {
+				t.Fatalf("failed to locate seeded baseline key: keys=%v", mr.Keys())
+			}
+			mr.FlushAll()
+
+			legacyKey := func(host string) string {
+				raw := opentivec.Owner(host, "") + ":" + strongID
+				if tagged {
+					return "otv:ident:base:{" + raw + "}"
+				}
+				return "otv:ident:base:" + raw
+			}
+
+			// Populate legacy keys written by an older engine for short, sha256:443, and 133-byte hosts.
+			hosts := []string{"app.example.com", "sha256:443", domain133}
+			for _, host := range hosts {
+				k := legacyKey(host)
+				if err := mr.Set(k, seedPayload); err != nil {
+					t.Fatal(err)
+				}
+				mr.SetTTL(k, 30*time.Minute)
+			}
+
+			// Start a fresh upgraded engine (no local resolver memory) and evaluate drifted requests.
+			upgraded, err := opentivec.NewEngine(opentivec.Config{
+				Secret:          "upgrade-secret",
+				Store:           store,
+				SubjectResolver: func(r *http.Request) string { return r.Header.Get("X-User") },
+				Resolver:        opentivec.ResolverConfig{DriftConfirmHits: 1},
+				Now:             func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, host := range hosts {
+				r := httptest.NewRequest(http.MethodGet, "https://placeholder/", nil)
+				r.Host = host
+				r.Header.Set("X-User", "alice")
+				r.Header.Set("User-Agent", winFirefox)
+				dec, err := upgraded.Evaluate(httptest.NewRecorder(), r)
+				if err != nil {
+					t.Fatalf("host %q: Evaluate err=%v", host, err)
+				}
+				if !dec.Entity.DriftDetected {
+					t.Errorf("host %q: expected DriftDetected=true against legacy baseline, got %+v", host, dec.Entity)
+				}
+			}
+
+			// sha256:443 keeps its original ident:base: key.
+			if !mr.Exists(legacyKey("sha256:443")) {
+				t.Errorf("expected sha256:443 to stay on legacy key %q, keys=%v", legacyKey("sha256:443"), mr.Keys())
+			}
+			// 133-byte host migrated to a bounded ident:base2: key and removed the oversized legacy key.
+			if mr.Exists(legacyKey(domain133)) {
+				t.Errorf("expected oversized legacy key for 133-byte host to be removed after migration")
+			}
+			foundMigrated := false
+			for _, k := range mr.Keys() {
+				if strings.Contains(k, "ident:base2:") {
+					foundMigrated = true
+				}
+				if len(k) > 128 {
+					t.Errorf("redis key too long after migration (%d bytes): %q", len(k), k)
+				}
+			}
+			if !foundMigrated {
+				t.Errorf("expected migrated ident:base2: key for 133-byte host, keys=%v", mr.Keys())
+			}
+
+			// A 64 KiB host must stay bounded and never write an oversized key.
+			hugeHost := strings.Repeat("h", 64*1024) + ".example.com"
+			rHuge := httptest.NewRequest(http.MethodGet, "https://placeholder/", nil)
+			rHuge.Host = hugeHost
+			rHuge.Header.Set("X-User", "alice")
+			rHuge.Header.Set("User-Agent", macChrome)
+			if dec, err := upgraded.Evaluate(httptest.NewRecorder(), rHuge); err != nil || dec.Entity.DriftDetected {
+				t.Fatalf("huge host first request: dec=%+v err=%v", dec, err)
+			}
+			for _, k := range mr.Keys() {
+				if len(k) > 128 {
+					t.Errorf("huge host left oversized key (%d bytes): %q", len(k), k[:64])
+				}
+			}
+
+			// Concurrent migration of a legacy oversized key must not lose updates.
+			const writers = 8
+			concurrentOwner := strings.Repeat("c", 140) + ".example.com"
+			concurrentLegacy := legacyKey(concurrentOwner)
+			if err := mr.Set(concurrentLegacy, "seed:"); err != nil {
+				t.Fatal(err)
+			}
+			mr.SetTTL(concurrentLegacy, 30*time.Minute)
+			var wg sync.WaitGroup
+			for range writers {
+				wg.Go(func() {
+					for {
+						err := store.UpdateIdentityBaseline(context.Background(), concurrentOwner, strongID, time.Minute, func(prev []byte) []byte {
+							return append(bytes.Clone(prev), '+')
+						})
+						if errors.Is(err, goredis.TxFailedErr) {
+							continue
+						}
+						if err != nil {
+							t.Error(err)
+						}
+						return
+					}
+				})
+			}
+			wg.Wait()
+			var finalVal string
+			if err := store.UpdateIdentityBaseline(context.Background(), concurrentOwner, strongID, time.Minute, func(prev []byte) []byte {
+				finalVal = string(prev)
+				return prev
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if finalVal != "seed:++++++++" {
+				t.Fatalf("concurrent migration finalVal = %q, want %q", finalVal, "seed:++++++++")
+			}
+			if mr.Exists(concurrentLegacy) {
+				t.Fatalf("expected legacy key %q to be deleted after concurrent migration", concurrentLegacy)
+			}
+		})
+	}
+}
