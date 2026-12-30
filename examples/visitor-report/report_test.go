@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
 	"slices"
@@ -318,12 +319,38 @@ func TestHardwareAnchorEvadesSoftSettingSpoofing(t *testing.T) {
 		t.Fatalf("expected hardware-anchored machine wording and count, headline=%q prompt=%s", r1.Headline, r1.Prompt)
 	}
 
-	// 2. Without STUN (WebRTC disabled or different proxy exit), closest() still finds v1 via SameHardware
-	// and is not preempted by a higher-raw-share non-alike stranger.
+	// 1b. Case I: pr changed and cv shifted -> wording must NOT claim rendering fingerprints all matched.
+	cvShifted := maps.Clone(softChanged)
+	cvShifted["cv"] = "cv2"
+	vCV := visit{id: "vcv", at: now.Add(time.Minute), ip: exit, device: "dcv", credential: "ccv", stun: []string{exit}, peers: []string{"d1"}, features: cvShifted}
+	rCV := buildReport(vCV, []visit{v1, vCV})
+	if !strings.Contains(rCV.Prompt, "Canvas 随屏幕缩放变化") || strings.Contains(rCV.Prompt, "渲染指纹全部一致") {
+		t.Fatalf("cv-shifted wording inaccurate: prompt=%s", rCV.Prompt)
+	}
+
+	// 1c. Case H: cross-engine Safari matched Chrome's internal-screen visit; Chrome also had an earlier external-screen visit.
+	// Must use environment-matched wording, never falsely claim cross-engine hardware/rendering matched.
+	chromeExt := maps.Clone(base)
+	chromeExt["sc"] = "sc_ext"
+	safariInt := maps.Clone(base)
+	safariInt["sr"], safariInt["gl"], safariInt["cv"], safariInt["au"] = "sr_safari", "gl_safari", "cv_safari", "au_safari"
+	vcExt := visit{id: "cext", at: now, ip: exit, device: "dc", credential: "cc", stun: []string{exit}, features: chromeExt}
+	vcInt := visit{id: "cint", at: now.Add(10 * time.Second), ip: exit, device: "dc", credential: "cc", stun: []string{exit}, features: base}
+	vsInt := visit{id: "sint", at: now.Add(20 * time.Second), ip: exit, device: "ds", credential: "cs", stun: []string{exit}, peers: []string{"dc"}, features: safariInt}
+	rH := buildReport(vsInt, []visit{vcExt, vcInt, vsInt})
+	if !strings.Contains(rH.Prompt, "UDP 出口、系统平台、时区和屏幕都一致") || strings.Contains(rH.Prompt, "核心硬件") {
+		t.Fatalf("cross-engine match used hardware wording: prompt=%s", rH.Prompt)
+	}
+
+	// 2. Case J: Without STUN (WebRTC disabled or different proxy exit), closest() still finds v1 via SameHardware
+	// and is not preempted by a higher-raw-share non-alike stranger, while keeping the headline conservative.
 	vOther := visit{id: "vs", at: now.Add(30 * time.Second), ip: "203.0.113.5", device: "ds", credential: "cs", features: stranger}
 	vNoStun := visit{id: "v3", at: now.Add(2 * time.Minute), ip: "203.0.113.99", device: "d3", credential: "c3", features: softChanged}
 	r2 := buildReport(vNoStun, []visit{v1, vOther, vNoStun})
 	if !strings.Contains(r2.Prompt, "[有共同点] 一位指纹很像的旧访客") {
 		t.Fatalf("expected Common hardware match without STUN, prompt=%s", r2.Prompt)
+	}
+	if r2.Headline != "初次见面，记住了" {
+		t.Fatalf("hardware-only match without STUN should keep conservative headline, got %q", r2.Headline)
 	}
 }

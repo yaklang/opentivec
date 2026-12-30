@@ -117,7 +117,8 @@ type match struct {
 	equal  int
 	common int
 	same   bool // beyond doubt
-	alike  bool // enough for the same browser
+	bySame bool // standard weighted fingerprint.Same match
+	alike  bool // enough for the same browser (Same or SameHardware)
 }
 
 var featureNames = []struct{ code, name string }{
@@ -206,7 +207,7 @@ func headline(v visit, seen, linked int, best *match) string {
 		return "编号换了，但好像见过你"
 	case len(v.peers) > 0:
 		return "换了个浏览器？这台机器好像来过"
-	case best != nil:
+	case best != nil && best.bySame:
 		return "你很像一位旧访客"
 	}
 	return "初次见面，记住了"
@@ -417,7 +418,7 @@ func conclusion(v visit, p vec.Prediction, mismatch bool, seen, linked int, best
 		fmt.Fprintf(&b, "这个浏览器是第 1 次来，但算上关联上的历史来访，这大概是第 %d 次见到你。", linked+1)
 	case best != nil && best.same:
 		b.WriteString("设备编号是新的，但指纹几乎一样的机器之前来过。")
-	case best != nil:
+	case best != nil && best.bySame:
 		b.WriteString("设备编号是新的，但和之前来过的一台机器很像。")
 	default:
 		b.WriteString("这个浏览器看起来是第一次来。")
@@ -492,11 +493,12 @@ func closest(v visit, past []visit) *match {
 			continue
 		}
 		share, _, common := fingerprint.Similarity(v.features, p.features)
-		alike := fingerprint.Same(v.features, p.features) || fingerprint.SameHardware(v.features, p.features)
+		bySame := fingerprint.Same(v.features, p.features)
+		alike := bySame || fingerprint.SameHardware(v.features, p.features)
 		if best != nil && (best.alike && !alike || best.alike == alike && share <= best.share) {
 			continue
 		}
-		best = &match{visit: p, share: share, common: common, same: fingerprint.SameBeyondDoubt(v.features, p.features), alike: alike}
+		best = &match{visit: p, share: share, common: common, same: fingerprint.SameBeyondDoubt(v.features, p.features), bySame: bySame, alike: alike}
 		for code, digest := range v.features {
 			if p.features[code] == digest {
 				best.equal++

@@ -10,7 +10,7 @@ var machineCodes = [...]string{"pf", "tz", "sc", "pr"}
 // scale, or private-mode storage quota changes within the same browser engine.
 var (
 	hardwareStableCodes   = [...]string{"gl", "gp", "gx", "ft", "hc", "dm", "pf", "mp", "mc"}
-	hardwareOptionalCodes = [...]string{"wg", "sv"}
+	hardwareOptionalCodes = [...]string{"wg", "sv", "tp", "pt"}
 )
 
 const minHardwareStableEqual = 7
@@ -20,10 +20,14 @@ const minHardwareStableEqual = 7
 // quota) changed. It requires:
 //   - equal browser vendor ("sr") and platform ("pf"),
 //   - at least 7 equal stable hardware features with zero contradictions,
-//   - zero contradictions on optional hardware/system features ("wg", "sv") and audio stack ("au"),
+//   - zero contradictions on optional hardware/system/input features ("wg", "sv", "tp", "pt") and
+//     audio stack ("au"),
 //   - at least one equal rendering feature ("cv" or "au"), tolerating a "cv" change only when pixel
-//     ratio ("pr") or language ("lg") changed (which alters 2D Canvas text rasterization) and "au"
-//     explicitly agrees.
+//     ratio ("pr") changed (which alters 2D Canvas anti-aliasing) and "au" explicitly agrees.
+//
+// Two mobile devices with the same chip/OS/audio/rendering digests but different physical screen
+// sizes cannot be distinguished from hashed features alone, so use this only as a hint alongside
+// a verified network exit or at "common" confidence.
 func SameHardware(a, b Features) bool {
 	if a["sr"] == "" || a["sr"] != b["sr"] || a["pf"] == "" || a["pf"] != b["pf"] {
 		return false
@@ -57,43 +61,29 @@ func SameHardware(a, b Features) bool {
 	cvA, cvB := a["cv"], b["cv"]
 	cvEqual := cvA != "" && cvA == cvB
 	if cvA != "" && cvB != "" && !cvEqual {
-		// Changing display scale or locale changes 2D Canvas anti-aliasing in Chromium; allow cv to
+		// Changing display scale (DPR) changes 2D Canvas anti-aliasing in Chromium; allow cv to
 		// drift in that case only when the audio stack still explicitly matches.
-		rasterChanged := (a["pr"] != "" && b["pr"] != "" && a["pr"] != b["pr"]) ||
-			(a["lg"] != "" && b["lg"] != "" && a["lg"] != b["lg"])
-		if !rasterChanged || !auEqual {
+		scaleChanged := a["pr"] != "" && b["pr"] != "" && a["pr"] != b["pr"]
+		if !scaleChanged || !auEqual {
 			return false
 		}
 	}
 	return cvEqual || auEqual
 }
 
-func sameMachineEnv(a, b Features) bool {
+// SameMachine reports whether a and b may come from different browsers on one machine. Browsers with
+// different engines share few features, so Same rejects them. SameMachine instead requires every
+// feature that does not depend on the browser to agree, and m.Same as well when both have the same
+// "sr" (browser vendor and engine build). Many machines agree on these features: use it only for
+// visitors that something else, such as their verified UDP exit, already connects.
+func SameMachine(a, b Features, m Matcher) bool {
 	for _, code := range machineCodes {
 		if a[code] == "" || a[code] != b[code] {
 			return false
 		}
 	}
-	return true
-}
-
-// SameMachine reports whether a and b may come from browsers on one machine.
-//
-// Different browser engines ("sr" differs) share few fingerprint features, so they must agree on all
-// machine-wide environment traits (platform, time zone, screen size and pixel ratio). The same
-// browser engine ("sr" equal) matches either when its core hardware and rendering stack agrees
-// strictly (SameHardware, tolerating time zone, language, or monitor/window changes), or when the
-// environment traits agree and m.Same accepts both. Many machines can agree on these features: use
-// it only for visitors that something else, such as their verified UDP exit, already connects.
-func SameMachine(a, b Features, m Matcher) bool {
-	if a["sr"] == "" || b["sr"] == "" || a["pf"] == "" || a["pf"] != b["pf"] {
+	if a["sr"] == "" || b["sr"] == "" {
 		return false
 	}
-	if a["sr"] == b["sr"] {
-		if SameHardware(a, b) {
-			return true
-		}
-		return sameMachineEnv(a, b) && m.Same(a, b)
-	}
-	return sameMachineEnv(a, b)
+	return a["sr"] != b["sr"] || m.Same(a, b)
 }

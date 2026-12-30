@@ -286,12 +286,25 @@ func TestSameHardware(t *testing.T) {
 		t.Fatal("expected Firefox-like hardware set to match SameHardware")
 	}
 
-	// Any single contradiction in hardware, rendering (when pr/lg unchanged), vendor, or optional wg/sv must fail.
-	for _, code := range []string{"gl", "gp", "gx", "ft", "hc", "dm", "pf", "mp", "mc", "cv", "au", "sr", "wg", "sv"} {
+	// Canvas shift when only language changed (pr unchanged) must be rejected; only pr change allows cv drift.
+	langOnlyCVDrift := override(base, map[string]string{"lg": "8888888888888888", "cv": "aaaaaaaaaaaaaaaa"})
+	if SameHardware(base, langOnlyCVDrift) {
+		t.Fatal("Canvas contradiction with unchanged pr must reject SameHardware even if lg changed")
+	}
+
+	// Any single contradiction in hardware, rendering (when pr unchanged), input (tp/pt), vendor, or optional wg/sv must fail.
+	for _, code := range []string{"gl", "gp", "gx", "ft", "hc", "dm", "pf", "mp", "mc", "cv", "au", "sr", "wg", "sv", "tp", "pt"} {
 		diff := override(base, map[string]string{code: "deadbeefdeadbeef"})
 		if SameHardware(base, diff) {
 			t.Errorf("contradiction in %q must reject SameHardware", code)
 		}
+	}
+
+	// SameMachine strictly respects caller's Matcher (never bypassed by SameHardware).
+	strict := DefaultBrowserProfile()
+	strict.SameThreshold = 0.99
+	if SameMachine(base, override(base, map[string]string{"vo": "4444444444444444", "sq": "9999999999999999"}), strict) {
+		t.Fatal("SameMachine must respect caller's custom Matcher threshold")
 	}
 
 	// Sparse fingerprints (< 7 stable features or missing both cv and au) must fail.

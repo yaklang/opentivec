@@ -14,6 +14,7 @@ import (
 	"github.com/yaklang/opentivec"
 	"github.com/yaklang/opentivec/collect"
 	"github.com/yaklang/opentivec/dossier"
+	"github.com/yaklang/opentivec/fingerprint"
 )
 
 const (
@@ -152,11 +153,20 @@ func dossierWithLinkedCount(v visit, all []visit) ([]entry, int) {
 		ties = append(ties, dossier.Tie{A: key, B: other.entry().Key(), Reason: dossier.Reason{Level: level, Kind: kind, Text: text}})
 	}
 	carriers := map[string]visit{} // visits that brought back a marker of this visitor
+	machineRank := map[string]int{}
+	machineText := map[string]string{}
+	machinePeer := map[string]visit{}
 	for _, a := range own {
 		for _, b := range others {
 			// The device identity alone may be shared after a recovery by fingerprint.
 			if (slices.Contains(a.peers, b.device) || slices.Contains(b.peers, a.device)) && shareExit(a, b) {
-				tie(b, dossier.Possible, kindMachine, machineReasonText(a, b))
+				otherKey := b.entry().Key()
+				rank, text := machineMatchBasis(a, b)
+				if prev, ok := machineRank[otherKey]; !ok || rank < prev {
+					machineRank[otherKey] = rank
+					machineText[otherKey] = text
+					machinePeer[otherKey] = b
+				}
 			}
 			page, carrier := a, b
 			if a.uri != "" {
@@ -174,6 +184,9 @@ func dossierWithLinkedCount(v visit, all []visit) ([]entry, int) {
 				carriers[b.id] = b
 			}
 		}
+	}
+	for otherKey, peer := range machinePeer {
+		tie(peer, dossier.Possible, kindMachine, machineText[otherKey])
 	}
 	vIdx := max(0, slices.IndexFunc(all, func(x visit) bool { return x.id == v.id }))
 	past := all[:vIdx]
@@ -278,15 +291,20 @@ func related(v visit, r dossier.Related, carriers map[string]visit, best *match)
 	return out
 }
 
-func machineReasonText(a, b visit) string {
-	// If time zone, screen size, or scale visibly differs, explain that the core hardware/rendering
-	// stack matched instead of claiming the display/locale settings agreed.
-	for _, code := range []string{"tz", "sc", "pr"} {
-		if va, vb := a.features[code], b.features[code]; va != "" && vb != "" && va != vb {
-			return "UDP 出口和核心硬件、渲染指纹全部一致，即使改了时区、语言或屏幕也能看出。同一网络里型号和配置相同的两台机器也会这样。"
-		}
+// machineMatchBasis classifies how a and b matched on the same machine, returning a priority rank
+// (lower is preferred when a visitor has multiple visits) and an honest explanation string.
+func machineMatchBasis(a, b visit) (int, string) {
+	if fingerprint.SameMachine(a.features, b.features, fingerprint.DefaultBrowserProfile()) {
+		return 0, "UDP 出口、系统平台、时区和屏幕都一致。同一网络里配置相同的两台机器也会这样。"
 	}
-	return "UDP 出口、系统平台、时区和屏幕都一致。同一网络里配置相同的两台机器也会这样。"
+	if fingerprint.SameHardware(a.features, b.features) {
+		if cvA, cvB := a.features["cv"], b.features["cv"]; cvA != "" && cvB != "" && cvA != cvB {
+			return 1, "UDP 出口和核心硬件、音频指纹一致（Canvas 随屏幕缩放变化），即使改了时区、语言或屏幕也能看出。同一网络里型号和配置相同的两台机器也会这样。"
+		}
+		return 1, "UDP 出口和核心硬件、渲染指纹全部一致，即使改了时区、语言或屏幕也能看出。同一网络里型号和配置相同的两台机器也会这样。"
+	}
+	// Fallback when features were omitted (e.g. minimal unit tests) or earlier visits used matching env.
+	return 2, "UDP 出口、系统平台、时区和屏幕都一致。同一网络里配置相同的两台机器也会这样。"
 }
 
 // sameNetworkClient falls back to server-observed transport and HTTP fingerprints when at least one
