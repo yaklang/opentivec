@@ -433,3 +433,207 @@ func TestSharedDeviceWithOwnBanRecoversFlaggedDevice(t *testing.T) {
 		})
 	}
 }
+
+func TestNestedCookieDomainsAcceptParentDomainToken(t *testing.T) {
+	const secret = "nested-domain-secret"
+
+	t.Run("adding more specific subdomain preserves existing parent token", func(t *testing.T) {
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		st := memory.New()
+		oldEng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:        secret,
+			Store:         st,
+			CookieDomains: []string{"example.com"},
+			Now:           func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var browser deviceBrowser
+		req1 := browser.request("app.example.com")
+		rec1 := httptest.NewRecorder()
+		feats := reportFeatures(t, oldEng, req1, "machine-a", nil)
+		_, claims1, src1, _, err := oldEng.ProcessFingerReport(rec1, req1, "", feats)
+		if err != nil || src1 != opentivec.SourceFresh {
+			t.Fatalf("initial report: src=%q err=%v", src1, err)
+		}
+		browser.store("app.example.com", rec1.Result().Cookies())
+
+		devID := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: opentivec.IdentityDigest(secret, opentivec.KindDevice, claims1.DeviceID)}
+		if _, err := oldEng.BanIdentifiers(t.Context(), opentivec.Ban{Host: "app.example.com"}, []opentivec.Identifier{devID}, false, false, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+
+		newEng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:        secret,
+			Store:         st,
+			CookieDomains: []string{"example.com", "app.example.com"},
+			Now:           func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		now = now.Add(time.Minute)
+		dec, err := newEng.Evaluate(httptest.NewRecorder(), browser.request("app.example.com"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec.DeviceID != claims1.DeviceID || dec.Allowed || len(dec.Hits) == 0 {
+			t.Fatalf("Evaluate after adding subdomain: dev=%q allowed=%t hits=%d, want dev=%q banned", dec.DeviceID, dec.Allowed, len(dec.Hits), claims1.DeviceID)
+		}
+
+		rec2 := httptest.NewRecorder()
+		_, claims2, src2, _, err := newEng.ProcessFingerReport(rec2, browser.request("app.example.com"), "", feats)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if src2 != opentivec.SourceCookie || claims2.DeviceID != claims1.DeviceID || len(rec2.Result().Cookies()) != 0 {
+			t.Fatalf("report after adding subdomain: src=%q dev=%q cookies=%d, want cookie %q with 0 new cookies", src2, claims2.DeviceID, len(rec2.Result().Cookies()), claims1.DeviceID)
+		}
+	})
+
+	t.Run("static nested domains keep tenant ban across subdomains", func(t *testing.T) {
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		st := memory.New()
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:         secret,
+			Store:          st,
+			CookieDomains:  []string{"example.com", "app.example.com"},
+			TenantResolver: func(*http.Request) string { return "tenant-1" },
+			TenantScopeBan: true,
+			Now:            func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var browser deviceBrowser
+		reqB := browser.request("b.example.com")
+		recB := httptest.NewRecorder()
+		_, claimsB, srcB, _, err := eng.ProcessFingerReport(recB, reqB, "", reportFeatures(t, eng, reqB, "machine-b", nil))
+		if err != nil || srcB != opentivec.SourceFresh {
+			t.Fatalf("report on b.example.com: src=%q err=%v", srcB, err)
+		}
+		browser.store("b.example.com", recB.Result().Cookies())
+
+		devID := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: opentivec.IdentityDigest(secret, opentivec.KindDevice, claimsB.DeviceID)}
+		if _, err := eng.BanIdentifiers(t.Context(), opentivec.Ban{Host: "b.example.com", Tenant: "tenant-1", TenantScope: true}, []opentivec.Identifier{devID}, false, false, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, host := range []string{"app.example.com", "x.app.example.com"} {
+			dec, err := eng.Evaluate(httptest.NewRecorder(), browser.request(host))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec.DeviceID != claimsB.DeviceID || dec.Allowed || len(dec.Hits) == 0 {
+				t.Fatalf("Evaluate on %s: dev=%q allowed=%t hits=%d, want dev=%q banned", host, dec.DeviceID, dec.Allowed, len(dec.Hits), claimsB.DeviceID)
+			}
+		}
+	})
+
+	t.Run("more specific scope wins regardless of cookie header order", func(t *testing.T) {
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:        secret,
+			Store:         memory.New(),
+			CookieDomains: []string{"example.com", "app.example.com"},
+			Now:           func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exp := now.Add(time.Hour)
+		devParent := opentivec.NewDeviceID()
+		devSub := opentivec.NewDeviceID()
+		devHost := opentivec.NewDeviceID()
+		tokParent := opentivec.SealDeviceToken(secret, "example.com", devParent, exp)
+		tokSub := opentivec.SealDeviceToken(secret, "app.example.com", devSub, exp)
+
+		for _, host := range []string{"app.example.com", "x.app.example.com"} {
+			hostScope := host
+			if host == "app.example.com" {
+				hostScope = "host-only:app.example.com"
+			}
+			tokHost := opentivec.SealDeviceToken(secret, hostScope, devHost, exp)
+
+			for _, order := range [][]string{{tokParent, tokSub}, {tokSub, tokParent}} {
+				req := httptest.NewRequest(http.MethodGet, "https://"+host+"/", nil)
+				for _, tok := range order {
+					req.AddCookie(&http.Cookie{Name: opentivec.DefaultDeviceCookieName, Value: tok})
+				}
+				dec, err := eng.Evaluate(httptest.NewRecorder(), req)
+				if err != nil || dec.DeviceID != devSub {
+					t.Fatalf("%s parent+sub: dev=%q err=%v, want %q", host, dec.DeviceID, err, devSub)
+				}
+			}
+
+			for _, order := range [][]string{{tokParent, tokSub, tokHost}, {tokHost, tokSub, tokParent}} {
+				req := httptest.NewRequest(http.MethodGet, "https://"+host+"/", nil)
+				for _, tok := range order {
+					req.AddCookie(&http.Cookie{Name: opentivec.DefaultDeviceCookieName, Value: tok})
+				}
+				dec, err := eng.Evaluate(httptest.NewRecorder(), req)
+				if err != nil || dec.DeviceID != devHost {
+					t.Fatalf("%s parent+sub+host: dev=%q err=%v, want %q", host, dec.DeviceID, err, devHost)
+				}
+			}
+		}
+	})
+
+	t.Run("parent domain credential from sibling triggers shared device recovery on nested subdomain", func(t *testing.T) {
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:        secret,
+			Store:         memory.New(),
+			CookieDomains: []string{"example.com", "app.example.com"},
+			Now:           func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := func(b *deviceBrowser, host string) (string, string) {
+			t.Helper()
+			now = now.Add(time.Second)
+			req := b.request(host)
+			rec := httptest.NewRecorder()
+			_, claims, src, _, err := eng.ProcessFingerReport(rec, req, "", reportFeatures(t, eng, req, "shared-machine", nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.store(host, rec.Result().Cookies())
+			return claims.DeviceID, src
+		}
+
+		var first, second deviceBrowser
+		devApp, _ := report(&first, "app.example.com")
+		devB, srcB := report(&second, "b.example.com")
+		if srcB != opentivec.SourceFresh || devB == devApp {
+			t.Fatalf("report on b.example.com: src=%q dev=%q", srcB, devB)
+		}
+		now = now.Add(25 * time.Hour)
+		banID := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: opentivec.IdentityDigest(secret, opentivec.KindDevice, devApp)}
+		if _, err := eng.BanIdentifiers(t.Context(), opentivec.Ban{Host: "app.example.com"}, []opentivec.Identifier{banID}, false, false, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+
+		if dec, err := eng.Evaluate(httptest.NewRecorder(), second.request("app.example.com")); err != nil || dec.DeviceID != devB || dec.Trust.Level != opentivec.TrustNone {
+			t.Fatalf("pre-report Evaluate on app.example.com: dev=%q trust=%+v err=%v, want %q with TrustNone", dec.DeviceID, dec.Trust, err, devB)
+		}
+		got, src := report(&second, "app.example.com")
+		if got != devApp || src != opentivec.SourceRecover {
+			t.Fatalf("report on app.example.com: src=%q dev=%q, want recover %q", src, got, devApp)
+		}
+		if got2, src2 := report(&second, "app.example.com"); got2 != devApp || src2 != opentivec.SourceCookie {
+			t.Fatalf("subsequent report on app.example.com: src=%q dev=%q, want cookie %q", src2, got2, devApp)
+		}
+		if dec, err := eng.Evaluate(httptest.NewRecorder(), second.request("app.example.com")); err != nil || dec.DeviceID != devApp || dec.Allowed {
+			t.Fatalf("Evaluate on app.example.com after recovery: dev=%q allowed=%t err=%v", dec.DeviceID, dec.Allowed, err)
+		}
+		if dec, err := eng.Evaluate(httptest.NewRecorder(), second.request("b.example.com")); err != nil || dec.DeviceID != devB || !dec.Allowed {
+			t.Fatalf("Evaluate on b.example.com after recovery: dev=%q allowed=%t err=%v", dec.DeviceID, dec.Allowed, err)
+		}
+	})
+}

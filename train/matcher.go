@@ -49,8 +49,8 @@ type MatcherTrainReport struct {
 	UnlabeledRecovers int                      `json:"unlabeled_recovers"`
 	AmbiguousRecovers int                      `json:"ambiguous_recovers"`
 
-	// HardNegativeDevices is the number of distinct devices behind HardNegatives, which
-	// MinHardNegatives is compared against.
+	// HardNegativeDevices is the independent evidence behind HardNegatives, as counted by
+	// Dataset.HardNegativeDevices, which MinHardNegatives is compared against.
 	HardNegativeDevices int `json:"hard_negative_devices"`
 }
 
@@ -124,7 +124,7 @@ func TrainMatcher(ds *Dataset, cfg MatcherTrainConfig) (*MatcherTrainReport, err
 		AmbiguousRecovers:   ds.AmbiguousRecovers,
 	}
 
-	if !sufficientPositives(ds, minPos) || ds.HardNegativeDevices() < minHardNeg {
+	if !sufficientPositives(ds, minPos) || report.HardNegativeDevices < minHardNeg {
 		report.Gate = EvaluateMatcherGate(ds, nil, baselineMatcher, minPos, minHardNeg, minRecall)
 		return report, nil
 	}

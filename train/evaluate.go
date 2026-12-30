@@ -1,6 +1,10 @@
 package train
 
 import (
+	"cmp"
+	"slices"
+	"time"
+
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/infer"
 )
@@ -82,19 +86,187 @@ func sufficientPositives(ds *Dataset, minPositives int) bool {
 	return total+1e-9 >= float64(minPositives)
 }
 
-// HardNegativeDevices counts the devices that contributed hard negatives, so repeated
-// recoveries of one device do not add up to sufficient evidence.
+// HardNegativeDevices counts independent hard-negative evidence: the size of a set of
+// original records in which no recovered device, candidate fingerprint, or current
+// fingerprint of an owner appears twice. Repeating any one of them cannot inflate the
+// count, and the count is always backed by records that exist in the dataset.
+//
+// Records are considered in the order they were confirmed and the set only ever grows, so
+// evidence confirmed later never lowers the count. Finding the largest such set is NP-hard;
+// the search per record is bounded, so on large, heavily overlapping data the count may be
+// conservative.
 func (ds *Dataset) HardNegativeDevices() int {
 	if ds == nil {
 		return 0
 	}
-	devices := make(map[[2]string]struct{})
+	type record struct {
+		at   time.Time
+		keys [3]string
+	}
+	var records []record
 	for _, s := range ds.Samples {
-		if s.Kind == PairHardNegative {
-			devices[[2]string{s.Owner, s.DeviceDigest}] = struct{}{}
+		if s.Kind != PairHardNegative {
+			continue
+		}
+		// A sample without features is only identified by its device.
+		r := record{at: s.confirmed}
+		if r.at.IsZero() {
+			r.at = s.Time
+		}
+		for i, id := range [3]string{s.DeviceDigest, featuresFingerprint(s.A), featuresFingerprint(s.B)} {
+			if id == "" {
+				id = "device:" + s.DeviceDigest
+			}
+			r.keys[i] = string(rune('0'+i)) + s.Owner + "\x00" + id
+		}
+		records = append(records, r)
+	}
+	slices.SortFunc(records, func(a, b record) int {
+		return cmp.Or(a.at.Compare(b.at), slices.Compare(a.keys[:], b.keys[:]))
+	})
+
+	set := disjointSet{ids: make(map[string]int)}
+	seen := make(map[[3]string]struct{}, len(records))
+	for _, r := range records {
+		if _, dup := seen[r.keys]; dup {
+			continue
+		}
+		seen[r.keys] = struct{}{}
+		set.add(r.keys)
+	}
+	return set.size
+}
+
+// maxDisjointSearchSteps bounds the records examined while making room for one new record.
+const maxDisjointSearchSteps = 1 << 14
+
+// disjointSet incrementally selects records that share no key.
+type disjointSet struct {
+	ids     map[string]int
+	records [][3]int // key ids of every record added so far
+	byKey   [][]int  // key id -> records using it
+	holder  []int    // key id -> selected record using it, or -1
+	size    int
+
+	// State of the exchange being searched.
+	added   []bool // records selected by the exchange
+	skipped []bool // records already ruled out on the current branch
+	evicted []int  // previously selected records displaced by the exchange
+	limit   int    // maximum len(evicted)
+	limited bool   // whether limit cut off a branch
+	steps   int
+}
+
+// add offers a record, selecting it when that enlarges the set, possibly by exchanging
+// n selected records for n+1 others. Smaller exchanges are tried first.
+func (d *disjointSet) add(keys [3]string) {
+	var rec [3]int
+	r := len(d.records)
+	for i, key := range keys {
+		id, ok := d.ids[key]
+		if !ok {
+			id = len(d.ids)
+			d.ids[key] = id
+			d.byKey = append(d.byKey, nil)
+			d.holder = append(d.holder, -1)
+		}
+		rec[i] = id
+		d.byKey[id] = append(d.byKey[id], r)
+	}
+	d.records = append(d.records, rec)
+	d.added = append(d.added, false)
+	d.skipped = append(d.skipped, false)
+
+	d.steps = maxDisjointSearchSteps
+	for d.limit = 0; d.steps > 0; d.limit++ {
+		d.limited = false
+		if d.exchange(r, 1) {
+			d.size++
+			clear(d.added)
+			d.evicted = d.evicted[:0]
+			return
+		}
+		if !d.limited {
+			return
 		}
 	}
-	return len(devices)
+}
+
+// exchange selects r as the n-th added record, displacing conflicting ones, and continues
+// until more records were added than evicted. It restores the set when it fails.
+func (d *disjointSet) exchange(r, n int) bool {
+	base := len(d.evicted)
+	for _, k := range d.records[r] {
+		if m := d.holder[k]; m >= 0 {
+			d.hold(m, -1)
+			d.evicted = append(d.evicted, m)
+		}
+	}
+	d.hold(r, r)
+	d.added[r] = true
+	if n > len(d.evicted) {
+		return true
+	}
+	if len(d.evicted) > d.limit {
+		d.limited = true
+	} else if d.refill(n) {
+		return true
+	}
+	d.added[r] = false
+	d.hold(r, -1)
+	for _, m := range d.evicted[base:] {
+		d.hold(m, m)
+	}
+	d.evicted = d.evicted[:base]
+	return false
+}
+
+// refill tries every record that could reuse a key freed by the evicted ones.
+func (d *disjointSet) refill(n int) bool {
+	var tried []int
+	defer func() {
+		for _, r := range tried {
+			d.skipped[r] = false
+		}
+	}()
+	for _, m := range d.evicted {
+		for _, k := range d.records[m] {
+			if d.holder[k] >= 0 {
+				continue
+			}
+			for _, r := range d.byKey[k] {
+				if d.steps <= 0 {
+					return false
+				}
+				d.steps--
+				if d.skipped[r] || d.blocked(r) {
+					continue
+				}
+				if d.exchange(r, n+1) {
+					return true
+				}
+				d.skipped[r] = true
+				tried = append(tried, r)
+			}
+		}
+	}
+	return false
+}
+
+// blocked reports whether r shares a key with a record added by the current exchange.
+func (d *disjointSet) blocked(r int) bool {
+	for _, k := range d.records[r] {
+		if m := d.holder[k]; m >= 0 && d.added[m] {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *disjointSet) hold(r, by int) {
+	for _, k := range d.records[r] {
+		d.holder[k] = by
+	}
 }
 
 // EvaluateMatcherGate compares a learned candidate matcher against the calibrated profile-threshold

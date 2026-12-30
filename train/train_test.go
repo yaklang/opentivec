@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -717,7 +719,6 @@ func TestHardNegativesHaveBoundedWeightPerDevice(t *testing.T) {
 
 func TestRepeatedHardNegativesOfOneDeviceAreNotSufficientEvidence(t *testing.T) {
 	ts := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
-	before, after := makeTestFP("repeated", nil), makeTestFP("repeated", map[string]string{"sc": "s", "tz": "t", "lg": "l"})
 	build := func(devices, repeats int) *train.Dataset {
 		var events []telemetry.Event
 		for i := range 20 {
@@ -733,6 +734,8 @@ func TestRepeatedHardNegativesOfOneDeviceAreNotSufficientEvidence(t *testing.T) 
 		}
 		for i := range devices * repeats {
 			dev, tok := fmt.Sprintf("split-%02d", i%devices), fmt.Sprintf("tok-%02d", i)
+			before := makeTestFP(dev, nil)
+			after := makeTestFP(dev, map[string]string{"sc": "s", "tz": "t", "lg": "l"})
 			events = append(events,
 				telemetry.Event{Kind: telemetry.KindRecover, Time: ts, Owner: "example.com", Recover: &telemetry.RecoverEvent{
 					DeviceDigest: dev, TokenDigest: tok, Candidate: before, Current: after,
@@ -854,4 +857,488 @@ func TestRepeatedPositivesOfOneDeviceAreNotSufficientEvidence(t *testing.T) {
 			t.Errorf("%d devices with %d reports, limit %v: gate = %q, want %q", tc.devices, tc.reports, tc.limit, report.Gate.Reason, tc.reason)
 		}
 	}
+}
+
+func TestRepeatedFingerprintHardNegativesAcrossDevicesAreBounded(t *testing.T) {
+	ts := time.Date(2026, 12, 14, 4, 0, 0, 0, time.UTC)
+	target := makeTestFP("shared-target", nil)
+
+	makePositives := func(n int) []telemetry.Event {
+		var events []telemetry.Event
+		for i := range n {
+			dev := fmt.Sprintf("norm-%02d", i)
+			for j := range 2 {
+				events = append(events, telemetry.Event{
+					Kind: telemetry.KindFinger, Time: ts.Add(time.Duration(j) * time.Minute), Owner: "example.com",
+					Finger: &telemetry.FingerEvent{
+						DeviceDigest: dev, TokenDigest: dev, Source: "cookie",
+						Features: makeTestFP(dev, map[string]string{"sc": fmt.Sprint(j)}),
+					},
+				})
+			}
+		}
+		return events
+	}
+
+	splitEvs := func(dev, tok string, cand, curr fingerprint.Features) []telemetry.Event {
+		return []telemetry.Event{
+			{Kind: telemetry.KindRecover, Time: ts, Owner: "example.com", Recover: &telemetry.RecoverEvent{
+				DeviceDigest: dev, TokenDigest: tok, Candidate: cand, Current: curr,
+			}},
+			{Kind: telemetry.KindTwinSplit, Time: ts.Add(time.Minute), Owner: "example.com", TwinSplit: &telemetry.TwinSplitEvent{
+				OldDeviceDigest: dev, OldTokenDigest: tok,
+			}},
+		}
+	}
+
+	t.Run("same self-pair across many old devices", func(t *testing.T) {
+		events := makePositives(20)
+		for i := range 10 {
+			dev := fmt.Sprintf("old-%02d", i)
+			events = append(events, splitEvs(dev, "tok-"+dev, target, target)...)
+		}
+		ds := train.BuildDataset(events, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		var totalWeight float64
+		for _, s := range ds.Samples {
+			if s.Kind == train.PairHardNegative {
+				totalWeight += s.Weight
+			}
+		}
+		if math.Abs(totalWeight-train.DefaultMaxEntityHardNegativeWeight) > 1e-9 {
+			t.Errorf("hard-negative total weight = %v, want %v", totalWeight, train.DefaultMaxEntityHardNegativeWeight)
+		}
+		if got := ds.HardNegativeDevices(); got != 1 {
+			t.Errorf("HardNegativeDevices() = %d, want 1", got)
+		}
+		report, err := train.TrainMatcher(ds, train.MatcherTrainConfig{MinHardNegatives: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.Model.Learned || report.Gate.Reason != "insufficient_hard_negatives" {
+			t.Fatalf("learned=%t reason=%q, want unlearned with insufficient_hard_negatives", report.Model.Learned, report.Gate.Reason)
+		}
+		m, err := infer.NewMatcher(report.Model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m.Same(target, target) {
+			t.Fatal("Same(target, target) = false, want true")
+		}
+	})
+
+	t.Run("same current fingerprint across distinct candidates", func(t *testing.T) {
+		events := makePositives(20)
+		for i := range 10 {
+			dev := fmt.Sprintf("old-cur-%02d", i)
+			cand := makeTestFP("shared-target", map[string]string{"sc": fmt.Sprintf("c-%02d", i)})
+			events = append(events, splitEvs(dev, "tok-"+dev, cand, target)...)
+		}
+		ds := train.BuildDataset(events, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		var totalWeight float64
+		for _, s := range ds.Samples {
+			if s.Kind == train.PairHardNegative {
+				totalWeight += s.Weight
+			}
+		}
+		if math.Abs(totalWeight-train.DefaultMaxEntityHardNegativeWeight) > 1e-9 {
+			t.Errorf("hard-negative total weight = %v, want %v", totalWeight, train.DefaultMaxEntityHardNegativeWeight)
+		}
+		if got := ds.HardNegativeDevices(); got != 1 {
+			t.Errorf("HardNegativeDevices() = %d, want 1", got)
+		}
+	})
+
+	t.Run("repeated self-pair alongside distinct devices stays bounded", func(t *testing.T) {
+		events := makePositives(20)
+		for i := range 20 {
+			dev := fmt.Sprintf("legit-%02d", i)
+			events = append(events, splitEvs(dev, "tok-"+dev,
+				makeTestFP(dev, nil),
+				makeTestFP(dev, map[string]string{"pf": "p", "tz": "t", "vo": "v"}),
+			)...)
+		}
+		for i := range 20 {
+			dev := fmt.Sprintf("dup-%02d", i)
+			events = append(events, splitEvs(dev, "tok-"+dev, target, target)...)
+		}
+		ds := train.BuildDataset(events, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		var dupWeight, legitWeight float64
+		for _, s := range ds.Samples {
+			if s.Kind != train.PairHardNegative {
+				continue
+			}
+			if strings.HasPrefix(s.DeviceDigest, "dup-") {
+				dupWeight += s.Weight
+			} else {
+				legitWeight += s.Weight
+			}
+		}
+		if math.Abs(dupWeight-1.0) > 1e-9 || math.Abs(legitWeight-20.0) > 1e-9 {
+			t.Errorf("weights: dup=%v legit=%v, want 1 and 20", dupWeight, legitWeight)
+		}
+		if got := ds.HardNegativeDevices(); got != 21 {
+			t.Errorf("HardNegativeDevices() = %d, want 21", got)
+		}
+		report, err := train.TrainMatcher(ds, train.MatcherTrainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := infer.NewMatcher(report.Model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m.Model().Learned || !m.Same(target, target) {
+			t.Fatalf("learned=%t same(target,target)=%t, want true, true", m.Model().Learned, m.Same(target, target))
+		}
+	})
+
+	t.Run("cross-overlapping record does not reduce independent evidence", func(t *testing.T) {
+		baseEvents := makePositives(20)
+		cands := make([]fingerprint.Features, 5)
+		currs := make([]fingerprint.Features, 5)
+		for i := range 5 {
+			dev := fmt.Sprintf("indep-%02d", i)
+			cands[i] = makeTestFP(dev, nil)
+			currs[i] = makeTestFP(dev, map[string]string{"pf": "p", "tz": "t", "vo": "v"})
+			baseEvents = append(baseEvents, splitEvs(dev, "tok-"+dev, cands[i], currs[i])...)
+		}
+
+		baseDS := train.BuildDataset(baseEvents, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := baseDS.HardNegativeDevices(); got != 5 {
+			t.Fatalf("base HardNegativeDevices() = %d, want 5", got)
+		}
+		baseReport, err := train.TrainMatcher(baseDS, train.MatcherTrainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !baseReport.Model.Learned || baseReport.HardNegativeDevices != 5 {
+			t.Fatalf("base train: devices=%d learned=%t reason=%q, want 5, true, admitted",
+				baseReport.HardNegativeDevices, baseReport.Model.Learned, baseReport.Gate.Reason)
+		}
+
+		// Add another split on the first device reusing its candidate and the second device's current fingerprint.
+		extEvents := append(slices.Clone(baseEvents), splitEvs("indep-00", "tok-indep-00-extra", cands[0], currs[1])...)
+		extDS := train.BuildDataset(extEvents, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := extDS.HardNegativeDevices(); got != 5 {
+			t.Fatalf("extended HardNegativeDevices() = %d, want 5", got)
+		}
+		extReport, err := train.TrainMatcher(extDS, train.MatcherTrainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !extReport.Model.Learned || extReport.HardNegativeDevices != 5 {
+			t.Fatalf("extended train: devices=%d learned=%t reason=%q, want 5, true, admitted",
+				extReport.HardNegativeDevices, extReport.Model.Learned, extReport.Gate.Reason)
+		}
+
+		// Additional cross-overlapping records among the same 5 devices keep the count at 5.
+		moreEvents := append(slices.Clone(extEvents),
+			splitEvs("indep-00", "tok-indep-00-extra-2", cands[0], currs[2])...,
+		)
+		moreEvents = append(moreEvents,
+			splitEvs("indep-01", "tok-indep-01-extra", cands[1], currs[3])...,
+		)
+		moreDS := train.BuildDataset(moreEvents, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := moreDS.HardNegativeDevices(); got != 5 {
+			t.Fatalf("multi-overlap HardNegativeDevices() = %d, want 5", got)
+		}
+	})
+
+	t.Run("combined single-key bursts stay bounded", func(t *testing.T) {
+		var events []telemetry.Event
+		sharedCand := makeTestFP("burst-cand", nil)
+		sharedCurr := makeTestFP("burst-curr", nil)
+		// Burst 1: one old device with distinct candidate and current fingerprints.
+		for i := range 8 {
+			events = append(events, splitEvs("burst-dev", fmt.Sprintf("tok-d-%02d", i),
+				makeTestFP(fmt.Sprintf("b1-c-%02d", i), nil),
+				makeTestFP(fmt.Sprintf("b1-u-%02d", i), nil),
+			)...)
+		}
+		// Burst 2: one candidate fingerprint across distinct old devices and current fingerprints.
+		for i := range 8 {
+			dev := fmt.Sprintf("b2-dev-%02d", i)
+			events = append(events, splitEvs(dev, "tok-"+dev,
+				sharedCand,
+				makeTestFP(fmt.Sprintf("b2-u-%02d", i), nil),
+			)...)
+		}
+		// Burst 3: one current fingerprint across distinct old devices and candidate fingerprints.
+		for i := range 8 {
+			dev := fmt.Sprintf("b3-dev-%02d", i)
+			events = append(events, splitEvs(dev, "tok-"+dev,
+				makeTestFP(fmt.Sprintf("b3-c-%02d", i), nil),
+				sharedCurr,
+			)...)
+		}
+		// Bridge records connecting the bursts into one component.
+		events = append(events, splitEvs("burst-dev", "tok-bridge-1", sharedCand, makeTestFP("b1-u-00", nil))...)
+		events = append(events, splitEvs("b2-dev-00", "tok-bridge-2", sharedCand, sharedCurr)...)
+
+		ds := train.BuildDataset(events, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := ds.HardNegativeDevices(); got != 3 {
+			t.Fatalf("combined bursts HardNegativeDevices() = %d, want 3", got)
+		}
+	})
+
+	t.Run("pairwise conflicting triangle is not overcounted", func(t *testing.T) {
+		cand0 := makeTestFP("tri-c-0", nil)
+		cand1 := makeTestFP("tri-c-1", nil)
+		curr0 := makeTestFP("tri-c-0", map[string]string{"pf": "p", "tz": "t", "vo": "v"})
+		curr1 := makeTestFP("tri-c-1", map[string]string{"pf": "p", "tz": "t", "vo": "v"})
+		curr2 := makeTestFP("tri-c-1", map[string]string{"pf": "p2", "tz": "t2", "vo": "v2"})
+
+		// Three triples where every pair shares one dimension (old device, candidate, or current):
+		// (0,0,0), (0,1,1), (1,0,1) -> at most 1 mutually disjoint record can be chosen.
+		triEvents := append([]telemetry.Event{}, splitEvs("tri-dev-0", "tok-000", cand0, curr0)...)
+		triEvents = append(triEvents, splitEvs("tri-dev-0", "tok-011", cand1, curr1)...)
+		triEvents = append(triEvents, splitEvs("tri-dev-1", "tok-101", cand0, curr1)...)
+
+		triDS := train.BuildDataset(triEvents, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := triDS.HardNegativeDevices(); got != 1 {
+			t.Fatalf("triangle HardNegativeDevices() = %d, want 1", got)
+		}
+
+		// Add 3 independent records and 20 positives: maximum independent hard negatives is 4 (< default 5).
+		events := makePositives(20)
+		events = append(events, triEvents...)
+		for i := range 3 {
+			dev := fmt.Sprintf("tri-indep-%02d", i)
+			events = append(events, splitEvs(dev, "tok-"+dev,
+				makeTestFP(dev, nil),
+				makeTestFP(dev, map[string]string{"pf": "p", "tz": "t", "vo": "v"}),
+			)...)
+		}
+
+		ds := train.BuildDataset(events, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := ds.HardNegativeDevices(); got != 4 {
+			t.Fatalf("triangle + 3 independent HardNegativeDevices() = %d, want 4", got)
+		}
+		report, err := train.TrainMatcher(ds, train.MatcherTrainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.HardNegativeDevices != 4 || report.Model.Learned || report.Gate.Reason != "insufficient_hard_negatives" {
+			t.Fatalf("got devices=%d learned=%t reason=%q, want 4, false, insufficient_hard_negatives",
+				report.HardNegativeDevices, report.Model.Learned, report.Gate.Reason)
+		}
+
+		// Adding (1,1,0) still conflicts pairwise with all three triangle records, so the count stays 4.
+		fourConflict := append(slices.Clone(events), splitEvs("tri-dev-1", "tok-110", cand1, curr0)...)
+		fourDS := train.BuildDataset(fourConflict, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := fourDS.HardNegativeDevices(); got != 4 {
+			t.Fatalf("4-way conflicting + 3 independent HardNegativeDevices() = %d, want 4", got)
+		}
+
+		// Adding (1,1,2) allows selecting (0,0,0) and (1,1,2) simultaneously -> 2 + 3 = 5 independent records.
+		fiveEvents := append(slices.Clone(fourConflict), splitEvs("tri-dev-1", "tok-112", cand1, curr2)...)
+		fiveDS := train.BuildDataset(fiveEvents, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := fiveDS.HardNegativeDevices(); got != 5 {
+			t.Fatalf("resolved triangle + 3 independent HardNegativeDevices() = %d, want 5", got)
+		}
+		fiveReport, err := train.TrainMatcher(fiveDS, train.MatcherTrainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fiveReport.HardNegativeDevices != 5 || !fiveReport.Model.Learned || fiveReport.Gate.Reason != "admitted" {
+			t.Fatalf("got devices=%d learned=%t reason=%q, want 5, true, admitted",
+				fiveReport.HardNegativeDevices, fiveReport.Model.Learned, fiveReport.Gate.Reason)
+		}
+	})
+
+	t.Run("matches exact 3d matching and stays monotone and order-independent", func(t *testing.T) {
+		type triple struct{ o, c, u int }
+		bruteMax := func(ts []triple) int {
+			best := 0
+			n := len(ts)
+			for mask := 1; mask < (1 << n); mask++ {
+				var usedO, usedC, usedU uint32
+				cnt := 0
+				ok := true
+				for i := range n {
+					if mask&(1<<i) == 0 {
+						continue
+					}
+					ob, cb, ub := uint32(1)<<ts[i].o, uint32(1)<<ts[i].c, uint32(1)<<ts[i].u
+					if usedO&ob != 0 || usedC&cb != 0 || usedU&ub != 0 {
+						ok = false
+						break
+					}
+					usedO |= ob
+					usedC |= cb
+					usedU |= ub
+					cnt++
+				}
+				if ok && cnt > best {
+					best = cnt
+				}
+			}
+			return best
+		}
+
+		fps := make([]fingerprint.Features, 6)
+		for i := range fps {
+			fps[i] = makeTestFP(fmt.Sprintf("exact-fp-%d", i), nil)
+		}
+		buildDS := func(ts []triple) *train.Dataset {
+			samples := make([]train.PairSample, len(ts))
+			for i, tr := range ts {
+				samples[i] = train.PairSample{
+					Owner:        "example.com",
+					DeviceDigest: fmt.Sprintf("dev-%d", tr.o),
+					Kind:         train.PairHardNegative,
+					Weight:       1.0,
+					A:            fps[tr.c],
+					B:            fps[tr.u],
+				}
+			}
+			return &train.Dataset{Samples: samples, HardNegatives: len(samples)}
+		}
+
+		var state uint64 = 0x9e3779b97f4a7c15
+		nextInt := func(n int) int {
+			state = state*6364136223846793005 + 1442695040888963407
+			return int((state >> 33) % uint64(n))
+		}
+
+		for trial := range 200 {
+			dimO := 2 + nextInt(4)
+			dimC := 2 + nextInt(4)
+			dimU := 2 + nextInt(4)
+			m := 2 + nextInt(10)
+			ts := make([]triple, 0, m)
+			for range m {
+				ts = append(ts, triple{nextInt(dimO), nextInt(dimC), nextInt(dimU)})
+			}
+
+			want := bruteMax(ts)
+			ds := buildDS(ts)
+			got := ds.HardNegativeDevices()
+			if got != want {
+				t.Fatalf("trial %d (%v): HardNegativeDevices() = %d, want exact %d", trial, ts, got, want)
+			}
+
+			// Reversed sample order must produce the exact same count.
+			rev := slices.Clone(ts)
+			slices.Reverse(rev)
+			if gotRev := buildDS(rev).HardNegativeDevices(); gotRev != want {
+				t.Fatalf("trial %d reversed: HardNegativeDevices() = %d, want %d", trial, gotRev, want)
+			}
+
+			// Adding an extra triple must never decrease the count.
+			ext := append(slices.Clone(ts), triple{nextInt(dimO), nextInt(dimC), nextInt(dimU)})
+			wantExt := bruteMax(ext)
+			gotExt := buildDS(ext).HardNegativeDevices()
+			if gotExt != wantExt || gotExt < got {
+				t.Fatalf("trial %d extended: got=%d want=%d prev=%d", trial, gotExt, wantExt, got)
+			}
+		}
+	})
+
+	t.Run("later confirmation of an earlier recovery keeps independent evidence", func(t *testing.T) {
+		const n = 7
+		cands := make([]fingerprint.Features, n)
+		currs := make([]fingerprint.Features, n)
+		for i := range n {
+			cands[i] = makeTestFP(fmt.Sprintf("confirm-fp-%d", i), nil)
+			currs[i] = makeTestFP(fmt.Sprintf("confirm-fp-%d", i), map[string]string{"pf": "p", "tz": "t", "vo": "v"})
+		}
+		// Each entry is the device, candidate, and current index of one recovery. The seven
+		// entries with equal indices are independent of each other.
+		triples := strings.Fields("345 510 004 322 111 036 210 631 666 424 116 025 655 105 112 332 " +
+			"235 422 362 501 014 213 255 341 444 333 430 000 222 351 555")
+		events := makePositives(20)
+		var last telemetry.Event
+		for i, tr := range triples {
+			split := splitEvs(fmt.Sprintf("old-%c", tr[0]), fmt.Sprintf("tok-%02d", i), cands[tr[1]-'0'], currs[tr[2]-'0'])
+			split[0].Time = ts.Add(time.Duration(100+i) * time.Second)
+			split[1].Time = ts.Add(time.Duration(200+i) * time.Second)
+			events = append(events, split[0])
+			if i == 0 {
+				last = split[1]
+				last.Time = ts.Add(300 * time.Second)
+				continue
+			}
+			events = append(events, split[1])
+		}
+		for _, evs := range [][]telemetry.Event{events, append(slices.Clone(events), last)} {
+			ds := train.BuildDataset(evs, train.DatasetOptions{
+				MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+			})
+			report, err := train.TrainMatcher(ds, train.MatcherTrainConfig{MinHardNegatives: n})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report.HardNegativeDevices != n || !report.Model.Learned {
+				t.Fatalf("%d hard negatives: devices=%d learned=%t reason=%q, want %d, true, admitted",
+					ds.HardNegatives, report.HardNegativeDevices, report.Model.Learned, report.Gate.Reason, n)
+			}
+		}
+	})
+
+	t.Run("later overlapping records never reduce a large independent set", func(t *testing.T) {
+		const n = 60
+		fps := make([]fingerprint.Features, n)
+		currs := make([]fingerprint.Features, n)
+		for i := range n {
+			fps[i] = makeTestFP(fmt.Sprintf("large-fp-%d", i), nil)
+			currs[i] = makeTestFP(fmt.Sprintf("large-fp-%d", i), map[string]string{"pf": "p", "tz": "t", "vo": "v"})
+		}
+		for seed := range int64(2) {
+			rng := rand.New(rand.NewSource(seed))
+			ds := &train.Dataset{}
+			add := func(o, c, u int) {
+				ds.Samples = append(ds.Samples, train.PairSample{
+					Owner: "example.com", DeviceDigest: fmt.Sprintf("old-%03d", o), Kind: train.PairHardNegative,
+					Weight: 1, A: fps[c], B: currs[u], Time: ts.Add(time.Duration(len(ds.Samples)) * time.Second),
+				})
+			}
+			for i := range n {
+				add(i, i, i)
+			}
+			for i := range 200 {
+				add(rng.Intn(n), rng.Intn(n), rng.Intn(n))
+				if i%10 != 9 {
+					continue
+				}
+				if got := ds.HardNegativeDevices(); got != n {
+					t.Fatalf("seed %d, %d records: HardNegativeDevices() = %d, want %d", seed, len(ds.Samples), got, n)
+				}
+			}
+
+			// Without a complete set to start from, the count still never drops as records arrive.
+			ds.Samples = ds.Samples[n:]
+			all, prev := ds.Samples, 0
+			for i := 0; i < len(all); i += 5 {
+				ds.Samples = all[:i+1]
+				got := ds.HardNegativeDevices()
+				if got < prev {
+					t.Fatalf("seed %d, %d records: HardNegativeDevices() dropped from %d to %d", seed, i+1, prev, got)
+				}
+				prev = got
+			}
+		}
+	})
 }

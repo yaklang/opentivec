@@ -1,11 +1,13 @@
 package opentivec
 
 import (
+	"cmp"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -184,6 +186,29 @@ func MatchCookieDomain(host string, domains []string) string {
 		}
 	}
 	return best
+}
+
+// matchingCookieDomains returns all distinct normalized configured parent domains that host
+// belongs to, ordered from longest (most specific) to shortest.
+func matchingCookieDomains(host string, domains []string) []string {
+	if len(domains) == 0 {
+		return nil
+	}
+	host = strings.ToLower(WithoutPort(host))
+	var matched []string
+	for _, domain := range domains {
+		domain = strings.Trim(strings.ToLower(domain), ".")
+		if domain != "" && (host == domain || strings.HasSuffix(host, "."+domain)) && !slices.Contains(matched, domain) {
+			matched = append(matched, domain)
+		}
+	}
+	slices.SortFunc(matched, func(a, b string) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	return matched
 }
 
 func signTokenPayload(secret, domain, payload string) []byte {
