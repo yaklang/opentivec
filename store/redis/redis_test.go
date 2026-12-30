@@ -5727,3 +5727,62 @@ func TestRecoverBannedFingerprint(t *testing.T) {
 		}
 	}
 }
+
+// A lift must not read every active ban of a busy scope, or it can never finish within the
+// store timeout. Reassignments written by this version are still honored.
+func TestLiftEntityDoesNotReadEveryBanInBusyScope(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tagged), func(t *testing.T) {
+			ctx := t.Context()
+			mr := miniredis.RunT(t)
+			client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			s := redis.New(client, redis.WithClusterHashTags(tagged))
+			now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+			ban := opentivec.Ban{Host: "a.com", Source: "test"}
+			x := opentivec.Identifier{Kind: opentivec.KindIP, Digest: "x", TTLMs: (10 * time.Second).Milliseconds()}
+			y := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "y", TTLMs: time.Hour.Milliseconds()}
+			z := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "z", TTLMs: time.Hour.Milliseconds()}
+			entA, err := s.PutBan(ctx, ban, []opentivec.Identifier{x, y}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now = now.Add(time.Minute)
+			mr.FastForward(time.Minute)
+			entB, err := s.PutBan(ctx, ban, []opentivec.Identifier{x, z}, now)
+			if err != nil || entB == entA {
+				t.Fatalf("PutBan(B) = %q, %v, want an entity other than %q", entB, err, entA)
+			}
+			now = now.Add(time.Minute)
+			mr.FastForward(time.Minute)
+
+			var index string
+			for _, key := range mr.Keys() {
+				if strings.Contains(key, "ban:idx:") {
+					index = key
+				}
+			}
+			for i := range 1000 {
+				if _, err := mr.ZAdd(index, float64(now.Add(time.Hour).UnixMilli()), fmt.Sprintf("other-%d", i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec := &pipelineRecorder{}
+			client.AddHook(rec)
+			for _, ent := range []string{entA, entB} {
+				if err := s.LiftEntity(ctx, ban.Scope(), ent, now); err != nil {
+					t.Fatal(err)
+				}
+				flagged, err := s.Flagged(ctx, ban.Host, "", x, now)
+				if err != nil || flagged != (ent == entA) {
+					t.Fatalf("after lifting %q (A=%q): flagged = %t, %v", ent, entA, flagged, err)
+				}
+			}
+			for _, batch := range rec.batches {
+				if len(batch) > 100 {
+					t.Fatalf("lift sent a pipeline of %d %s commands", len(batch), batch[0])
+				}
+			}
+		})
+	}
+}

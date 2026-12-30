@@ -53,6 +53,7 @@ const (
 	minBanMs               = int64(1000)
 	releaseTTL             = 10 * time.Minute
 	maxEdges               = 64
+	maxClaimScan           = 1000
 	fingerprintTTL         = 30 * 24 * time.Hour
 	networkTTL             = 7 * 24 * time.Hour
 	churnWindow            = 24 * time.Hour
@@ -1778,7 +1779,9 @@ func betterMemberClaim(a, b memberClaim) bool {
 // reassignedToActiveEntity returns indices of ids whose live pointer is absent and that
 // entityID would otherwise be eligible to release, yet another active regular entity in
 // scope holds a better claim on the same identifier (e.g. pre-upgrade duplicate members
-// or stale idowner records left behind by mixed-version writes).
+// or stale idowner records left behind by mixed-version writes). Only entities written by an
+// older version need this, and it reads every active ban, so a scope with more than
+// maxClaimScan of them relies on the idowner records alone and lifts stay within the timeout.
 func (s *Store) reassignedToActiveEntity(ctx context.Context, scope, entityID string, fields map[string]string, since map[string]int64, ids []opentivec.Identifier, now time.Time) (map[int]bool, error) {
 	pipe := s.client.Pipeline()
 	ptrCmds := make([]*goredis.StringCmd, len(ids))
@@ -1819,10 +1822,11 @@ func (s *Store) reassignedToActiveEntity(ctx context.Context, scope, entityID st
 
 	nowMs := now.UnixMilli()
 	otherIDs, err := s.client.ZRangeByScore(ctx, s.indexKey(scope), &goredis.ZRangeBy{
-		Min: "(" + strconv.FormatInt(nowMs, 10),
-		Max: "+inf",
+		Min:   "(" + strconv.FormatInt(nowMs, 10),
+		Max:   "+inf",
+		Count: maxClaimScan + 1,
 	}).Result()
-	if err != nil {
+	if err != nil || len(otherIDs) > maxClaimScan {
 		return nil, err
 	}
 	otherIDs = slices.DeleteFunc(otherIDs, func(id string) bool { return id == entityID })
