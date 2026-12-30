@@ -2078,23 +2078,9 @@ func TestClusterNoCrossSlotCommands(t *testing.T) {
 		t.Fatalf("IsBusyEgress: busy=%v err=%v", busy, err)
 	}
 
-	// UpdateIdentityBaseline: short key, oversized fresh key, and oversized legacy migration.
+	// UpdateIdentityBaseline
 	if err := s.UpdateIdentityBaseline(ctx, owner, "subject:s1", time.Minute, func([]byte) []byte { return []byte("v1") }); err != nil {
-		t.Fatalf("UpdateIdentityBaseline short: %v", err)
-	}
-	longOwner := strings.Repeat("a", 121) + ".example.com"
-	if err := s.UpdateIdentityBaseline(ctx, longOwner, "subject:fresh", time.Minute, func([]byte) []byte { return []byte("f1") }); err != nil {
-		t.Fatalf("UpdateIdentityBaseline oversized fresh: %v", err)
-	}
-	legacyMigKey := "dd:ident:base:{" + longOwner + ":subject:mig}"
-	if err := mr.Set(legacyMigKey, "seed"); err != nil {
-		t.Fatal(err)
-	}
-	mr.SetTTL(legacyMigKey, time.Minute)
-	if err := s.UpdateIdentityBaseline(ctx, longOwner, "subject:mig", time.Minute, func(prev []byte) []byte {
-		return []byte(string(prev) + "N")
-	}); err != nil {
-		t.Fatalf("UpdateIdentityBaseline oversized migrate: %v", err)
+		t.Fatalf("UpdateIdentityBaseline: %v", err)
 	}
 
 	if violations := guard.list(); len(violations) > 0 {

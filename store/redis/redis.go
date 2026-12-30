@@ -28,7 +28,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -46,27 +45,24 @@ import (
 )
 
 const (
-	defaultPrefix            = "otv:"
-	defaultReleaseSegment    = "release"
-	defaultTimeout           = 150 * time.Millisecond
-	historyWindow            = 7 * 24 * time.Hour
-	maxBan                   = 7 * 24 * time.Hour
-	minBanMs                 = int64(1000)
-	releaseTTL               = 10 * time.Minute
-	maxEdges                 = 64
-	fingerprintTTL           = 30 * 24 * time.Hour
-	networkTTL               = 7 * 24 * time.Hour
-	churnWindow              = 24 * time.Hour
-	maxPerNetwork            = 200
-	twinWatch                = 7 * 24 * time.Hour
-	maxProbationsPerDevice   = 16
-	minEgressTracked         = 64
-	maxChurnEvents           = 64
-	pendingPoll              = 2 * time.Millisecond
-	baselineAttempts         = 16
-	baselineMigrationLeaseMs = int64(2000)
-	maxBaselineKeyPart       = 128
-	maxLegacyBaselineKeyPart = 4096
+	defaultPrefix          = "otv:"
+	defaultReleaseSegment  = "release"
+	defaultTimeout         = 150 * time.Millisecond
+	historyWindow          = 7 * 24 * time.Hour
+	maxBan                 = 7 * 24 * time.Hour
+	minBanMs               = int64(1000)
+	releaseTTL             = 10 * time.Minute
+	maxEdges               = 64
+	fingerprintTTL         = 30 * 24 * time.Hour
+	networkTTL             = 7 * 24 * time.Hour
+	churnWindow            = 24 * time.Hour
+	maxPerNetwork          = 200
+	twinWatch              = 7 * 24 * time.Hour
+	maxProbationsPerDevice = 16
+	minEgressTracked       = 64
+	maxChurnEvents         = 64
+	pendingPoll            = 2 * time.Millisecond
+	baselineAttempts       = 16
 )
 
 var (
@@ -334,22 +330,8 @@ func (s *Store) recKey(owner, deviceDigest string) string {
 	return s.prefix + "dev:probation:" + s.tag(owner+":"+deviceDigest)
 }
 
-// BoundsIdentityBaselineKeys reports that UpdateIdentityBaseline bounds oversized
-// owner and strongID values itself and migrates legacy ident:base: keys on read.
-func (s *Store) BoundsIdentityBaselineKeys() bool {
-	return true
-}
-
-func (s *Store) legacyBaselineKey(owner, strongID string) string {
-	return s.prefix + "ident:base:" + s.tag(owner+":"+strongID)
-}
-
 func (s *Store) baselineKey(owner, strongID string) string {
-	if len(owner) > maxBaselineKeyPart || len(strongID) > maxBaselineKeyPart {
-		sum := sha256.Sum256([]byte(owner + "\x00" + strongID))
-		return s.prefix + "ident:base2:" + s.tag(hex.EncodeToString(sum[:]))
-	}
-	return s.legacyBaselineKey(owner, strongID)
+	return s.prefix + "ident:base:" + s.tag(owner+":"+strongID)
 }
 
 func (s *Store) egressDevKey(owner, ipDigest string) string {
@@ -3295,70 +3277,6 @@ redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
 return 1
 `)
 
-// createBaselineNoMigScript creates KEYS[1] only when neither KEYS[1] nor its same-slot
-// migration lease KEYS[2] exists.
-var createBaselineNoMigScript = goredis.NewScript(`
-if redis.call("GET", KEYS[1]) ~= false or redis.call("GET", KEYS[2]) ~= false then
-	return 0
-end
-redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2])
-return 1
-`)
-
-// migrateBaselineScript atomically moves a legacy baseline from KEYS[2] to KEYS[1] in
-// non-cluster mode only if KEYS[1] is still absent and KEYS[2] still holds ARGV[1].
-var migrateBaselineScript = goredis.NewScript(`
-if redis.call("GET", KEYS[1]) ~= false then
-	return 0
-end
-local cur = redis.call("GET", KEYS[2])
-if cur == false or cur ~= ARGV[1] then
-	return 0
-end
-redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
-redis.call("DEL", KEYS[2])
-return 1
-`)
-
-// stageBaselineMigrationScript acquires a short same-slot migration lease on KEYS[2]
-// while KEYS[1] is still absent, serializing cross-slot legacy migration.
-var stageBaselineMigrationScript = goredis.NewScript(`
-if redis.call("GET", KEYS[1]) ~= false or redis.call("GET", KEYS[2]) ~= false then
-	return 0
-end
-redis.call("SET", KEYS[2], ARGV[1], "PX", ARGV[2])
-return 1
-`)
-
-// claimLegacyBaselineScript deletes legacy key KEYS[1] only if it still holds ARGV[1].
-var claimLegacyBaselineScript = goredis.NewScript(`
-local cur = redis.call("GET", KEYS[1])
-if cur == false or cur ~= ARGV[1] then
-	return 0
-end
-redis.call("DEL", KEYS[1])
-return 1
-`)
-
-// promoteBaselineMigrationScript writes KEYS[1] and clears the same-slot lease KEYS[2]
-// only if this caller still owns KEYS[2] and KEYS[1] is absent.
-var promoteBaselineMigrationScript = goredis.NewScript(`
-if redis.call("GET", KEYS[2]) ~= ARGV[1] or redis.call("GET", KEYS[1]) ~= false then
-	return 0
-end
-redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
-redis.call("DEL", KEYS[2])
-return 1
-`)
-
-// abortBaselineMigrationScript clears the migration lease KEYS[1] if it still holds ARGV[1].
-var abortBaselineMigrationScript = goredis.NewScript(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-	redis.call("DEL", KEYS[1])
-end
-return 1
-`)
-
 // UpdateIdentityBaseline atomically replaces the baseline record of strongID under owner.
 // It returns redis.TxFailedErr if concurrent updates keep changing the record.
 func (s *Store) UpdateIdentityBaseline(ctx context.Context, owner, strongID string, ttl time.Duration, update func(prev []byte) []byte) error {
@@ -3369,107 +3287,27 @@ func (s *Store) UpdateIdentityBaseline(ctx context.Context, owner, strongID stri
 	defer cancel()
 
 	key := s.baselineKey(owner, strongID)
-	var legacyKey, migKey string
-	if (len(owner) > maxBaselineKeyPart || len(strongID) > maxBaselineKeyPart) &&
-		len(owner) <= maxLegacyBaselineKeyPart && len(strongID) <= maxLegacyBaselineKeyPart {
-		legacyKey = s.legacyBaselineKey(owner, strongID)
-		if s.clusterHashTags {
-			migKey = key + ":mig"
-		}
-	}
 	ttlMs := max(ttl.Milliseconds(), 1)
 	for range baselineAttempts {
 		pipe := s.client.Pipeline()
 		get := pipe.Get(ctx, key)
 		pipe.PExpire(ctx, key, time.Duration(ttlMs)*time.Millisecond)
-		var migGet *goredis.StringCmd
-		if migKey != "" {
-			migGet = pipe.Get(ctx, migKey)
-		}
 		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
 			return err
 		}
 		var prev []byte
-		migrating := false
 		if get.Err() == nil {
 			prev = []byte(get.Val())
-		} else if migGet != nil && migGet.Err() == nil {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(pendingPoll):
-			}
-			continue
-		} else if legacyKey != "" {
-			val, err := s.client.Get(ctx, legacyKey).Result()
-			if err != nil && !errors.Is(err, goredis.Nil) {
-				return err
-			}
-			if err == nil {
-				prev = []byte(val)
-				migrating = true
-			}
 		}
 		next := update(prev)
-		if !migrating && bytes.Equal(prev, next) {
+		if bytes.Equal(prev, next) {
 			return nil
 		}
-		if !migrating {
-			var swapped bool
-			var err error
-			if migKey != "" && get.Err() != nil {
-				swapped, err = createBaselineNoMigScript.Run(ctx, s.client, []string{key, migKey}, next, ttlMs).Bool()
-			} else {
-				swapped, err = swapBaselineScript.Run(ctx, s.client, []string{key}, prev, next, ttlMs).Bool()
-			}
-			if err != nil {
-				return err
-			}
-			if swapped {
-				return nil
-			}
-			continue
-		}
-		if !s.clusterHashTags {
-			migrated, err := migrateBaselineScript.Run(ctx, s.client, []string{key, legacyKey}, prev, next, ttlMs).Bool()
-			if err != nil {
-				return err
-			}
-			if migrated {
-				return nil
-			}
-			continue
-		}
-		// Cluster mode: legacyKey and key can live in different hash slots, so coordinate
-		// the switch with a bounded same-slot lease on key, verify-and-delete legacyKey,
-		// and only then promote key (aborting and retrying if legacyKey changed).
-		token := newID()
-		leaseMs := min(ttlMs, baselineMigrationLeaseMs)
-		staged, err := stageBaselineMigrationScript.Run(ctx, s.client, []string{key, migKey}, token, leaseMs).Bool()
+		swapped, err := swapBaselineScript.Run(ctx, s.client, []string{key}, prev, next, ttlMs).Bool()
 		if err != nil {
 			return err
 		}
-		if !staged {
-			continue
-		}
-		claimed, err := claimLegacyBaselineScript.Run(ctx, s.client, []string{legacyKey}, prev).Bool()
-		if err != nil {
-			abortCtx, abortCancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
-			_, _ = abortBaselineMigrationScript.Run(abortCtx, s.client, []string{migKey}, token).Result()
-			abortCancel()
-			return err
-		}
-		if !claimed {
-			if _, err := abortBaselineMigrationScript.Run(ctx, s.client, []string{migKey}, token).Result(); err != nil {
-				return err
-			}
-			continue
-		}
-		promoted, err := promoteBaselineMigrationScript.Run(ctx, s.client, []string{key, migKey}, token, next, ttlMs).Bool()
-		if err != nil {
-			return err
-		}
-		if promoted {
+		if swapped {
 			return nil
 		}
 	}

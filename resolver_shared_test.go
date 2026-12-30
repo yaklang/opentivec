@@ -188,6 +188,15 @@ func TestSharedBaselineBoundsOwnerAndStrongID(t *testing.T) {
 	if _, err := er.resolveStrongShared(t.Context(), recorder, "sha256:443", "sub:a", mac, now); err != nil {
 		t.Fatal(err)
 	}
+	// Values up to the cap, such as the longest valid host, are passed unchanged.
+	atCap := strings.Repeat("c", maxBaselineKeyPart)
+	if _, err := er.resolveStrongShared(t.Context(), recorder, atCap, atCap, mac, now); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(seenOwners); seenOwners[n-1] != atCap || seenIDs[n-1] != atCap {
+		t.Fatal("key parts at the cap changed")
+	}
+	seenOwners = seenOwners[:len(seenOwners)-1]
 	if seenOwners[len(seenOwners)-1] != "sha256:443" {
 		t.Fatalf("short host:port owner changed: owner=%q, want %q", seenOwners[len(seenOwners)-1], "sha256:443")
 	}

@@ -373,6 +373,10 @@ type baselineRecord struct {
 // maxRetainedBytes caps each string the resolver keeps. Ordinary values are far shorter.
 const maxRetainedBytes = 128
 
+// maxBaselineKeyPart caps the owner and strongID passed to an IdentityBaselineStore. It leaves
+// room for the longest valid DNS host with a port.
+const maxBaselineKeyPart = 512
+
 // retained returns the form in which the resolver keeps s: a copy, so that a short substring
 // does not keep the header it came from alive, or a digest when s is oversized, so that
 // distinct values stay distinct.
@@ -399,20 +403,14 @@ func isSHA256Digest(s string) bool {
 }
 
 // boundedBaselinePart bounds an owner or strongID passed to an IdentityBaselineStore
-// while keeping normal short values unchanged and preventing collisions with literal
-// digest-shaped values.
+// while keeping values up to maxBaselineKeyPart unchanged, so every valid host stays on the
+// key that earlier versions use, and preventing collisions with literal digest-shaped values.
 func boundedBaselinePart(s string) string {
-	if len(s) <= maxRetainedBytes && !isSHA256Digest(s) {
+	if len(s) <= maxBaselineKeyPart && !isSHA256Digest(s) {
 		return strings.Clone(s)
 	}
 	sum := sha256.Sum256([]byte(s))
 	return "sha256:" + hex.EncodeToString(sum[:])
-}
-
-// selfBoundingBaselineStore is implemented by IdentityBaselineStore backends (such as
-// store/redis) that bound oversized keys themselves and migrate legacy baseline keys.
-type selfBoundingBaselineStore interface {
-	BoundsIdentityBaselineKeys() bool
 }
 
 // retained returns p with every string in the form the resolver keeps.
@@ -513,12 +511,7 @@ func (er *EntityResolver) resolveStrongShared(ctx context.Context, store Identit
 
 	var next strongBaseline
 	var reason string
-	storeOwner, storeID := owner, strongID
-	if sb, ok := store.(selfBoundingBaselineStore); !ok || !sb.BoundsIdentityBaselineKeys() {
-		storeOwner = boundedBaselinePart(owner)
-		storeID = boundedBaselinePart(strongID)
-	}
-	err := store.UpdateIdentityBaseline(ctx, storeOwner, storeID, er.cfg.Window, func(prev []byte) []byte {
+	err := store.UpdateIdentityBaseline(ctx, boundedBaselinePart(owner), boundedBaselinePart(strongID), er.cfg.Window, func(prev []byte) []byte {
 		next = initial
 		var rec baselineRecord
 		if json.Unmarshal(prev, &rec) == nil && rec.Version == baselineRecordVersion {
