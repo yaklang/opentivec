@@ -204,9 +204,13 @@ func parseCombined(line string) (link.Request, error) {
 	if err != nil {
 		return link.Request{}, err
 	}
+	uri := unescapeLog(m[4])
+	if strings.TrimSpace(uri) == "" {
+		return link.Request{}, errors.New("empty uri")
+	}
 	referer := ""
 	if m[6] != "" && m[6] != "-" {
 		referer = unescapeLog(m[6])
 	}
-	return link.Request{Time: at, Source: m[1], Method: m[3], URI: unescapeLog(m[4]), Status: status, Referer: referer}, nil
+	return link.Request{Time: at, Source: m[1], Method: m[3], URI: uri, Status: status, Referer: referer}, nil
 }

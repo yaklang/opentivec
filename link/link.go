@@ -125,7 +125,8 @@ const (
 	// tutorial or a single-directory mirror does not connect unrelated visitors.
 	minRarePaths = 4
 	minRareDirs  = 2
-	// maxFocusedPaths keeps site-wide crawlers out of RarePath matching altogether.
+	// maxFocusedPaths excludes broad crawlers (more than 50 distinct non-asset
+	// content paths) from RarePath matching.
 	maxFocusedPaths = 50
 )
 
@@ -140,6 +141,8 @@ type source struct {
 	traits map[trait]bool
 	// paths holds every requested path, and whether the site ever served it.
 	paths map[string]bool
+	// contentPaths counts distinct non-subresource served paths (for RarePath focus checks).
+	contentPaths int
 }
 
 type pairKey struct{ a, b string }
@@ -355,7 +358,7 @@ func qualifiesRarePaths(values []string, a, b *source) bool {
 	if len(values) < minRarePaths {
 		return false
 	}
-	if len(a.paths) > maxFocusedPaths || len(b.paths) > maxFocusedPaths {
+	if a.contentPaths > maxFocusedPaths || b.contentPaths > maxFocusedPaths {
 		return false
 	}
 	dirs := map[string]bool{}

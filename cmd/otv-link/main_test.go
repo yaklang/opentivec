@@ -32,6 +32,9 @@ func TestCombinedLog(t *testing.T) {
 	if _, err := parseCombined(`203.0.113.7 - - [30/Dec/2026:06:00:00 +0800] "GET / HTTP/1.1" 2000 12 "-" "-"`); err == nil {
 		t.Fatal("accepted a 4-digit status code")
 	}
+	if _, err := parseCombined(`203.0.113.7 - - [30/Dec/2026:06:00:00 +0800] "GET  HTTP/1.1" 200 12 "-" "-"`); err == nil {
+		t.Fatal("accepted an empty URI")
+	}
 	if _, err := parseCombined("not a log line"); err == nil {
 		t.Fatal("accepted a line that is not a request")
 	}

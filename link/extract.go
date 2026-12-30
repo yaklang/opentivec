@@ -72,6 +72,7 @@ var subresourceExtensions = []string{
 	".css", ".js", ".mjs", ".map",
 	".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif", ".bmp",
 	".woff", ".woff2", ".ttf", ".otf", ".eot",
+	".mp4", ".webm", ".mp3", ".ogg", ".wav", ".vtt", ".wasm", ".webmanifest", ".m3u8",
 }
 
 var (
@@ -125,7 +126,11 @@ func (x *extractor) add(s *source, r Request) {
 	if missing {
 		x.keep(s, MissingPath, path)
 	} else if (r.Status == 200 || r.Status == 206) && isReadMethod(r.Method) && !isSubresource(path) {
+		before := s.traits[trait{RarePath, path}]
 		x.keep(s, RarePath, path)
+		if !before && s.traits[trait{RarePath, path}] {
+			s.contentPaths++
+		}
 	}
 
 	x.parameters(s, path, formParameters(query))
@@ -357,6 +362,8 @@ func redactPathTokens(path string) string {
 	return strings.Join(parts, "/")
 }
 
+var uuidSegment = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
 func looksLikeTokenSegment(seg string) bool {
 	if len(seg) < 20 {
 		return false
@@ -364,35 +371,56 @@ func looksLikeTokenSegment(seg string) bool {
 	if strings.HasPrefix(seg, "eyJ") && strings.Count(seg, ".") == 2 {
 		return true
 	}
+	if uuidSegment.MatchString(seg) {
+		return true
+	}
 	// Ordinary filenames with extensions (e.g. access.log.2026-12-08.gz) are not bearer tokens.
 	if strings.Contains(seg, ".") {
 		return false
 	}
-	var digits, letters, hexChars, other int
-	for i := 0; i < len(seg); i++ {
-		c := seg[i]
+	// Check individual '-'/'_' sub-segments (catches Django-style prefix-<hex32> tokens).
+	for _, part := range strings.FieldsFunc(seg, func(r rune) bool { return r == '-' || r == '_' }) {
+		if len(part) >= 20 && isDenseToken(part, false) {
+			return true
+		}
+	}
+	// Check whole segment stripped of '-'/'_' (catches base64url and 21-char nanoid without matching lowercase slugs).
+	stripped := strings.NewReplacer("-", "", "_", "").Replace(seg)
+	return len(stripped) >= 16 && isDenseToken(stripped, true)
+}
+
+func isDenseToken(s string, requireMixedCase bool) bool {
+	var digits, upper, lower, hexChars, other int
+	for i := 0; i < len(s); i++ {
+		c := s[i]
 		switch {
 		case c >= '0' && c <= '9':
 			digits++
 			hexChars++
-		case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
-			letters++
+		case c >= 'a' && c <= 'f':
+			lower++
 			hexChars++
-		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
-			letters++
-		case c == '-' || c == '_':
+		case c >= 'A' && c <= 'F':
+			upper++
+			hexChars++
+		case c >= 'a' && c <= 'z':
+			lower++
+		case c >= 'A' && c <= 'Z':
+			upper++
 		default:
 			other++
 		}
 	}
-	if other > 0 || digits == 0 || letters == 0 {
+	if other > 0 || digits == 0 || (upper+lower) == 0 {
 		return false
 	}
-	// Pure hex >= 24 chars (MD5/SHA/128-bit random token) or mixed alphanumeric token >= 24 chars with many digits.
-	if hexChars == len(seg) && len(seg) >= 24 {
+	if hexChars == len(s) && len(s) >= 24 {
 		return true
 	}
-	return len(seg) >= 24 && digits >= 4 && !strings.Contains(seg, "-")
+	if requireMixedCase {
+		return upper > 0 && lower > 0 && digits > 0
+	}
+	return digits >= 4
 }
 
 // refererBaseDomain collapses ordinary subdomains (such as www.site.example and m.site.example)

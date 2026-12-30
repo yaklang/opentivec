@@ -433,10 +433,23 @@ func TestRareServedPathsHabits(t *testing.T) {
 		t.Fatalf("article subresources connected unrelated readers: %+v", p)
 	}
 
-	// 6. High-entropy tokens and JWTs in path segments are masked in reported Examples.
-	const hexTok = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
-	const jwtTok = "eyJhbGciOiJIUzI1NiJ9.eyJ1IjoxfQ.aB3dE6gH9jK2mN5p"
-	tokPaths := []string{"/reset/" + hexTok, "/invite/" + jwtTok, "/alpha/item1", "/beta/item2"}
+	// 6. High-entropy tokens (hex, JWT, UUID, base64url with '-', Django prefix-<hex32>, nanoid) are masked in Examples.
+	const (
+		hexTok    = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+		jwtTok    = "eyJhbGciOiJIUzI1NiJ9.eyJ1IjoxfQ.aB3dE6gH9jK2mN5p"
+		uuidTok   = "3f2b8c1e-9d4a-4b12-8a7c-1234567890ab"
+		b64urlTok = "Ab9Cd3Ef7Gh1-Ij5Kl8Mn2_Op4Qr6St0"
+		djangoTok = "c5x2k9-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+		nanoTok   = "V1StGXR8_Z5jdHi6B-myT"
+	)
+	tokPaths := []string{
+		"/reset/" + hexTok,
+		"/invite/" + jwtTok,
+		"/share/" + uuidTok,
+		"/magic/" + b64urlTok,
+		"/pw/" + djangoTok,
+		"/doc/" + nanoTok,
+	}
 	tokLogs := crowd()
 	for _, who := range []string{"ta", "tb"} {
 		for i, path := range tokPaths {
@@ -447,7 +460,29 @@ func TestRareServedPathsHabits(t *testing.T) {
 	if pt == nil {
 		t.Fatal("expected rare token paths to connect")
 	}
-	if rendered := fmt.Sprint(pt.Evidence); strings.Contains(rendered, hexTok) || strings.Contains(rendered, jwtTok) {
-		t.Fatalf("token leaked into report examples: %s", rendered)
+	rendered := fmt.Sprint(pt.Evidence)
+	for _, secret := range []string{hexTok, jwtTok, uuidTok, b64urlTok, djangoTok, nanoTok} {
+		if strings.Contains(rendered, secret) {
+			t.Errorf("token %q leaked into report examples: %s", secret, rendered)
+		}
+		if got := redactPathTokens("/p/" + secret); got != "/p/[redacted]" {
+			t.Errorf("redactPathTokens(%q) = %q, want /p/[redacted]", secret, got)
+		}
+	}
+	for _, plain := range []string{"/posts/my-2026-annual-security-report-v2", "/self.logs/access.log.2026-12-08.gz"} {
+		if got := redactPathTokens(plain); got != plain {
+			t.Errorf("plain path masked: %q -> %q", plain, got)
+		}
+	}
+
+	// 7. Loading many static JS/CSS assets must not push an ordinary browser over maxFocusedPaths.
+	assetLogs := slices.Clone(logs)
+	for _, who := range []string{"a", "b"} {
+		for i := range 60 {
+			assetLogs = append(assetLogs, get(who, fmt.Sprintf("/assets/chunk-%d.js", i), 200, time.Duration(i)*time.Millisecond))
+		}
+	}
+	if p := pair(Analyze(assetLogs, Options{}), "a", "b"); p == nil {
+		t.Fatal("static assets pushed focused visitors over maxFocusedPaths")
 	}
 }
