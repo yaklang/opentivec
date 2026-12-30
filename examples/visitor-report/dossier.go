@@ -135,10 +135,11 @@ func buildDossier(v visit, all []visit) []entry {
 }
 
 // dossierWithLinkedCount builds the dossier for v, returns how many page visits before v belong to
-// visitors linked as the same machine or a recovered identity, and reports whether the scoreless
-// no-STUN sameNetworkBuild fallback matched. Marker carriers are excluded from linkedPast so
-// clicking someone's /with/<marker> link does not disclose their browsing count.
-func dossierWithLinkedCount(v visit, all []visit) ([]entry, int, bool) {
+// visitors linked as the same machine or a recovered identity, and returns the best earlier
+// no-STUN sameNetworkBuilds match (if any) so report comparison and sidebar similarity stay aligned.
+// Marker carriers are excluded from linkedPast so clicking someone's /with/<marker> link does not
+// disclose their browsing count.
+func dossierWithLinkedCount(v visit, all []visit) ([]entry, int, *visit) {
 	key := v.entry().Key()
 	visits := make([]dossier.Visit, len(all))
 	var own, others []visit
@@ -201,8 +202,15 @@ func dossierWithLinkedCount(v visit, all []visit) ([]entry, int, bool) {
 		skipNetBuild[otherKey] = true
 	}
 	netBuildHits := sameNetworkBuilds(v, past, all, skipNetBuild, time.Now())
+	var bestNetBuild *visit
+	bestNetRank := 99
 	for _, hit := range netBuildHits {
 		tie(hit.visit, dossier.Possible, kindNetBuild, hit.text)
+		if bestNetBuild == nil || hit.rank < bestNetRank {
+			h := hit.visit
+			bestNetBuild = &h
+			bestNetRank = hit.rank
+		}
 	}
 	if netMatch := sameNetworkClient(v, past); netMatch != nil {
 		tie(*netMatch, dossier.Common, kindNetwork, "")
@@ -247,7 +255,7 @@ func dossierWithLinkedCount(v visit, all []visit) ([]entry, int, bool) {
 		unknown.Title = "有没有用别的浏览器来过"
 		unknown.Text = "浏览器没有给出 UDP 出口（STUN）：可能禁用了 WebRTC，或者走代理时不用 UDP。这样换了浏览器就认不出。"
 	}
-	return append(out, unknown), linkedPast, len(netBuildHits) > 0
+	return append(out, unknown), linkedPast, bestNetBuild
 }
 
 func certain(v visit, own []visit) entry {
