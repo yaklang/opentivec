@@ -100,6 +100,17 @@ type ProbationFingerprintStore interface {
 	) (churn int, probation bool, err error)
 }
 
+// BannedRecoveryStore is an optional extension implemented by Stores that can settle an ambiguous
+// fingerprint recovery in favor of a banned device. Config.PreferBannedRecovery needs it.
+// Both store/memory and store/redis implement this interface.
+type BannedRecoveryStore interface {
+	// RecoverBannedFingerprint is RecoverFingerprint for the owner of host and tenant, except when
+	// several devices match and none of them is among accountDevices. It then returns the one with
+	// an active ban on the site or tenant, and if several have one, the one that last reported from
+	// network. It still returns zero RecoverMatch if none of them is banned.
+	RecoverBannedFingerprint(ctx context.Context, host, tenant string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (RecoverMatch, error)
+}
+
 const (
 	// MachineRetention is how long a MachineStore remembers a sighting.
 	MachineRetention = 7 * 24 * time.Hour

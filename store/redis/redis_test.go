@@ -1,6 +1,7 @@
 package redis_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -4990,5 +4991,86 @@ func TestRecoverFingerprintIgnoresExpiredJoinedBan(t *testing.T) {
 				t.Fatalf("match=%+v err=%v, want id-plain", match, err)
 			}
 		})
+	}
+}
+
+func TestRecoverBannedFingerprint(t *testing.T) {
+	const (
+		site    = "example.com"
+		network = "192.0.2.0/24"
+	)
+	feats := makeFeatures("same")
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		tenant  string
+		reports []string // devices in the order they report
+		bans    map[string]opentivec.Ban
+		late    string // device banned for a minute only, so its ban has expired
+		account []string
+		network string
+		want    string
+	}{
+		{name: "single match", reports: []string{"a"}, want: "a"},
+		{name: "none banned", reports: []string{"a", "b"}},
+		{name: "one banned", reports: []string{"a", "b"}, bans: map[string]opentivec.Ban{"a": {Host: site}}, want: "a"},
+		{name: "latest of several banned", reports: []string{"a", "b", "c"}, bans: map[string]opentivec.Ban{"a": {Host: site}, "b": {Host: site}}, want: "b"},
+		{name: "later report of the first device", reports: []string{"a", "b", "a", "c"}, bans: map[string]opentivec.Ban{"a": {Host: site}, "b": {Host: site}}, want: "a"},
+		{name: "expired ban", reports: []string{"a", "b"}, late: "a"},
+		{name: "account device", reports: []string{"a", "b"}, bans: map[string]opentivec.Ban{"a": {Host: site}}, account: []string{"dig-b"}},
+		{name: "banned account device", reports: []string{"a", "b"}, bans: map[string]opentivec.Ban{"a": {Host: site}}, account: []string{"dig-a"}},
+		{name: "other network", reports: []string{"a", "b"}, bans: map[string]opentivec.Ban{"a": {Host: site}}, network: "198.51.100.0/24"},
+		{name: "tenant ban", tenant: "t1", reports: []string{"a", "b"}, bans: map[string]opentivec.Ban{"a": {Host: site, Tenant: "t1", TenantScope: true}}, want: "a"},
+		{name: "site ban for tenant", tenant: "t1", reports: []string{"a", "b"}, bans: map[string]opentivec.Ban{"a": {Host: site, Tenant: "t1"}}, want: "a"},
+		{name: "ban on another site", tenant: "t1", reports: []string{"a", "b"}, bans: map[string]opentivec.Ban{"a": {Host: site, Tenant: "t1"}, "b": {Host: "other.example", Tenant: "t1"}}, want: "a"},
+	} {
+		for _, tagged := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cluster_tags=%t", tc.name, tagged), func(t *testing.T) {
+				ctx := context.Background()
+				s, mr := newTestStore(t, redis.WithClusterHashTags(tagged))
+				mr.SetTime(now)
+				owner := opentivec.Owner(site, tc.tenant)
+				at := now
+				for _, dev := range tc.reports {
+					if _, err := s.StoreFingerprint(ctx, owner, "dig-"+dev, "id-"+dev, "tok-"+dev, feats, network, nil, at); err != nil {
+						t.Fatal(err)
+					}
+					at = at.Add(time.Minute)
+				}
+				ban := func(dev string, b opentivec.Ban, ttl time.Duration) {
+					t.Helper()
+					id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dig-" + dev, TTLMs: ttl.Milliseconds()}
+					if _, err := s.PutBan(ctx, b, []opentivec.Identifier{id}, at); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for dev, b := range tc.bans {
+					ban(dev, b, time.Hour)
+				}
+				if tc.late != "" {
+					ban(tc.late, opentivec.Ban{Host: site}, time.Minute)
+				}
+				at = at.Add(2 * time.Minute)
+				mr.FastForward(at.Sub(now))
+				on := cmp.Or(tc.network, network)
+
+				match, err := s.RecoverBannedFingerprint(ctx, site, tc.tenant, feats, on, tc.account, nil, at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := opentivec.RecoverMatch{}
+				if tc.want != "" {
+					want = opentivec.RecoverMatch{ID: "id-" + tc.want, Device: "dig-" + tc.want, Candidate: feats}
+				}
+				if !reflect.DeepEqual(match, want) {
+					t.Fatalf("RecoverBannedFingerprint = %+v, want %+v", match, want)
+				}
+				// RecoverFingerprint still requires a unique match.
+				match, err = s.RecoverFingerprint(ctx, owner, feats, on, tc.account, nil, at)
+				if err != nil || (len(tc.reports) > 1 && match.ID != "") {
+					t.Fatalf("RecoverFingerprint = %+v, %v, want no match", match, err)
+				}
+			})
+		}
 	}
 }
