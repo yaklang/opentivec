@@ -3,6 +3,7 @@ package train
 import (
 	"cmp"
 	"slices"
+	"time"
 
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/infer"
@@ -85,597 +86,183 @@ func sufficientPositives(ds *Dataset, minPositives int) bool {
 	return total+1e-9 >= float64(minPositives)
 }
 
-type rawHardNegTriple struct {
-	old  string
-	cand string
-	curr string
-}
-
-type hardNegTriple struct {
-	old  int
-	cand int
-	curr int
-}
-
-// HardNegativeDevices counts independent hard-negative evidence by finding mutually
-// disjoint hard-negative records across recovered device, candidate fingerprint, and
-// current fingerprint within each owner. Repeated recoveries of one device or
-// fingerprint cannot inflate the count, and adding overlapping records does not
-// reduce already independent evidence.
+// HardNegativeDevices counts independent hard-negative evidence: the size of a set of
+// original records in which no recovered device, candidate fingerprint, or current
+// fingerprint of an owner appears twice. Repeating any one of them cannot inflate the
+// count, and the count is always backed by records that exist in the dataset.
+//
+// Records are considered in time order and the set only ever grows, so evidence observed
+// later never lowers the count. Finding the largest such set is NP-hard; the search per
+// record is bounded, so on large, heavily overlapping data the count may be conservative.
 func (ds *Dataset) HardNegativeDevices() int {
 	if ds == nil {
 		return 0
 	}
-
-	seen := make(map[rawHardNegTriple]struct{})
-	var raw []rawHardNegTriple
+	type record struct {
+		at   time.Time
+		keys [3]string
+	}
+	var records []record
 	for _, s := range ds.Samples {
 		if s.Kind != PairHardNegative {
 			continue
 		}
-		candFP := featuresFingerprint(s.A)
-		if candFP == "" {
-			candFP = "dev:" + s.DeviceDigest
+		// A sample without features is only identified by its device.
+		r := record{at: s.Time}
+		for i, id := range [3]string{s.DeviceDigest, featuresFingerprint(s.A), featuresFingerprint(s.B)} {
+			if id == "" {
+				id = "device:" + s.DeviceDigest
+			}
+			r.keys[i] = string(rune('0'+i)) + s.Owner + "\x00" + id
 		}
-		currFP := featuresFingerprint(s.B)
-		if currFP == "" {
-			currFP = "dev:" + s.DeviceDigest
-		}
-		rt := rawHardNegTriple{
-			old:  s.Owner + "\x00" + s.DeviceDigest,
-			cand: s.Owner + "\x00" + candFP,
-			curr: s.Owner + "\x00" + currFP,
-		}
-		if _, dup := seen[rt]; dup {
-			continue
-		}
-		seen[rt] = struct{}{}
-		raw = append(raw, rt)
+		records = append(records, r)
 	}
-	if len(raw) == 0 {
-		return 0
-	}
-	if len(raw) == 1 {
-		return 1
-	}
-
-	// Sort raw triples so ID assignment and component processing are independent of sample order.
-	slices.SortFunc(raw, func(a, b rawHardNegTriple) int {
-		if c := cmp.Compare(a.old, b.old); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.cand, b.cand); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.curr, b.curr)
+	slices.SortFunc(records, func(a, b record) int {
+		return cmp.Or(a.at.Compare(b.at), slices.Compare(a.keys[:], b.keys[:]))
 	})
 
-	oldIDs := make(map[string]int, len(raw))
-	candIDs := make(map[string]int, len(raw))
-	currIDs := make(map[string]int, len(raw))
-	intern := func(m map[string]int, key string) int {
-		if id, ok := m[key]; ok {
-			return id
+	set := disjointSet{ids: make(map[string]int)}
+	seen := make(map[[3]string]struct{}, len(records))
+	for _, r := range records {
+		if _, dup := seen[r.keys]; dup {
+			continue
 		}
-		id := len(m)
-		m[key] = id
-		return id
+		seen[r.keys] = struct{}{}
+		set.add(r.keys)
 	}
-
-	triples := make([]hardNegTriple, len(raw))
-	for i, rt := range raw {
-		triples[i] = hardNegTriple{
-			old:  intern(oldIDs, rt.old),
-			cand: intern(candIDs, rt.cand),
-			curr: intern(currIDs, rt.curr),
-		}
-	}
-	return splitAndCountHardNegatives(triples, len(oldIDs), len(candIDs), len(currIDs))
+	return set.size
 }
 
-func splitAndCountHardNegatives(triples []hardNegTriple, nOld, nCand, nCurr int) int {
-	if len(triples) == 0 {
-		return 0
-	}
-	if len(triples) == 1 {
-		return 1
-	}
+// maxDisjointSearchSteps bounds the records examined while making room for one new record.
+const maxDisjointSearchSteps = 1 << 12
 
-	parent := make([]int, nOld+nCand+nCurr)
-	for i := range parent {
-		parent[i] = i
-	}
-	find := func(x int) int {
-		for parent[x] != x {
-			parent[x] = parent[parent[x]]
-			x = parent[x]
-		}
-		return x
-	}
-	union := func(a, b int) {
-		ra, rb := find(a), find(b)
-		if ra != rb {
-			parent[ra] = rb
-		}
-	}
-	for _, t := range triples {
-		o := t.old
-		c := nOld + t.cand
-		u := nOld + nCand + t.curr
-		union(o, c)
-		union(o, u)
-	}
+// disjointSet incrementally selects records that share no key.
+type disjointSet struct {
+	ids     map[string]int
+	records [][3]int // key ids of every record added so far
+	byKey   [][]int  // key id -> records using it
+	holder  []int    // key id -> selected record using it, or -1
+	size    int
 
-	comps := make(map[int][]hardNegTriple)
-	var roots []int
-	for _, t := range triples {
-		root := find(t.old)
-		if _, exists := comps[root]; !exists {
-			roots = append(roots, root)
-		}
-		comps[root] = append(comps[root], t)
-	}
-
-	total := 0
-	for _, root := range roots {
-		total += countComponentHardNegatives(comps[root])
-	}
-	return total
+	// State of the exchange being searched.
+	added   []bool // records selected by the exchange
+	skipped []bool // records already ruled out on the current branch
+	evicted []int  // previously selected records displaced by the exchange
+	limit   int    // maximum len(evicted)
+	limited bool   // whether limit cut off a branch
+	steps   int
 }
 
-func countComponentHardNegatives(comp []hardNegTriple) int {
-	if len(comp) == 0 {
-		return 0
-	}
-	if len(comp) == 1 {
-		return 1
-	}
-	oldMap := make(map[int]int)
-	candMap := make(map[int]int)
-	currMap := make(map[int]int)
-	remap := func(m map[int]int, id int) int {
-		if v, ok := m[id]; ok {
-			return v
+// add offers a record, selecting it when that enlarges the set, possibly by exchanging
+// n selected records for n+1 others. Smaller exchanges are tried first.
+func (d *disjointSet) add(keys [3]string) {
+	var rec [3]int
+	r := len(d.records)
+	for i, key := range keys {
+		id, ok := d.ids[key]
+		if !ok {
+			id = len(d.ids)
+			d.ids[key] = id
+			d.byKey = append(d.byKey, nil)
+			d.holder = append(d.holder, -1)
 		}
-		v := len(m)
-		m[id] = v
-		return v
+		rec[i] = id
+		d.byKey[id] = append(d.byKey[id], r)
 	}
-	local := make([]hardNegTriple, len(comp))
-	for i, t := range comp {
-		local[i] = hardNegTriple{
-			old:  remap(oldMap, t.old),
-			cand: remap(candMap, t.cand),
-			curr: remap(currMap, t.curr),
-		}
-	}
-	nOld, nCand, nCurr := len(oldMap), len(candMap), len(currMap)
-	if nOld == 1 || nCand == 1 || nCurr == 1 {
-		return 1
-	}
+	d.records = append(d.records, rec)
+	d.added = append(d.added, false)
+	d.skipped = append(d.skipped, false)
 
-	byOld := make([][]int, nOld)
-	byCand := make([][]int, nCand)
-	byCurr := make([][]int, nCurr)
-	degOld := make([]int, nOld)
-	degCand := make([]int, nCand)
-	degCurr := make([]int, nCurr)
-	alive := make([]bool, len(local))
-	for i, t := range local {
-		byOld[t.old] = append(byOld[t.old], i)
-		byCand[t.cand] = append(byCand[t.cand], i)
-		byCurr[t.curr] = append(byCurr[t.curr], i)
-		degOld[t.old]++
-		degCand[t.cand]++
-		degCurr[t.curr]++
-		alive[i] = true
-	}
-
-	removeTriple := func(i int) {
-		if !alive[i] {
+	d.steps = maxDisjointSearchSteps
+	for d.limit = 0; d.steps > 0; d.limit++ {
+		d.limited = false
+		if d.exchange(r, 1) {
+			d.size++
+			clear(d.added)
+			d.evicted = d.evicted[:0]
 			return
 		}
-		alive[i] = false
-		t := local[i]
-		degOld[t.old]--
-		degCand[t.cand]--
-		degCurr[t.curr]--
-	}
-
-	// Lossless kernelization:
-	// 1. A triple with at least two degree-1 coordinates conflicts only on its third coordinate,
-	//    so selecting it is always part of an optimal 3D matching.
-	// 2. If a triple has one degree-1 coordinate and another triple shares its other two
-	//    coordinates, the first triple's conflict set is a subset of the second's, so the
-	//    second triple can be discarded without changing the maximum matching size.
-	forced := 0
-	for {
-		changed := false
-		for i, t := range local {
-			if !alive[i] {
-				continue
-			}
-			d1 := 0
-			if degOld[t.old] == 1 {
-				d1++
-			}
-			if degCand[t.cand] == 1 {
-				d1++
-			}
-			if degCurr[t.curr] == 1 {
-				d1++
-			}
-			if d1 >= 2 {
-				forced++
-				changed = true
-				for _, j := range byOld[t.old] {
-					removeTriple(j)
-				}
-				for _, j := range byCand[t.cand] {
-					removeTriple(j)
-				}
-				for _, j := range byCurr[t.curr] {
-					removeTriple(j)
-				}
-			}
-		}
-		if changed {
-			continue
-		}
-		for i, t := range local {
-			if !alive[i] {
-				continue
-			}
-			switch {
-			case degOld[t.old] == 1:
-				list := byCand[t.cand]
-				if len(byCurr[t.curr]) < len(list) {
-					list = byCurr[t.curr]
-				}
-				for _, j := range list {
-					if j != i && alive[j] && local[j].cand == t.cand && local[j].curr == t.curr {
-						removeTriple(j)
-						changed = true
-					}
-				}
-			case degCand[t.cand] == 1:
-				list := byOld[t.old]
-				if len(byCurr[t.curr]) < len(list) {
-					list = byCurr[t.curr]
-				}
-				for _, j := range list {
-					if j != i && alive[j] && local[j].old == t.old && local[j].curr == t.curr {
-						removeTriple(j)
-						changed = true
-					}
-				}
-			case degCurr[t.curr] == 1:
-				list := byOld[t.old]
-				if len(byCand[t.cand]) < len(list) {
-					list = byCand[t.cand]
-				}
-				for _, j := range list {
-					if j != i && alive[j] && local[j].old == t.old && local[j].cand == t.cand {
-						removeTriple(j)
-						changed = true
-					}
-				}
-			}
-		}
-		if !changed {
-			break
-		}
-	}
-
-	var rem []hardNegTriple
-	for i, t := range local {
-		if alive[i] {
-			rem = append(rem, t)
-		}
-	}
-	if len(rem) == 0 {
-		return forced
-	}
-	if len(rem) < len(local) {
-		return forced + splitAndCountHardNegatives(rem, nOld, nCand, nCurr)
-	}
-	return forced + solveReducedHardNegComponent(local, nOld, nCand, nCurr, degOld, degCand, degCurr)
-}
-
-func solveReducedHardNegComponent(local []hardNegTriple, nOld, nCand, nCurr int, degOld, degCand, degCurr []int) int {
-	// Layered unit-capacity max flows across all three middle layers provide a tight
-	// upper bound on the true 3-dimensional matching size of original triples.
-	ub := layeredUnitMaxFlow(nOld, nCand, nCurr, local, func(t hardNegTriple) (int, int, int) {
-		return t.old, t.cand, t.curr
-	})
-	if ub > 1 {
-		if f := layeredUnitMaxFlow(nCand, nOld, nCurr, local, func(t hardNegTriple) (int, int, int) {
-			return t.cand, t.old, t.curr
-		}); f < ub {
-			ub = f
-		}
-	}
-	if ub > 1 {
-		if f := layeredUnitMaxFlow(nOld, nCurr, nCand, local, func(t hardNegTriple) (int, int, int) {
-			return t.old, t.curr, t.cand
-		}); f < ub {
-			ub = f
-		}
-	}
-	if ub <= 1 {
-		return ub
-	}
-
-	// Build a deterministic initial valid matching (lower bound) using least-constraining triples first.
-	order := make([]int, len(local))
-	for i := range order {
-		order[i] = i
-	}
-	slices.SortFunc(order, func(i, j int) int {
-		ti, tj := local[i], local[j]
-		si := degOld[ti.old] + degCand[ti.cand] + degCurr[ti.curr]
-		sj := degOld[tj.old] + degCand[tj.cand] + degCurr[tj.curr]
-		if c := cmp.Compare(si, sj); c != 0 {
-			return c
-		}
-		return cmp.Compare(i, j)
-	})
-	usedOld := make([]bool, nOld)
-	usedCand := make([]bool, nCand)
-	usedCurr := make([]bool, nCurr)
-	best := 0
-	for _, idx := range order {
-		t := local[idx]
-		if usedOld[t.old] || usedCand[t.cand] || usedCurr[t.curr] {
-			continue
-		}
-		usedOld[t.old] = true
-		usedCand[t.cand] = true
-		usedCurr[t.curr] = true
-		best++
-	}
-	if best >= ub {
-		return best
-	}
-
-	// Branch over the smallest dimension to find a verified maximum set of disjoint original triples.
-	var nA, nB, nC int
-	var degB, degC []int
-	var project func(hardNegTriple) (int, int, int)
-	switch {
-	case nOld <= nCand && nOld <= nCurr:
-		nA, nB, nC = nOld, nCand, nCurr
-		degB, degC = degCand, degCurr
-		project = func(t hardNegTriple) (int, int, int) { return t.old, t.cand, t.curr }
-	case nCand <= nOld && nCand <= nCurr:
-		nA, nB, nC = nCand, nOld, nCurr
-		degB, degC = degOld, degCurr
-		project = func(t hardNegTriple) (int, int, int) { return t.cand, t.old, t.curr }
-	default:
-		nA, nB, nC = nCurr, nOld, nCand
-		degB, degC = degOld, degCand
-		project = func(t hardNegTriple) (int, int, int) { return t.curr, t.old, t.cand }
-	}
-
-	type pairBC struct{ b, c int }
-	adjA := make([][]pairBC, nA)
-	for _, t := range local {
-		a, b, c := project(t)
-		adjA[a] = append(adjA[a], pairBC{b: b, c: c})
-	}
-	for a := range nA {
-		slices.SortFunc(adjA[a], func(x, y pairBC) int {
-			if c := cmp.Compare(degB[x.b]+degC[x.c], degB[y.b]+degC[y.c]); c != 0 {
-				return c
-			}
-			if c := cmp.Compare(x.b, y.b); c != 0 {
-				return c
-			}
-			return cmp.Compare(x.c, y.c)
-		})
-	}
-
-	const maxHardNegBranchSteps = 200_000
-	steps := 0
-	usedA := make([]bool, nA)
-	usedB := make([]bool, nB)
-	usedC := make([]bool, nC)
-	seenB := make([]int, nB)
-	seenC := make([]int, nC)
-	remDegB := make([]int, nB)
-	remDegC := make([]int, nC)
-	availCount := make([]int, nA)
-	onlyB := make([]int, nA)
-	onlyC := make([]int, nA)
-	gen := 0
-
-	var dfs func(cur int)
-	dfs = func(cur int) {
-		if cur > best {
-			best = cur
-		}
-		if best >= ub || steps >= maxHardNegBranchSteps {
+		if !d.limited {
 			return
 		}
-		steps++
+	}
+}
 
-		gen++
-		remA, remB, remC := 0, 0, 0
-		bestA, minDeg := -1, len(local)+1
-		for a := range nA {
-			if usedA[a] {
-				availCount[a] = 0
+// exchange selects r as the n-th added record, displacing conflicting ones, and continues
+// until more records were added than evicted. It restores the set when it fails.
+func (d *disjointSet) exchange(r, n int) bool {
+	base := len(d.evicted)
+	for _, k := range d.records[r] {
+		if m := d.holder[k]; m >= 0 {
+			d.hold(m, -1)
+			d.evicted = append(d.evicted, m)
+		}
+	}
+	d.hold(r, r)
+	d.added[r] = true
+	if n > len(d.evicted) {
+		return true
+	}
+	if len(d.evicted) > d.limit {
+		d.limited = true
+	} else if d.refill(n) {
+		return true
+	}
+	d.added[r] = false
+	d.hold(r, -1)
+	for _, m := range d.evicted[base:] {
+		d.hold(m, m)
+	}
+	d.evicted = d.evicted[:base]
+	return false
+}
+
+// refill tries every record that could reuse a key freed by the evicted ones.
+func (d *disjointSet) refill(n int) bool {
+	var tried []int
+	defer func() {
+		for _, r := range tried {
+			d.skipped[r] = false
+		}
+	}()
+	for _, m := range d.evicted {
+		for _, k := range d.records[m] {
+			if d.holder[k] >= 0 {
 				continue
 			}
-			avail := 0
-			for _, e := range adjA[a] {
-				if usedB[e.b] || usedC[e.c] {
+			for _, r := range d.byKey[k] {
+				if d.steps <= 0 {
+					return false
+				}
+				d.steps--
+				if d.skipped[r] || d.blocked(r) {
 					continue
 				}
-				if avail == 0 {
-					onlyB[a] = e.b
-					onlyC[a] = e.c
+				if d.exchange(r, n+1) {
+					return true
 				}
-				avail++
-				if seenB[e.b] != gen {
-					seenB[e.b] = gen
-					remDegB[e.b] = 1
-					remB++
-				} else {
-					remDegB[e.b]++
-				}
-				if seenC[e.c] != gen {
-					seenC[e.c] = gen
-					remDegC[e.c] = 1
-					remC++
-				} else {
-					remDegC[e.c]++
-				}
-			}
-			availCount[a] = avail
-			if avail > 0 {
-				remA++
-				if avail < minDeg {
-					minDeg = avail
-					bestA = a
-				}
+				d.skipped[r] = true
+				tried = append(tried, r)
 			}
 		}
-		if remA == 0 || cur+min(remA, remB, remC) <= best {
-			return
-		}
-
-		mustTake := false
-		if minDeg == 1 {
-			for a := range nA {
-				if availCount[a] == 1 && (remDegB[onlyB[a]] == 1 || remDegC[onlyC[a]] == 1) {
-					bestA = a
-					mustTake = true
-					break
-				}
-			}
-		}
-
-		usedA[bestA] = true
-		for _, e := range adjA[bestA] {
-			if usedB[e.b] || usedC[e.c] {
-				continue
-			}
-			usedB[e.b] = true
-			usedC[e.c] = true
-			dfs(cur + 1)
-			usedB[e.b] = false
-			usedC[e.c] = false
-			if best >= ub || steps >= maxHardNegBranchSteps {
-				break
-			}
-		}
-		if !mustTake && best < ub && steps < maxHardNegBranchSteps && cur+min(remA-1, remB, remC) > best {
-			dfs(cur)
-		}
-		usedA[bestA] = false
 	}
-
-	dfs(0)
-	return best
+	return false
 }
 
-type flowEdge struct {
-	to  int
-	rev int
-	cap int
+// blocked reports whether r shares a key with a record added by the current exchange.
+func (d *disjointSet) blocked(r int) bool {
+	for _, k := range d.records[r] {
+		if m := d.holder[k]; m >= 0 && d.added[m] {
+			return true
+		}
+	}
+	return false
 }
 
-// layeredUnitMaxFlow computes maximum vertex-disjoint A -> B -> C paths in a
-// unit-capacity network (src -> A -> B_in -> B_out -> C -> snk) using Dinic's algorithm.
-func layeredUnitMaxFlow(nA, nB, nC int, triples []hardNegTriple, project func(hardNegTriple) (int, int, int)) int {
-	src := 0
-	aOff := 1
-	bInOff := aOff + nA
-	bOutOff := bInOff + nB
-	cOff := bOutOff + nB
-	snk := cOff + nC
-	nNodes := snk + 1
-
-	adj := make([][]flowEdge, nNodes)
-	addEdge := func(u, v int) {
-		adj[u] = append(adj[u], flowEdge{to: v, rev: len(adj[v]), cap: 1})
-		adj[v] = append(adj[v], flowEdge{to: u, rev: len(adj[u]) - 1, cap: 0})
+func (d *disjointSet) hold(r, by int) {
+	for _, k := range d.records[r] {
+		d.holder[k] = by
 	}
-	for a := range nA {
-		addEdge(src, aOff+a)
-	}
-	for b := range nB {
-		addEdge(bInOff+b, bOutOff+b)
-	}
-	for c := range nC {
-		addEdge(cOff+c, snk)
-	}
-
-	type edgePair struct{ u, v int }
-	seenAB := make(map[edgePair]struct{}, len(triples))
-	seenBC := make(map[edgePair]struct{}, len(triples))
-	for _, t := range triples {
-		a, b, c := project(t)
-		ab := edgePair{a, b}
-		if _, ok := seenAB[ab]; !ok {
-			seenAB[ab] = struct{}{}
-			addEdge(aOff+a, bInOff+b)
-		}
-		bc := edgePair{b, c}
-		if _, ok := seenBC[bc]; !ok {
-			seenBC[bc] = struct{}{}
-			addEdge(bOutOff+b, cOff+c)
-		}
-	}
-
-	level := make([]int, nNodes)
-	queue := make([]int, 0, nNodes)
-	bfs := func() bool {
-		for i := range level {
-			level[i] = -1
-		}
-		level[src] = 0
-		queue = append(queue[:0], src)
-		for head := 0; head < len(queue); head++ {
-			u := queue[head]
-			for _, e := range adj[u] {
-				if e.cap > 0 && level[e.to] < 0 {
-					level[e.to] = level[u] + 1
-					queue = append(queue, e.to)
-				}
-			}
-		}
-		return level[snk] >= 0
-	}
-
-	iter := make([]int, nNodes)
-	var dfs func(int) int
-	dfs = func(u int) int {
-		if u == snk {
-			return 1
-		}
-		for ; iter[u] < len(adj[u]); iter[u]++ {
-			e := &adj[u][iter[u]]
-			if e.cap > 0 && level[e.to] == level[u]+1 {
-				if dfs(e.to) > 0 {
-					e.cap--
-					adj[e.to][e.rev].cap++
-					return 1
-				}
-			}
-		}
-		return 0
-	}
-
-	flow := 0
-	for bfs() {
-		clear(iter)
-		for dfs(src) > 0 {
-			flow++
-		}
-	}
-	return flow
 }
 
 // EvaluateMatcherGate compares a learned candidate matcher against the calibrated profile-threshold

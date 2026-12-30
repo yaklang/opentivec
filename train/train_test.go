@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand"
 	"slices"
 	"strings"
 	"testing"
@@ -1252,6 +1253,50 @@ func TestRepeatedFingerprintHardNegativesAcrossDevicesAreBounded(t *testing.T) {
 			gotExt := buildDS(ext).HardNegativeDevices()
 			if gotExt != wantExt || gotExt < got {
 				t.Fatalf("trial %d extended: got=%d want=%d prev=%d", trial, gotExt, wantExt, got)
+			}
+		}
+	})
+
+	t.Run("later overlapping records never reduce a large independent set", func(t *testing.T) {
+		const n = 60
+		fps := make([]fingerprint.Features, n)
+		currs := make([]fingerprint.Features, n)
+		for i := range n {
+			fps[i] = makeTestFP(fmt.Sprintf("large-fp-%d", i), nil)
+			currs[i] = makeTestFP(fmt.Sprintf("large-fp-%d", i), map[string]string{"pf": "p", "tz": "t", "vo": "v"})
+		}
+		for seed := range int64(2) {
+			rng := rand.New(rand.NewSource(seed))
+			ds := &train.Dataset{}
+			add := func(o, c, u int) {
+				ds.Samples = append(ds.Samples, train.PairSample{
+					Owner: "example.com", DeviceDigest: fmt.Sprintf("old-%03d", o), Kind: train.PairHardNegative,
+					Weight: 1, A: fps[c], B: currs[u], Time: ts.Add(time.Duration(len(ds.Samples)) * time.Second),
+				})
+			}
+			for i := range n {
+				add(i, i, i)
+			}
+			for i := range 200 {
+				add(rng.Intn(n), rng.Intn(n), rng.Intn(n))
+				if i%10 != 9 {
+					continue
+				}
+				if got := ds.HardNegativeDevices(); got != n {
+					t.Fatalf("seed %d, %d records: HardNegativeDevices() = %d, want %d", seed, len(ds.Samples), got, n)
+				}
+			}
+
+			// Without a complete set to start from, the count still never drops as records arrive.
+			ds.Samples = ds.Samples[n:]
+			all, prev := ds.Samples, 0
+			for i := 0; i < len(all); i += 5 {
+				ds.Samples = all[:i+1]
+				got := ds.HardNegativeDevices()
+				if got < prev {
+					t.Fatalf("seed %d, %d records: HardNegativeDevices() dropped from %d to %d", seed, i+1, prev, got)
+				}
+				prev = got
 			}
 		}
 	})
