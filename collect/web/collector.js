@@ -735,6 +735,21 @@
       }
     }
 
+    function writeTime() {
+      try {
+        if (
+          typeof performance !== "undefined" &&
+          performance &&
+          typeof performance.timeOrigin === "number" &&
+          typeof performance.now === "function"
+        ) {
+          const t = performance.timeOrigin + performance.now();
+          if (Number.isFinite(t)) return t;
+        }
+      } catch (_) {}
+      return Date.now();
+    }
+
     function idb(mode, work) {
       return new Promise((resolve) => {
         let settled = false;
@@ -834,7 +849,7 @@
           const prev = last.result;
           if (prev && typeof prev === "object") {
             if (prev.w === write.w && prev.s > write.s) return;
-            if (prev.w !== write.w && typeof prev.t === "number" && prev.t >= write.t && prev.t <= Date.now()) {
+            if (prev.w !== write.w && typeof prev.t === "number" && prev.t > write.t && prev.t <= writeTime()) {
               return;
             }
           }
@@ -846,7 +861,7 @@
 
     async function writeCopy(token) {
       const state = writeState();
-      const write = { t: Date.now(), w: state.id, s: ++state.seq };
+      const write = { t: writeTime(), w: state.id, s: ++state.seq };
       try {
         // Overlapping runs, in this tab or another, update both copies one at a time.
         const wait = new AbortController();

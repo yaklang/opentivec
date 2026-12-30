@@ -625,34 +625,74 @@ for (const tokens of [["first_token", "second_token"], ["first_token", ""], ["",
   });
 }
 
-for (const tokens of [["first_token", "second_token"], ["first_token", ""], ["", "second_token"]]) {
-  test(`collector.js keeps the newer IndexedDB copy across tabs without Web Locks when localStorage is not writable: ${JSON.stringify(tokens)}`, async () => {
-    const localMap = new Map([["_otv_k", "old_token"]]);
-    const idbStores = new Map();
-    const env1 = createMockEnv({ localMap, idbStores, omitLocks: true });
-    const env2 = createMockEnv({ localMap, idbStores, omitLocks: true });
-    failLocalWrites(env1);
-    failLocalWrites(env2);
-    const wrapOpen = (env, delay) => {
-      const { indexedDB } = env.sandbox;
-      env.sandbox.indexedDB = {
-        open(...args) {
-          const proxy = {};
-          setTimeout(() => {
-            const req = indexedDB.open(...args);
-            proxy.result = req.result;
-            req.onupgradeneeded = () => proxy.onupgradeneeded();
-            req.onsuccess = () => proxy.onsuccess();
-          }, delay);
-          return proxy;
-        },
-      };
+async function runCrossTabOverlapping(tokens, delays, opts = {}) {
+  const localMap = new Map([["_otv_k", "old_token"]]);
+  const idbStores = new Map();
+  const env1 = createMockEnv({ localMap, idbStores, omitLocks: true });
+  const env2 = createMockEnv({ localMap, idbStores, omitLocks: true });
+  failLocalWrites(env1);
+  failLocalWrites(env2);
+  if (opts.fixedDateMs !== undefined) {
+    const fixedMs = opts.fixedDateMs;
+    class FixedDate extends Date {
+      static now() {
+        return fixedMs;
+      }
+    }
+    env1.sandbox.Date = FixedDate;
+    env2.sandbox.Date = FixedDate;
+  }
+  if (opts.fixedPerformance !== undefined) {
+    env1.sandbox.performance = opts.fixedPerformance;
+    env2.sandbox.performance = opts.fixedPerformance;
+  }
+  const wrapOpen = (env, delay) => {
+    const { indexedDB } = env.sandbox;
+    env.sandbox.indexedDB = {
+      open(...args) {
+        const proxy = {};
+        setTimeout(() => {
+          const req = indexedDB.open(...args);
+          proxy.result = req.result;
+          req.onupgradeneeded = () => proxy.onupgradeneeded();
+          req.onsuccess = () => proxy.onsuccess();
+        }, delay);
+        return proxy;
+      },
     };
-    env1.sandbox.fetch = async () => ({ ok: true, json: async () => ({ d: tokens[0] }) });
-    env2.sandbox.fetch = async () => ({ ok: true, json: async () => ({ d: tokens[1] }) });
-    wrapOpen(env1, 30);
-    wrapOpen(env2, 0);
-    await Promise.all([runInEnv(source, env1), runInEnv(source, env2)]);
+  };
+  env1.sandbox.fetch = async () => ({ ok: true, json: async () => ({ d: tokens[0] }) });
+  env2.sandbox.fetch = async () => ({ ok: true, json: async () => ({ d: tokens[1] }) });
+  wrapOpen(env1, delays[0]);
+  wrapOpen(env2, delays[1]);
+  await Promise.all([runInEnv(source, env1), runInEnv(source, env2)]);
+  return { localMap, idbStores };
+}
+
+for (const delays of [[30, 0], [0, 15]]) {
+  for (const tokens of [["first_token", "second_token"], ["first_token", ""], ["", "second_token"]]) {
+    test(`collector.js keeps the newer IndexedDB copy across tabs without Web Locks when localStorage is not writable (${delays.join("/")}ms): ${JSON.stringify(tokens)}`, async () => {
+      const { localMap, idbStores } = await runCrossTabOverlapping(tokens, delays);
+      assert.equal(localMap.has("_otv_k"), false);
+      assert.equal(idbStores.get("k").get("d") || "", tokens[1]);
+    });
+
+    test(`collector.js keeps the newer IndexedDB copy across tabs in the same Date.now millisecond (${delays.join("/")}ms): ${JSON.stringify(tokens)}`, async () => {
+      const fixedDateMs = Date.now();
+      const { localMap, idbStores } = await runCrossTabOverlapping(tokens, delays, { fixedDateMs });
+      assert.equal(localMap.has("_otv_k"), false);
+      assert.equal(idbStores.get("k").get("d") || "", tokens[1]);
+    });
+  }
+}
+
+for (const tokens of [["first_token", "second_token"], ["first_token", ""], ["", "second_token"]]) {
+  test(`collector.js keeps the newer IndexedDB copy across tabs on normal completion when clocks are coarsened equally: ${JSON.stringify(tokens)}`, async () => {
+    const fixedDateMs = Date.now();
+    const { localMap, idbStores } = await runCrossTabOverlapping(tokens, [0, 15], {
+      fixedDateMs,
+      fixedPerformance: { timeOrigin: fixedDateMs, now: () => 5 },
+    });
     assert.equal(localMap.has("_otv_k"), false);
     assert.equal(idbStores.get("k").get("d") || "", tokens[1]);
   });
