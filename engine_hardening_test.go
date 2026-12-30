@@ -209,6 +209,73 @@ func TestTwinSplitKeepsCredentialWhenInheritBanFails(t *testing.T) {
 	}
 }
 
+func TestTwinSplitFailureVetoesTrustAndSkipsObservations(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	baseStore := memory.New()
+	eng := newHardeningEngine(t, inheritFailStore{baseStore}, &now, nil)
+
+	reqA := hardeningRequest("alice", nil)
+	featsA := reportFeatures(t, eng, reqA, "machineA", nil)
+	recA := httptest.NewRecorder()
+	if _, _, source, _, err := eng.ProcessFingerReport(recA, reqA, "", featsA); err != nil || source != opentivec.SourceFresh {
+		t.Fatalf("A: source=%q err=%v", source, err)
+	}
+	cookieA := deviceCookie(recA)
+	if _, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("alice", cookieA)); err != nil {
+		t.Fatal(err)
+	}
+
+	now = now.Add(10 * time.Minute)
+	reqB := hardeningRequest("alice", nil)
+	featsB := reportFeatures(t, eng, reqB, "machineA", map[string]string{"sc": "11112222"})
+	recB := httptest.NewRecorder()
+	if _, _, source, _, err := eng.ProcessFingerReport(recB, reqB, "", featsB); err != nil || source != opentivec.SourceRecover {
+		t.Fatalf("B: source=%q err=%v", source, err)
+	}
+	cookieB := deviceCookie(recB)
+
+	// The original returns, marking B as a twin copy.
+	now = now.Add(time.Minute)
+	if _, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("alice", cookieA)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance past MinDeviceAge so a non-vetoed verified request would earn high trust.
+	now = now.Add(7 * time.Hour)
+	req := hardeningRequest("bob", cookieB)
+	rec := httptest.NewRecorder()
+	dec, err := eng.Evaluate(rec, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dec.Allowed || dec.TwinSplit || deviceCookie(rec) != nil {
+		t.Fatalf("unexpected split state: allowed=%v twinSplit=%v cookie=%v", dec.Allowed, dec.TwinSplit, deviceCookie(rec) != nil)
+	}
+	if dec.Trust.Level != opentivec.TrustNone || dec.Trust.Score != 0 || dec.Trust.VetoReason != "twin_split" {
+		t.Fatalf("trust = %+v, want none/twin_split veto", dec.Trust)
+	}
+	if got := opentivec.ResolveAction(opentivec.EvidenceAmbiguous, dec.Trust); got != opentivec.ActionBlock {
+		t.Fatalf("ResolveAction(ambiguous) = %q, want %q", got, opentivec.ActionBlock)
+	}
+	egressOut := eng.EvaluateEgress(t.Context(), req, dec, opentivec.RiskSnapshot{}, "", opentivec.DefaultEgressIsolationPolicy())
+	if egressOut.Action != opentivec.ActionChallenge || egressOut.Protected {
+		t.Fatalf("EvaluateEgress = %+v, want un-protected challenge", egressOut)
+	}
+
+	// Failed twin split must not record observations linking the twin request's subject.
+	bobID := opentivec.Identifier{
+		Kind:   opentivec.KindSubject,
+		Digest: opentivec.IdentityDigest("hardening-secret", opentivec.KindSubject, "bob"),
+	}
+	linked, err := baseStore.Linked(t.Context(), opentivec.Owner(hardeningHost, ""), []opentivec.Identifier{bobID}, opentivec.DefaultSpreadPolicy().Edges, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 0 {
+		t.Fatalf("observations were recorded for a known twin after split failure: linked=%+v", linked)
+	}
+}
+
 func TestBannedSubjectHistoryVetoesTrust(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	eng := newHardeningEngine(t, memory.New(), &now, nil)
