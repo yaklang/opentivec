@@ -1,10 +1,13 @@
 package opentivec
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/yaklang/opentivec/fingerprint"
 )
 
 func TestAssessTrustFailClosedNoStrongIdentity(t *testing.T) {
@@ -165,4 +168,90 @@ func TestEngineEvaluateFailClosedTrust(t *testing.T) {
 	if got := ResolveAction(EvidenceAmbiguous, decSpoof.Trust); got != ActionBlock {
 		t.Fatalf("expected ActionBlock after veto, got %s", got)
 	}
+}
+
+func TestTrustRequireFingerprintAndMissingRate(t *testing.T) {
+	cfg := TrustConfig{
+		RequireFingerprint:    true,
+		MaxFeatureMissingRate: 0.5,
+	}
+
+	// Device cookie without stored fingerprint earns no device trust.
+	noFP := AssessTrust(TrustInput{
+		HasDeviceIdentity: true,
+		DeviceAge:         48 * time.Hour,
+		CleanHistoryAge:   48 * time.Hour,
+	}, cfg)
+	if noFP.Level != TrustNone || noFP.VetoReason != "missing_fingerprint" {
+		t.Fatalf("noFP = %+v, want TrustNone (missing_fingerprint)", noFP)
+	}
+
+	// Verified subject + empty-fingerprint device retains subject trust (Medium) instead of inflating to High.
+	subNoFP := AssessTrust(TrustInput{
+		HasVerifiedSubject: true,
+		HasDeviceIdentity:  true,
+		DeviceAge:          72 * time.Hour,
+		CleanHistoryAge:    72 * time.Hour,
+	}, cfg)
+	if subNoFP.Level != TrustMedium {
+		t.Fatalf("subNoFP = %+v, want TrustMedium (no device inflation without fingerprint)", subNoFP)
+	}
+
+	// Sparse spoofed fingerprint exceeding MaxFeatureMissingRate vetoes trust outright.
+	sparseFP := AssessTrust(TrustInput{
+		HasVerifiedSubject: true,
+		HasDeviceIdentity:  true,
+		HasFingerprint:     true,
+		FeatureMissingRate: 0.75,
+		DeviceAge:          72 * time.Hour,
+	}, cfg)
+	if sparseFP.Level != TrustNone || sparseFP.VetoReason != "incomplete_fingerprint" {
+		t.Fatalf("sparseFP = %+v, want TrustNone (incomplete_fingerprint)", sparseFP)
+	}
+
+	// Complete fingerprint earns full trust normally.
+	fullFP := AssessTrust(TrustInput{
+		HasVerifiedSubject: true,
+		HasDeviceIdentity:  true,
+		HasFingerprint:     true,
+		FeatureMissingRate: 0.05,
+		DeviceAge:          72 * time.Hour,
+		CleanHistoryAge:    72 * time.Hour,
+	}, cfg)
+	if fullFP.Level != TrustHigh {
+		t.Fatalf("fullFP = %+v, want TrustHigh", fullFP)
+	}
+
+	// NewEngine rejects Trust fingerprint requirements when Store lacks DeviceRiskStore.
+	if _, err := NewEngine(Config{
+		Secret: "secret",
+		Store:  &stubStore{},
+		Trust:  TrustConfig{RequireFingerprint: true},
+	}); err == nil {
+		t.Fatal("expected NewEngine error when Trust.RequireFingerprint is set without DeviceRiskStore")
+	}
+	// NewEngine rejects invalid MaxFeatureMissingRate values (NaN, Inf, < 0, > 1).
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.1, 1.5, 50} {
+		if _, err := NewEngine(Config{
+			Secret: "secret",
+			Store:  &stubStore{},
+			Trust:  TrustConfig{MaxFeatureMissingRate: bad},
+		}); err == nil {
+			t.Fatalf("expected NewEngine error for MaxFeatureMissingRate=%v", bad)
+		}
+	}
+
+	// Optional-only features (wg/sv) must not satisfy RequireFingerprint or bypass MaxFeatureMissingRate.
+	optOnly := DeviceRisk{Features: []string{"sv", "wg"}}
+	eng := &Engine{fpProfile: defaultBrowserProfileForTest()}
+	if eng.hasRequiredFingerprint(optOnly) {
+		t.Fatal("optional-only features should not count as a required fingerprint")
+	}
+	if !eng.hasRequiredFingerprint(DeviceRisk{Features: []string{"gl", "wg"}}) {
+		t.Fatal("required profile feature should count as a fingerprint")
+	}
+}
+
+func defaultBrowserProfileForTest() *fingerprint.Profile {
+	return fingerprint.DefaultBrowserProfile()
 }

@@ -1117,15 +1117,19 @@ func testDeviceRisk(t *testing.T, s opentivec.DeviceRiskStore, fp opentivec.Stor
 		t.Fatalf("second churn = %d, want 2", churn)
 	}
 
-	expect(tokA, 14*time.Hour, opentivec.DeviceRisk{Signals: []string{opentivec.SignalCanvasNoise}, Churn: 2, Features: full})
-	expect(tokB, 14*time.Hour, opentivec.DeviceRisk{Churn: 2, Features: full}) // signals belong to the reporting credential
+	digestA := fingerprint.Digest(makeFeatures("a"))
+	digestB := fingerprint.Digest(makeFeatures("b"))
+	digestPartialD := fingerprint.Digest(partial("d"))
+
+	expect(tokA, 14*time.Hour, opentivec.DeviceRisk{Signals: []string{opentivec.SignalCanvasNoise}, Churn: 2, Features: full, FingerprintDigest: digestA})
+	expect(tokB, 14*time.Hour, opentivec.DeviceRisk{Churn: 2, Features: full, FingerprintDigest: digestA}) // signals belong to the reporting credential
 	// The late write did not shorten the window, and the 0h churn has left the 24h window.
-	expect(tokA, 25*time.Hour+30*time.Minute, opentivec.DeviceRisk{Signals: []string{opentivec.SignalCanvasNoise}, Churn: 1, Features: full})
+	expect(tokA, 25*time.Hour+30*time.Minute, opentivec.DeviceRisk{Signals: []string{opentivec.SignalCanvasNoise}, Churn: 1, Features: full, FingerprintDigest: digestA})
 	// Churns at 13h and 26h: the window counts events, it does not restart on each churn.
 	if churn := store(tokA, makeFeatures("b"), 26*time.Hour); churn != 2 {
 		t.Fatalf("churn at 26h = %d, want 2", churn)
 	}
-	expect(tokA, 26*time.Hour, opentivec.DeviceRisk{Churn: 2, Features: full})
+	expect(tokA, 26*time.Hour, opentivec.DeviceRisk{Churn: 2, Features: full, FingerprintDigest: digestB})
 
 	// A recovered credential on the same device stays isolated during probation.
 	if err := fp.MarkRecovered(ctx, owner, dev, tokB, t0.Add(26*time.Hour), t0.Add(30*24*time.Hour)); err != nil {
@@ -1134,8 +1138,8 @@ func testDeviceRisk(t *testing.T, s opentivec.DeviceRiskStore, fp opentivec.Stor
 	store(tokB, makeFeatures("c"), 26*time.Hour)
 	store(tokB, partial("d"), 26*time.Hour)
 	signal(tokB, opentivec.SignalProtoTamper, 26*time.Hour)
-	expect(tokB, 27*time.Hour, opentivec.DeviceRisk{Signals: []string{opentivec.SignalProtoTamper}, Churn: 2, Features: full[:12]})
-	expect(tokA, 27*time.Hour, opentivec.DeviceRisk{Churn: 2, Features: full})
+	expect(tokB, 27*time.Hour, opentivec.DeviceRisk{Signals: []string{opentivec.SignalProtoTamper}, Churn: 2, Features: full[:12], FingerprintDigest: digestPartialD})
+	expect(tokA, 27*time.Hour, opentivec.DeviceRisk{Churn: 2, Features: full, FingerprintDigest: digestB})
 	if got, err := s.DeviceRisk(ctx, owner, "dev-2", tokA, t0); err != nil || !reflect.DeepEqual(got, opentivec.DeviceRisk{}) {
 		t.Fatalf("unknown device: %+v, %v", got, err)
 	}

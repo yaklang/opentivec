@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/netip"
@@ -100,9 +101,20 @@ type Config struct {
 	// BusyEgressActivityInterval is the bucket width for cross-interval BusyEgress qualification
 	// when BusyEgressMinIntervals >= 2. Defaults to min(30m, BusyEgressWindow/(minIntervals+1)).
 	BusyEgressActivityInterval time.Duration
-	// BusyEgressRequireFingerprint requires a device to have a stored baseline fingerprint before
-	// contributing to BusyEgress activation. Requires a Store implementing DeviceRiskStore.
+	// BusyEgressRequireFingerprint requires a device to have a stored baseline fingerprint with
+	// at least MinCommon required profile features (and <= 50% missing required features) before
+	// contributing to BusyEgress activation. Custom profiles with fewer than 10 required features
+	// should set Profile.MinCommon accordingly. Requires a Store implementing DeviceRiskStore.
 	BusyEgressRequireFingerprint bool
+	// BusyEgressDeduplicateFingerprint collapses anonymous devices sharing an identical stored
+	// fingerprint into a single BusyEgress slot while preserving per-device identity tracking
+	// so one device rotating features or subjects can never inflate counts. Implies the same
+	// stored-fingerprint completeness requirement as BusyEgressRequireFingerprint so empty cookies
+	// cannot bypass deduplication. Devices authenticated under distinct verified subjects on
+	// identical hardware still count separately. Off by default because identical-image offices
+	// or homogeneous mobile fleets browsing anonymously share identical fingerprints.
+	// Requires DeviceRiskStore and EgressDeduplicationStore.
+	BusyEgressDeduplicateFingerprint bool
 	// ChurnLimit is the 24h fingerprint churn count that triggers SignalFingerprintChurn.
 	// Defaults to 3.
 	ChurnLimit int
@@ -209,11 +221,13 @@ type Engine struct {
 	busyEgressMinIntervals     int
 	busyEgressActivityInterval time.Duration
 	busyEgressRequireFP        bool
+	busyEgressDeduplicateFP    bool
 	churnLimit                 int
 	bannedRecovery             BannedRecoveryStore  // nil unless PreferBannedRecovery is set
 	viewStore                  FingerprintViewStore // nil unless BannedViews or ReportRecoveryAmbiguity is set
 	bannedViews                bool
-	egressActivityStore        EgressActivityStore // non-nil whenever Store implements it
+	egressActivityStore        EgressActivityStore      // non-nil whenever Store implements it
+	egressDedupStore           EgressDeduplicationStore // non-nil when BusyEgressDeduplicateFingerprint is set
 
 	subjectResolver       SubjectResolver
 	sessionResolver       SessionResolver
@@ -316,6 +330,25 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if cfg.BusyEgressRequireFingerprint {
 		if _, ok := cfg.Store.(DeviceRiskStore); !ok {
 			return nil, errors.New("opentivec: BusyEgressRequireFingerprint needs a Store that implements DeviceRiskStore")
+		}
+	}
+	var egressDedupStore EgressDeduplicationStore
+	if cfg.BusyEgressDeduplicateFingerprint {
+		if _, ok := cfg.Store.(DeviceRiskStore); !ok {
+			return nil, errors.New("opentivec: BusyEgressDeduplicateFingerprint needs a Store that implements DeviceRiskStore")
+		}
+		var ok bool
+		if egressDedupStore, ok = cfg.Store.(EgressDeduplicationStore); !ok {
+			return nil, errors.New("opentivec: BusyEgressDeduplicateFingerprint needs a Store that implements EgressDeduplicationStore")
+		}
+	}
+	if math.IsNaN(cfg.Trust.MaxFeatureMissingRate) || math.IsInf(cfg.Trust.MaxFeatureMissingRate, 0) ||
+		cfg.Trust.MaxFeatureMissingRate < 0 || cfg.Trust.MaxFeatureMissingRate > 1 {
+		return nil, errors.New("opentivec: Trust.MaxFeatureMissingRate must be in [0, 1]")
+	}
+	if cfg.Trust.RequireFingerprint || cfg.Trust.MaxFeatureMissingRate > 0 {
+		if _, ok := cfg.Store.(DeviceRiskStore); !ok {
+			return nil, errors.New("opentivec: Trust fingerprint requirements need a Store that implements DeviceRiskStore")
 		}
 	}
 	churnLimit := cfg.ChurnLimit
@@ -443,11 +476,13 @@ func NewEngine(cfg Config) (*Engine, error) {
 		busyEgressMinIntervals:     busyMinIntervals,
 		busyEgressActivityInterval: busyActivityInterval,
 		busyEgressRequireFP:        cfg.BusyEgressRequireFingerprint,
+		busyEgressDeduplicateFP:    cfg.BusyEgressDeduplicateFingerprint,
 		churnLimit:                 churnLimit,
 		bannedRecovery:             bannedRecovery,
 		viewStore:                  viewStore,
 		bannedViews:                cfg.BannedViews,
 		egressActivityStore:        egressActivityStore,
+		egressDedupStore:           egressDedupStore,
 		subjectResolver:            cfg.SubjectResolver,
 		sessionResolver:            cfg.SessionResolver,
 		tenantResolver:             cfg.TenantResolver,
@@ -568,6 +603,8 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	e.evaluateSignals(ctx, r, owner, tenant, deviceID, subject, ip, ids, ja4, h2fp, now, &dec)
 	risk, riskErr := e.deviceRisk(ctx, owner, claims, now)
 	dec.SignalsUnknown = riskErr != nil
+	dec.HasFingerprint = e.hasRequiredFingerprint(risk)
+	dec.FeatureMissingRate = e.featureMissingRate(risk)
 	if len(risk.Features) == 0 && e.isSharedCredential(r, token, now) {
 		// The age was earned on another subdomain, and recovery has not run on this site yet.
 		dec.DeviceIssued = time.Time{}
@@ -604,7 +641,9 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 		len(hits) > 0 && len(e.spareEstablishedDevices(true, deviceID, issued, hits, now)) == 0 &&
 		e.busyEgressEligible(dec, risk) {
 		ipDigest := IdentityDigest(e.secret, KindIP, ClientNetwork(ip))
-		if e.recordBusyEgress(ctx, r.Host, tenant, owner, e.deviceIdentifier(deviceID).Digest, ipDigest, issued, true, now) {
+		devDigest := e.deviceIdentifier(deviceID).Digest
+		slot := e.egressSlot(subject, devDigest, risk)
+		if e.recordBusyEgress(ctx, r.Host, tenant, owner, subject, devDigest, slot, ipDigest, issued, true, now) {
 			busyEgress = true
 			sharedReason = SharedReasonBusyEgress
 			dec.SharedNetwork = true
@@ -643,20 +682,22 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 		return dec, nil
 	}
 
-	dec.Trust = e.assessRequestTrust(ctx, r.Host, tenant, subject, deviceID, dec.DeviceIssued, dec.Signals, dec.SignalsUnknown, now)
+	var checkedFlagged bool
+	dec.Trust, checkedFlagged = e.assessRequestTrust(ctx, r.Host, tenant, subject, deviceID, dec.DeviceIssued, dec.HasFingerprint, dec.FeatureMissingRate, dec.Signals, dec.SignalsUnknown, now)
 	e.finalizeDecisionRiskAndTelemetry(ctx, owner, claims, ids, snap, risk, now, &dec)
 
 	if len(ids) > 0 {
-		// assessRequestTrust skips Flagged when device age < TrustConfig.MinDeviceAge (default 6h),
-		// so devices aged between BusyEgressDeviceAge (1h) and MinDeviceAge still need a Flagged
-		// check on egressCache miss before activating BusyEgress.
-		needsFlagCheck := dec.Trust.Level == TrustNone && dec.Trust.VetoReason == "device_too_new"
-		e.recordObservations(ctx, r.Host, tenant, owner, ids, issued, sharedReason, releasedMs, e.busyEgressEligible(dec, risk), needsFlagCheck, now)
+		needsFlagCheck := !checkedFlagged
+		egressSlot := ""
+		if deviceID != "" {
+			egressSlot = e.egressSlot(subject, e.deviceIdentifier(deviceID).Digest, risk)
+		}
+		e.recordObservations(ctx, r.Host, tenant, owner, subject, ids, egressSlot, issued, sharedReason, releasedMs, e.busyEgressEligible(dec, risk), needsFlagCheck, now)
 	}
 	return dec, nil
 }
 
-func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, deviceID string, issued time.Time, signals []string, signalsUnknown bool, now time.Time) TrustAssessment {
+func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, deviceID string, issued time.Time, hasFingerprint bool, featureMissingRate float64, signals []string, signalsUnknown bool, now time.Time) (TrustAssessment, bool) {
 	var deviceAge time.Duration
 	if deviceID != "" && !issued.IsZero() && now.After(issued) {
 		deviceAge = now.Sub(issued)
@@ -664,6 +705,8 @@ func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, 
 	in := TrustInput{
 		HasVerifiedSubject: subject != "",
 		HasDeviceIdentity:  deviceID != "",
+		HasFingerprint:     hasFingerprint,
+		FeatureMissingRate: featureMissingRate,
 		DeviceAge:          deviceAge,
 		CleanHistoryAge:    deviceAge,
 		Signals:            signals,
@@ -672,23 +715,23 @@ func (e *Engine) assessRequestTrust(ctx context.Context, host, tenant, subject, 
 	// Fast path: if already vetoed by signals or lacking strong identity, skip store Flagged checks.
 	prelim := AssessTrust(in, e.trustCfg)
 	if prelim.Level == TrustNone {
-		return prelim
+		return prelim, false
 	}
 	// Check 7-day ban history on strong identifiers (fail-closed: unknown history counts as recent).
 	if subject != "" {
 		subID := Identifier{Kind: KindSubject, Digest: IdentityDigest(e.secret, KindSubject, subject)}
 		if flagged, err := e.store.Flagged(ctx, host, tenant, subID, now); err != nil || flagged {
 			in.Flagged = true
-			return AssessTrust(in, e.trustCfg)
+			return AssessTrust(in, e.trustCfg), true
 		}
 	}
 	if deviceID != "" {
 		if flagged, err := e.store.Flagged(ctx, host, tenant, e.deviceIdentifier(deviceID), now); err != nil || flagged {
 			in.Flagged = true
-			return AssessTrust(in, e.trustCfg)
+			return AssessTrust(in, e.trustCfg), true
 		}
 	}
-	return prelim
+	return prelim, true
 }
 
 // BanVisitor bans the visitor identified by r for ttl, expanding co-occurrence links.
@@ -2105,17 +2148,46 @@ func (e *Engine) emitRecoveryAmbiguous(ctx context.Context, r *http.Request, dev
 	})
 }
 
+func (e *Engine) requiredFeatureCount(risk DeviceRisk) int {
+	present := 0
+	for _, code := range risk.Features {
+		if !fingerprint.Optional[code] && e.fpProfile.Weights[code] > 0 {
+			present++
+		}
+	}
+	return present
+}
+
+func (e *Engine) hasRequiredFingerprint(risk DeviceRisk) bool {
+	return e.requiredFeatureCount(risk) > 0
+}
+
 func (e *Engine) busyEgressEligible(dec Decision, risk DeviceRisk) bool {
-	if dec.TwinSplit || dec.SignalsUnknown || hasVetoSignal(dec.Signals) {
+	if dec.TwinSplit || dec.SignalsUnknown || hasVetoSignal(dec.Signals) || risk.Churn >= e.churnLimit {
 		return false
 	}
 	if dec.Trust.VetoReason == "recent_ban_history" {
 		return false
 	}
-	if e.busyEgressRequireFP && len(risk.Features) == 0 {
-		return false
+	if e.busyEgressRequireFP || e.busyEgressDeduplicateFP {
+		if e.requiredFeatureCount(risk) < e.fpProfile.MinCommon || e.featureMissingRate(risk) > 0.5 {
+			return false
+		}
+		if e.busyEgressDeduplicateFP && risk.FingerprintDigest == "" {
+			return false
+		}
 	}
 	return true
+}
+
+func (e *Engine) egressSlot(subject, deviceDigest string, risk DeviceRisk) string {
+	if e.busyEgressDeduplicateFP && risk.FingerprintDigest != "" {
+		if subject != "" {
+			return "fp:" + risk.FingerprintDigest + "|sub:" + IdentityDigest(e.secret, KindSubject, subject)
+		}
+		return "fp:" + risk.FingerprintDigest
+	}
+	return deviceDigest
 }
 
 // EgressStats reports the current rolling window's raw and cross-interval active device counts
@@ -2134,7 +2206,7 @@ func (e *Engine) EgressStats(ctx context.Context, r *http.Request) (EgressStats,
 	return e.egressActivityStore.EgressStats(ctx, owner, ipDigest, e.busyEgressWindow, e.now())
 }
 
-func (e *Engine) recordObservations(ctx context.Context, host, tenant, owner string, ids []Identifier, issued time.Time, sharedReason string, releasedMs int64, egressEligible, needsFlagCheck bool, now time.Time) {
+func (e *Engine) recordObservations(ctx context.Context, host, tenant, owner, subject string, ids []Identifier, egressSlot string, issued time.Time, sharedReason string, releasedMs int64, egressEligible, needsFlagCheck bool, now time.Time) {
 	byKind := make(map[string][]Identifier, len(ids))
 	for _, id := range ids {
 		byKind[id.Kind] = append(byKind[id.Kind], id)
@@ -2176,7 +2248,11 @@ func (e *Engine) recordObservations(ctx context.Context, host, tenant, owner str
 	devices := byKind[KindDevice]
 	ips := byKind[KindIP]
 	if egressEligible && len(devices) > 0 && len(ips) > 0 && (sharedReason == "" || sharedReason == SharedReasonBusyEgress) {
-		e.recordBusyEgress(ctx, host, tenant, owner, devices[0].Digest, ips[0].Digest, issued, needsFlagCheck, now)
+		slot := egressSlot
+		if slot == "" {
+			slot = devices[0].Digest
+		}
+		e.recordBusyEgress(ctx, host, tenant, owner, subject, devices[0].Digest, slot, ips[0].Digest, issued, needsFlagCheck, now)
 	}
 }
 
@@ -2194,23 +2270,66 @@ func cloneSpreadPolicy(p SpreadPolicy) SpreadPolicy {
 	}
 }
 
-func (e *Engine) recordBusyEgress(ctx context.Context, host, tenant, owner, deviceDigest, ipDigest string, issued time.Time, checkFlagged bool, now time.Time) bool {
+func (e *Engine) recordBusyEgress(ctx context.Context, host, tenant, owner, subject, deviceDigest, slot, ipDigest string, issued time.Time, checkFlagged bool, now time.Time) bool {
 	if issued.IsZero() || now.Sub(issued) < e.busyEgressDeviceAge {
 		return false
 	}
-	key := owner + "|" + deviceDigest + "|" + ipDigest
+	if slot == "" {
+		slot = deviceDigest
+	}
+	key := owner + "|" + deviceDigest + "|" + slot + "|" + ipDigest
 	if e.egressCache.has(key, now) {
 		return false
 	}
 	dedupTTL := min(egressDedupWindow, e.busyEgressWindow/2)
 	if checkFlagged {
+		subDigest := ""
+		if subject != "" {
+			subDigest = IdentityDigest(e.secret, KindSubject, subject)
+		}
+		flagKey := "flagged|" + owner + "|" + deviceDigest + "|" + subDigest
+		if e.egressCache.has(flagKey, now) {
+			return false
+		}
 		flagged, err := e.store.Flagged(ctx, host, tenant, Identifier{Kind: KindDevice, Digest: deviceDigest}, now)
 		if err != nil || flagged {
 			if err == nil && flagged {
-				e.egressCache.set(key, now, min(time.Minute, dedupTTL))
+				e.egressCache.set(flagKey, now, min(time.Minute, dedupTTL))
 			}
 			return false
 		}
+		if subDigest != "" {
+			subID := Identifier{Kind: KindSubject, Digest: subDigest}
+			flagged, err = e.store.Flagged(ctx, host, tenant, subID, now)
+			if err != nil || flagged {
+				if err == nil && flagged {
+					e.egressCache.set(flagKey, now, min(time.Minute, dedupTTL))
+				}
+				return false
+			}
+		}
+	}
+	if e.busyEgressDeduplicateFP && e.egressDedupStore != nil {
+		minIntervals := max(e.busyEgressMinIntervals, 1)
+		stats, err := e.egressDedupStore.RecordEgressDedupActivity(
+			ctx, owner, ipDigest, deviceDigest, slot,
+			e.busyEgressWindow, e.busyEgressThreshold,
+			minIntervals, e.busyEgressActivityInterval,
+			now,
+		)
+		if err != nil {
+			return false
+		}
+		if minIntervals >= 2 && e.busyEgressActivityInterval > 0 {
+			stepMs := e.busyEgressActivityInterval.Milliseconds()
+			if stepMs > 0 {
+				nextBucketMs := (now.UnixMilli()/stepMs + 1) * stepMs
+				bucketLeft := max(time.Duration(nextBucketMs-now.UnixMilli())*time.Millisecond, time.Millisecond)
+				dedupTTL = min(dedupTTL, bucketLeft)
+			}
+		}
+		e.egressCache.set(key, now, dedupTTL)
+		return stats.Busy
 	}
 	if e.busyEgressMinIntervals >= 2 && e.egressActivityStore != nil {
 		stats, err := e.egressActivityStore.RecordEgressActivity(

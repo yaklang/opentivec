@@ -447,3 +447,19 @@ func TestSameMachineBuild(t *testing.T) {
 		t.Fatal("SameMachineBuild must require at least one equal driver/engine feature")
 	}
 }
+
+func TestDigestDeterministicAndDistinct(t *testing.T) {
+	if Digest(nil) != "" || Digest(Features{}) != "" || Digest(Features{"gl": ""}) != "" {
+		t.Fatal("empty features should produce empty digest")
+	}
+	a := Features{"gl": "11111111", "gp": "22222222"}
+	b := Features{"gp": "22222222", "gl": "11111111", "empty": ""}
+	c := Features{"gl": "11111111", "gp": "33333333"}
+	da, db, dc := Digest(a), Digest(b), Digest(c)
+	if len(da) != 16 || da != db {
+		t.Fatalf("Digest determinism failed: da=%q db=%q", da, db)
+	}
+	if da == dc {
+		t.Fatalf("Digest collision for distinct features: %q", da)
+	}
+}

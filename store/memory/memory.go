@@ -45,6 +45,7 @@ var (
 	_ opentivec.BannedRecoveryStore       = (*Store)(nil)
 	_ opentivec.FingerprintViewStore      = (*Store)(nil)
 	_ opentivec.EgressActivityStore       = (*Store)(nil)
+	_ opentivec.EgressDeduplicationStore  = (*Store)(nil)
 	_ opentivec.DeviceRiskStore           = (*Store)(nil)
 	_ opentivec.MachineStore              = (*Store)(nil)
 )
@@ -152,6 +153,11 @@ type egressBucketSet struct {
 	expiresAt   time.Time
 }
 
+type egressSlotSet struct {
+	slots     map[string]string // deviceDigest -> latest deduplication slot
+	expiresAt time.Time
+}
+
 // Option configures an in-memory Store.
 type Option func(*Store)
 
@@ -190,6 +196,7 @@ type Store struct {
 	egressDevs         map[string]*egressSet
 	egressAct          map[string]*egressSet
 	egressBkt          map[string]*egressBucketSet
+	egressSlots        map[string]*egressSlotSet
 	egressBusy         map[string]time.Time
 	nextSweep          time.Time
 }
@@ -228,6 +235,7 @@ func NewWithMachineNetworkLimit(limit int, opts ...Option) *Store {
 		egressDevs:      make(map[string]*egressSet),
 		egressAct:       make(map[string]*egressSet),
 		egressBkt:       make(map[string]*egressBucketSet),
+		egressSlots:     make(map[string]*egressSlotSet),
 		egressBusy:      make(map[string]time.Time),
 	}
 	for _, opt := range opts {
@@ -1577,6 +1585,7 @@ func (s *Store) sweepLocked(now time.Time) {
 	maps.DeleteFunc(s.egressDevs, func(_ string, es *egressSet) bool { return !now.Before(es.expiresAt) })
 	maps.DeleteFunc(s.egressAct, func(_ string, es *egressSet) bool { return !now.Before(es.expiresAt) })
 	maps.DeleteFunc(s.egressBkt, func(_ string, bs *egressBucketSet) bool { return !now.Before(bs.expiresAt) })
+	maps.DeleteFunc(s.egressSlots, func(_ string, ss *egressSlotSet) bool { return !now.Before(ss.expiresAt) })
 	maps.DeleteFunc(s.egressBusy, func(_ string, exp time.Time) bool { return !now.Before(exp) })
 	// An expired entity can still be lifted to clear the history it left behind.
 	maps.DeleteFunc(s.entities, func(_ string, ent *banEntity) bool {
@@ -1774,6 +1783,7 @@ func (s *Store) DeviceRisk(_ context.Context, owner, deviceDigest, tokenDigest s
 	}
 	risk.Churn = liveChurns(s.churns[churnK], now)
 	risk.Features = slices.Sorted(maps.Keys(feats))
+	risk.FingerprintDigest = fingerprint.Digest(feats)
 	return risk, nil
 }
 
@@ -1915,6 +1925,18 @@ func (s *Store) IsBusyEgress(_ context.Context, owner, ipDigest string, now time
 
 // RecordEgressActivity implements opentivec.EgressActivityStore.
 func (s *Store) RecordEgressActivity(_ context.Context, owner, ipDigest, deviceDigest string, window time.Duration, threshold int, minIntervals int, intervalStep time.Duration, now time.Time) (opentivec.EgressStats, error) {
+	return s.recordEgressActivity(owner, ipDigest, deviceDigest, "", false, window, threshold, minIntervals, intervalStep, now)
+}
+
+// RecordEgressDedupActivity implements opentivec.EgressDeduplicationStore.
+func (s *Store) RecordEgressDedupActivity(_ context.Context, owner, ipDigest, deviceDigest, slot string, window time.Duration, threshold int, minIntervals int, intervalStep time.Duration, now time.Time) (opentivec.EgressStats, error) {
+	if slot == "" {
+		slot = deviceDigest
+	}
+	return s.recordEgressActivity(owner, ipDigest, deviceDigest, slot, true, window, threshold, minIntervals, intervalStep, now)
+}
+
+func (s *Store) recordEgressActivity(owner, ipDigest, deviceDigest, slot string, dedup bool, window time.Duration, threshold int, minIntervals int, intervalStep time.Duration, now time.Time) (opentivec.EgressStats, error) {
 	if ipDigest == "" || deviceDigest == "" || window <= 0 || threshold <= 0 {
 		return opentivec.EgressStats{}, nil
 	}
@@ -1958,71 +1980,77 @@ func (s *Store) RecordEgressActivity(_ context.Context, owner, ipDigest, deviceD
 	evictOldest(es.devices, maxKeep)
 	es.expiresAt = now.Add(window)
 
-	bs := s.egressBkt[k]
-	if bs == nil || !now.Before(bs.expiresAt) {
-		bs = &egressBucketSet{buckets: make(map[string]map[int64]int64)}
-		s.egressBkt[k] = bs
-	}
-	maxBktKeep := max(minEgressBucketsTracked, threshold*4)
-	devBuckets, tracked := bs.buckets[deviceDigest]
-	if !tracked {
-		if len(bs.buckets) >= maxBktKeep && (bs.lastSweepMs == 0 || nowMs-bs.lastSweepMs >= stepMs) {
-			bs.lastSweepMs = nowMs
-			for dev, bmap := range bs.buckets {
-				hasLive := false
-				for b, ts := range bmap {
-					if ts <= cutoffMs {
-						delete(bmap, b)
-					} else {
-						hasLive = true
-					}
-				}
-				if !hasLive {
-					delete(bs.buckets, dev)
-				}
-			}
-		}
-		if len(bs.buckets) < maxBktKeep {
-			devBuckets = make(map[int64]int64)
-			bs.buckets[deviceDigest] = devBuckets
-			tracked = true
-		}
-	}
-
+	tracked := true
 	deviceActive := false
 	var qualScore int64
-	if tracked {
-		for b, ts := range devBuckets {
-			if ts <= cutoffMs {
-				delete(devBuckets, b)
+	if minIntervals <= 1 {
+		deviceActive = true
+		qualScore = nowMs
+	} else {
+		bs := s.egressBkt[k]
+		if bs == nil || !now.Before(bs.expiresAt) {
+			bs = &egressBucketSet{buckets: make(map[string]map[int64]int64)}
+			s.egressBkt[k] = bs
+		}
+		maxBktKeep := max(minEgressBucketsTracked, threshold*4)
+		devBuckets, exists := bs.buckets[deviceDigest]
+		tracked = exists
+		if !tracked {
+			if len(bs.buckets) >= maxBktKeep && (bs.lastSweepMs == 0 || nowMs-bs.lastSweepMs >= stepMs) {
+				bs.lastSweepMs = nowMs
+				for dev, bmap := range bs.buckets {
+					hasLive := false
+					for b, ts := range bmap {
+						if ts <= cutoffMs {
+							delete(bmap, b)
+						} else {
+							hasLive = true
+						}
+					}
+					if !hasLive {
+						delete(bs.buckets, dev)
+					}
+				}
+			}
+			if len(bs.buckets) < maxBktKeep {
+				devBuckets = make(map[int64]int64)
+				bs.buckets[deviceDigest] = devBuckets
+				tracked = true
 			}
 		}
-		if prev, ok := devBuckets[bucketID]; !ok || nowMs > prev {
-			devBuckets[bucketID] = nowMs
-		}
-		type bEntry struct {
-			id int64
-			ts int64
-		}
-		all := make([]bEntry, 0, len(devBuckets))
-		for b, ts := range devBuckets {
-			all = append(all, bEntry{id: b, ts: ts})
-		}
-		slices.SortFunc(all, func(a, b bEntry) int {
-			return cmp.Or(cmp.Compare(b.ts, a.ts), cmp.Compare(b.id, a.id))
-		})
-		if len(all) > minIntervals {
-			for _, drop := range all[minIntervals:] {
-				delete(devBuckets, drop.id)
+		if tracked {
+			for b, ts := range devBuckets {
+				if ts <= cutoffMs {
+					delete(devBuckets, b)
+				}
 			}
-			all = all[:minIntervals]
+			if prev, ok := devBuckets[bucketID]; !ok || nowMs > prev {
+				devBuckets[bucketID] = nowMs
+			}
+			type bEntry struct {
+				id int64
+				ts int64
+			}
+			all := make([]bEntry, 0, len(devBuckets))
+			for b, ts := range devBuckets {
+				all = append(all, bEntry{id: b, ts: ts})
+			}
+			slices.SortFunc(all, func(a, b bEntry) int {
+				return cmp.Or(cmp.Compare(b.ts, a.ts), cmp.Compare(b.id, a.id))
+			})
+			if len(all) > minIntervals {
+				for _, drop := range all[minIntervals:] {
+					delete(devBuckets, drop.id)
+				}
+				all = all[:minIntervals]
+			}
+			if len(all) >= minIntervals {
+				deviceActive = true
+				qualScore = all[minIntervals-1].ts
+			}
 		}
-		if len(all) >= minIntervals {
-			deviceActive = true
-			qualScore = all[minIntervals-1].ts
-		}
+		bs.expiresAt = now.Add(window)
 	}
-	bs.expiresAt = now.Add(window)
 
 	act := s.egressAct[k]
 	if act == nil || !now.Before(act.expiresAt) {
@@ -2043,16 +2071,60 @@ func (s *Store) RecordEgressActivity(_ context.Context, owner, ipDigest, deviceD
 			delete(act.devices, dev)
 		}
 	}
-	evictOldest(act.devices, maxKeep)
+
+	activeCount := len(act.devices)
+	if dedup {
+		ss := s.egressSlots[k]
+		if ss == nil || !now.Before(ss.expiresAt) {
+			ss = &egressSlotSet{slots: make(map[string]string)}
+			s.egressSlots[k] = ss
+		}
+		ss.slots[deviceDigest] = slot
+		// Collapse duplicate devices sharing the same slot before truncating so a flood of
+		// cloned cookies can only occupy one active slot and never evict distinct real slots.
+		type bestEntry struct {
+			dev string
+			ts  int64
+		}
+		bestBySlot := make(map[string]bestEntry, len(act.devices))
+		for dev, ts := range act.devices {
+			sl := ss.slots[dev]
+			if sl == "" {
+				sl = dev
+			}
+			cur, ok := bestBySlot[sl]
+			if !ok {
+				bestBySlot[sl] = bestEntry{dev: dev, ts: ts}
+			} else if ts > cur.ts || (ts == cur.ts && dev > cur.dev) {
+				delete(act.devices, cur.dev)
+				bestBySlot[sl] = bestEntry{dev: dev, ts: ts}
+			} else {
+				delete(act.devices, dev)
+			}
+		}
+		evictOldest(act.devices, maxKeep)
+		for dev := range ss.slots {
+			if _, inAct := act.devices[dev]; !inAct {
+				if _, inDev := es.devices[dev]; !inDev {
+					delete(ss.slots, dev)
+				}
+			}
+		}
+		ss.expiresAt = now.Add(window)
+		activeCount = len(act.devices)
+	} else {
+		evictOldest(act.devices, maxKeep)
+		activeCount = len(act.devices)
+	}
 	act.expiresAt = now.Add(window)
 
-	if len(act.devices) >= threshold {
+	if activeCount >= threshold {
 		s.egressBusy[k] = now.Add(window)
 	}
 	busy := now.Before(s.egressBusy[k])
 	return opentivec.EgressStats{
 		RawDevices:    len(es.devices),
-		ActiveDevices: len(act.devices),
+		ActiveDevices: activeCount,
 		DeviceActive:  deviceActive,
 		Busy:          busy,
 	}, nil
@@ -2079,9 +2151,25 @@ func (s *Store) EgressStats(_ context.Context, owner, ipDigest string, window ti
 	}
 	active := 0
 	if act := s.egressAct[k]; act != nil && now.Before(act.expiresAt) {
-		for _, ts := range act.devices {
-			if ts > cutoffMs {
-				active++
+		ss := s.egressSlots[k]
+		if ss != nil && now.Before(ss.expiresAt) && len(ss.slots) > 0 {
+			seenSlots := make(map[string]struct{}, len(act.devices))
+			for dev, ts := range act.devices {
+				if ts <= cutoffMs {
+					continue
+				}
+				sl := ss.slots[dev]
+				if sl == "" {
+					sl = dev
+				}
+				seenSlots[sl] = struct{}{}
+			}
+			active = len(seenSlots)
+		} else {
+			for _, ts := range act.devices {
+				if ts > cutoffMs {
+					active++
+				}
 			}
 		}
 	}

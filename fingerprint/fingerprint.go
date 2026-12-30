@@ -8,6 +8,7 @@ import (
 	"encoding"
 	"encoding/hex"
 	"maps"
+	"slices"
 	"strings"
 )
 
@@ -262,3 +263,31 @@ func SameBeyondDoubt(a, b Features) bool { return defaultProfile.SameBeyondDoubt
 
 // Churned reports whether a fingerprint change counts as churn under DefaultBrowserProfile.
 func Churned(prev, next Features) bool { return defaultProfile.Churned(prev, next) }
+
+// Digest computes a deterministic 16-hex-char digest over all non-empty features in f,
+// or "" when f has no populated features.
+func Digest(f Features) string {
+	if len(f) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(f))
+	for k, v := range f {
+		if v != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	slices.Sort(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(f[k]))
+		_, _ = h.Write([]byte{'\n'})
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:8])
+}

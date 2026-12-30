@@ -76,6 +76,7 @@ var (
 	_ opentivec.BannedRecoveryStore       = (*Store)(nil)
 	_ opentivec.FingerprintViewStore      = (*Store)(nil)
 	_ opentivec.EgressActivityStore       = (*Store)(nil)
+	_ opentivec.EgressDeduplicationStore  = (*Store)(nil)
 	_ opentivec.DeviceRiskStore           = (*Store)(nil)
 	_ opentivec.MachineStore              = (*Store)(nil)
 	_ opentivec.IdentityBaselineStore     = (*Store)(nil)
@@ -388,6 +389,10 @@ func (s *Store) egressActKey(owner, ipDigest string) string {
 
 func (s *Store) egressBktKey(owner, ipDigest string) string {
 	return s.prefix + "egress:bkt:" + s.tag(owner+":"+ipDigest)
+}
+
+func (s *Store) egressSlotKey(owner, ipDigest string) string {
+	return s.prefix + "egress:slot:" + s.tag(owner+":"+ipDigest)
 }
 
 func (s *Store) egressBusyKey(owner, ipDigest string) string {
@@ -4366,10 +4371,10 @@ func (s *Store) DeviceRisk(ctx context.Context, owner, deviceDigest, tokenDigest
 	pipe := s.client.Pipeline()
 	sigs := pipe.ZRangeByScore(ctx, s.sigKey(owner, deviceDigest, tokenDigest), &goredis.ZRangeBy{Min: since, Max: "+inf"})
 	churn := pipe.ZCount(ctx, churnK, since, "+inf")
-	feats := pipe.HKeys(ctx, s.fpKey(owner, deviceDigest))
-	var probFeats *goredis.StringSliceCmd
+	feats := pipe.HGetAll(ctx, s.fpKey(owner, deviceDigest))
+	var probFeats *goredis.MapStringStringCmd
 	if isolated {
-		probFeats = pipe.HKeys(ctx, s.probFPKey(owner, deviceDigest, tokenDigest))
+		probFeats = pipe.HGetAll(ctx, s.probFPKey(owner, deviceDigest, tokenDigest))
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		return risk, err
@@ -4377,12 +4382,14 @@ func (s *Store) DeviceRisk(ctx context.Context, owner, deviceDigest, tokenDigest
 
 	risk.Signals = slices.Sorted(slices.Values(sigs.Val()))
 	risk.Churn = int(churn.Val())
-	codes := feats.Val()
+	activeFeats := feats.Val()
 	if probFeats != nil && len(probFeats.Val()) > 0 {
-		codes = probFeats.Val()
+		activeFeats = probFeats.Val()
 	}
 	// The baseline hash carries the device ID in its "_id" field.
-	risk.Features = slices.Sorted(slices.Values(slices.DeleteFunc(codes, func(c string) bool { return c == "_id" })))
+	delete(activeFeats, "_id")
+	risk.Features = slices.Sorted(maps.Keys(activeFeats))
+	risk.FingerprintDigest = fingerprint.Digest(fingerprint.Features(activeFeats))
 	return risk, nil
 }
 
@@ -4624,6 +4631,251 @@ func (s *Store) RecordEgressActivity(ctx context.Context, owner, ipDigest, devic
 	}, nil
 }
 
+// recordEgressDedupScript atomically tracks per-device activity (single-observation or
+// cross-interval) together with a 1-to-1 device -> deduplication slot mapping in one cluster hash
+// slot so a single device rotating its slot can never inflate counts.
+var recordEgressDedupScript = goredis.NewScript(`
+local devKey = KEYS[1]
+local actKey = KEYS[2]
+local bktKey = KEYS[3]
+local slotKey = KEYS[4]
+local busyKey = KEYS[5]
+
+local dev = ARGV[1]
+local nowMs = tonumber(ARGV[2])
+local cutoffMs = tonumber(ARGV[3])
+local windowMs = tonumber(ARGV[4])
+local maxKeep = tonumber(ARGV[5])
+local threshold = tonumber(ARGV[6])
+local minIntervals = tonumber(ARGV[7])
+local bucketID = tonumber(ARGV[8])
+local maxBktKeep = tonumber(ARGV[9])
+local stepMs = tonumber(ARGV[10])
+local slot = ARGV[11]
+if slot == "" then
+	slot = dev
+end
+
+local prevRaw = tonumber(redis.call("ZSCORE", devKey, dev))
+if not prevRaw or nowMs > prevRaw then
+	redis.call("ZADD", devKey, nowMs, dev)
+end
+redis.call("ZREMRANGEBYSCORE", devKey, "-inf", cutoffMs)
+redis.call("ZREMRANGEBYRANK", devKey, 0, -(maxKeep + 1))
+
+local tracked = true
+local deviceActive = 0
+if minIntervals <= 1 then
+	deviceActive = 1
+	redis.call("ZADD", actKey, nowMs, dev)
+else
+	local rawBkt = redis.call("HGET", bktKey, dev)
+	tracked = (rawBkt ~= false and rawBkt ~= "")
+	if not tracked then
+		local curLen = tonumber(redis.call("HLEN", bktKey))
+		local lastSweep = tonumber(redis.call("HGET", bktKey, "_s")) or 0
+		if lastSweep > 0 then
+			curLen = curLen - 1
+		end
+		if curLen >= maxBktKeep and (lastSweep == 0 or nowMs - lastSweep >= stepMs) then
+			local all = redis.call("HGETALL", bktKey)
+			for i = 1, #all, 2 do
+				local f = all[i]
+				if f ~= "_s" then
+					local hasLive = false
+					for _, tsStr in string.gmatch(all[i + 1], "(%d+):(%d+)") do
+						local ts = tonumber(tsStr)
+						if ts and ts > cutoffMs then
+							hasLive = true
+							break
+						end
+					end
+					if not hasLive then
+						redis.call("HDEL", bktKey, f)
+						curLen = curLen - 1
+					end
+				end
+			end
+			redis.call("HSET", bktKey, "_s", string.format("%.0f", nowMs))
+		end
+		if curLen < maxBktKeep then
+			tracked = true
+		end
+	end
+
+	if tracked then
+		local buckets = {}
+		if rawBkt and rawBkt ~= "" then
+			for bStr, tsStr in string.gmatch(rawBkt, "(%d+):(%d+)") do
+				local ts = tonumber(tsStr)
+				if ts and ts > cutoffMs then
+					if not buckets[bStr] or ts > buckets[bStr] then
+						buckets[bStr] = ts
+					end
+				end
+			end
+		end
+		local bucketKey = string.format("%.0f", bucketID)
+		if not buckets[bucketKey] or nowMs > buckets[bucketKey] then
+			buckets[bucketKey] = nowMs
+		end
+
+		local list = {}
+		for bStr, ts in pairs(buckets) do
+			list[#list + 1] = {b = tonumber(bStr), bStr = bStr, ts = ts}
+		end
+		table.sort(list, function(a, b)
+			if a.ts ~= b.ts then
+				return a.ts > b.ts
+			end
+			return a.b > b.b
+		end)
+
+		local keep = #list
+		if keep > minIntervals then
+			keep = minIntervals
+		end
+		local parts = {}
+		for i = 1, keep do
+			parts[i] = string.format("%s:%.0f", list[i].bStr, list[i].ts)
+		end
+		redis.call("HSET", bktKey, dev, table.concat(parts, ","))
+
+		if keep >= minIntervals then
+			deviceActive = 1
+			local qualScore = list[minIntervals].ts
+			redis.call("ZADD", actKey, qualScore, dev)
+		else
+			redis.call("ZREM", actKey, dev)
+		end
+	end
+	redis.call("PEXPIRE", bktKey, windowMs)
+end
+
+redis.call("ZREMRANGEBYSCORE", actKey, "-inf", cutoffMs)
+redis.call("HSET", slotKey, dev, slot)
+
+local devMembers = redis.call("ZRANGE", devKey, 0, -1)
+local allSlots = redis.call("HGETALL", slotKey)
+local slotByDev = {}
+for i = 1, #allSlots, 2 do
+	slotByDev[allSlots[i]] = allSlots[i + 1]
+end
+
+local actWithScores = redis.call("ZRANGE", actKey, 0, -1, "WITHSCORES")
+local bestBySlot = {}
+for i = 1, #actWithScores, 2 do
+	local d = actWithScores[i]
+	local sc = tonumber(actWithScores[i + 1]) or 0
+	local sl = slotByDev[d]
+	if not sl or sl == "" then
+		sl = d
+	end
+	local cur = bestBySlot[sl]
+	if not cur then
+		bestBySlot[sl] = {dev = d, score = sc}
+	elseif sc > cur.score or (sc == cur.score and d > cur.dev) then
+		redis.call("ZREM", actKey, cur.dev)
+		bestBySlot[sl] = {dev = d, score = sc}
+	else
+		redis.call("ZREM", actKey, d)
+	end
+end
+
+redis.call("ZREMRANGEBYRANK", actKey, 0, -(maxKeep + 1))
+
+local actMembers = redis.call("ZRANGE", actKey, 0, -1)
+local liveDevs = {}
+for i = 1, #devMembers do
+	liveDevs[devMembers[i]] = true
+end
+for i = 1, #actMembers do
+	liveDevs[actMembers[i]] = true
+end
+for d, _ in pairs(slotByDev) do
+	if not liveDevs[d] then
+		redis.call("HDEL", slotKey, d)
+	end
+end
+
+local distinctCount = #actMembers
+
+redis.call("PEXPIRE", devKey, windowMs)
+redis.call("PEXPIRE", slotKey, windowMs)
+if #actMembers > 0 then
+	redis.call("PEXPIRE", actKey, windowMs)
+end
+local rawCount = #devMembers
+
+local busy = 0
+if distinctCount >= threshold then
+	redis.call("SET", busyKey, "1", "PX", windowMs)
+	busy = 1
+elseif redis.call("EXISTS", busyKey) == 1 then
+	busy = 1
+end
+
+return {rawCount, distinctCount, deviceActive, busy}
+`)
+
+// RecordEgressDedupActivity implements opentivec.EgressDeduplicationStore.
+func (s *Store) RecordEgressDedupActivity(ctx context.Context, owner, ipDigest, deviceDigest, slot string, window time.Duration, threshold int, minIntervals int, intervalStep time.Duration, now time.Time) (opentivec.EgressStats, error) {
+	if s.client == nil {
+		return opentivec.EgressStats{}, opentivec.ErrStoreUnavailable
+	}
+	if ipDigest == "" || deviceDigest == "" || window <= 0 || threshold <= 0 {
+		return opentivec.EgressStats{}, nil
+	}
+	if slot == "" {
+		slot = deviceDigest
+	}
+	if minIntervals < 1 {
+		minIntervals = 1
+	}
+	if minIntervals > maxEgressIntervals {
+		minIntervals = maxEgressIntervals
+	}
+	if intervalStep <= 0 {
+		if minIntervals <= 1 {
+			intervalStep = window
+		} else {
+			intervalStep = max(window/time.Duration(minIntervals+1), time.Second)
+		}
+	}
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+
+	stepMs := max(intervalStep.Milliseconds(), int64(1))
+	nowMs := now.UnixMilli()
+	cutoffMs := now.Add(-window).UnixMilli()
+	bucketID := nowMs / stepMs
+	maxKeep := max(minEgressTracked, threshold)
+	maxBktKeep := max(minEgressBucketsTracked, threshold*4)
+
+	keys := []string{
+		s.egressDevKey(owner, ipDigest),
+		s.egressActKey(owner, ipDigest),
+		s.egressBktKey(owner, ipDigest),
+		s.egressSlotKey(owner, ipDigest),
+		s.egressBusyKey(owner, ipDigest),
+	}
+	vals, err := recordEgressDedupScript.Run(ctx, s.client, keys,
+		deviceDigest, nowMs, cutoffMs, window.Milliseconds(), maxKeep, threshold, minIntervals, bucketID, maxBktKeep, stepMs, slot,
+	).Int64Slice()
+	if err != nil {
+		return opentivec.EgressStats{}, err
+	}
+	if len(vals) < 4 {
+		return opentivec.EgressStats{}, errors.New("opentivec/redis: unexpected egress dedup activity result")
+	}
+	return opentivec.EgressStats{
+		RawDevices:    int(vals[0]),
+		ActiveDevices: int(vals[1]),
+		DeviceActive:  vals[2] == 1,
+		Busy:          vals[3] == 1,
+	}, nil
+}
+
 // EgressStats implements opentivec.EgressActivityStore.
 func (s *Store) EgressStats(ctx context.Context, owner, ipDigest string, window time.Duration, now time.Time) (opentivec.EgressStats, error) {
 	if s.client == nil {
@@ -4638,14 +4890,29 @@ func (s *Store) EgressStats(ctx context.Context, owner, ipDigest string, window 
 	since := "(" + strconv.FormatInt(now.Add(-window).UnixMilli(), 10)
 	pipe := s.client.Pipeline()
 	rawCmd := pipe.ZCount(ctx, s.egressDevKey(owner, ipDigest), since, "+inf")
-	actCmd := pipe.ZCount(ctx, s.egressActKey(owner, ipDigest), since, "+inf")
+	actCmd := pipe.ZRangeByScore(ctx, s.egressActKey(owner, ipDigest), &goredis.ZRangeBy{Min: since, Max: "+inf"})
+	slotCmd := pipe.HGetAll(ctx, s.egressSlotKey(owner, ipDigest))
 	busyCmd := pipe.Exists(ctx, s.egressBusyKey(owner, ipDigest))
 	if _, err := pipe.Exec(ctx); err != nil {
 		return opentivec.EgressStats{}, err
 	}
+	actDevs := actCmd.Val()
+	slots := slotCmd.Val()
+	active := len(actDevs)
+	if len(slots) > 0 && len(actDevs) > 0 {
+		seen := make(map[string]struct{}, len(actDevs))
+		for _, dev := range actDevs {
+			sl := slots[dev]
+			if sl == "" {
+				sl = dev
+			}
+			seen[sl] = struct{}{}
+		}
+		active = len(seen)
+	}
 	return opentivec.EgressStats{
 		RawDevices:    int(rawCmd.Val()),
-		ActiveDevices: int(actCmd.Val()),
+		ActiveDevices: active,
 		Busy:          busyCmd.Val() > 0,
 	}, nil
 }
