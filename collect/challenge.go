@@ -1,0 +1,416 @@
+package collect
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"math/bits"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultChallengeTTL                 = time.Minute
+	defaultChallengeBaseDifficulty      = 12
+	defaultChallengeMaxDifficulty       = 20
+	defaultChallengeEscalationThreshold = 3
+	defaultChallengeRateWindow          = 10 * time.Minute
+	defaultMaxReportChallenges          = 10000
+	challengeClockSkew                  = 5 * time.Second
+	maxChallengeNonceLen                = 64
+)
+
+// ReportContext binds a report challenge to the request's scope and client network/stack traits.
+// Leaving a field empty omits that dimension from the binding.
+type ReportContext struct {
+	Owner     string
+	ClientIP  string
+	UserAgent string
+	JA4       string
+}
+
+// ReportVerifierOptions configures ReportVerifier challenge lifetime, PoW difficulty scaling,
+// bounded memory, and request-context bindings.
+type ReportVerifierOptions struct {
+	// TTL is how long an issued challenge remains valid. Defaults to 1 minute.
+	TTL time.Duration
+	// BaseDifficulty is the minimum leading zero bits required in the SHA-256 proof.
+	// Defaults to 12 (~4096 hashes; a few milliseconds in a browser).
+	// Set to a negative value to disable PoW while keeping one-time context-bound challenges.
+	BaseDifficulty int
+	// MaxDifficulty caps adaptive difficulty escalation for repeated challenges from one IP.
+	// Defaults to 20.
+	MaxDifficulty int
+	// EscalationThreshold is how many challenges a single IP may request within RateWindow
+	// before difficulty starts escalating (+1 bit every 2 extra requests). Defaults to 3.
+	EscalationThreshold int
+	// RateWindow is the sliding window for per-IP difficulty escalation. Defaults to 10 minutes.
+	RateWindow time.Duration
+	// MaxChallenges bounds active challenge entries per generation (two generations are kept).
+	// Defaults to 10000.
+	MaxChallenges int
+	// BindIP, BindUA, and BindJA4 control whether those ReportContext dimensions are bound
+	// into the challenge signature. Nil defaults to true.
+	BindIP  *bool
+	BindUA  *bool
+	BindJA4 *bool
+	// Now provides the current time. Defaults to time.Now.
+	Now func() time.Time
+}
+
+// ReportVerifier issues and verifies one-time, context-bound challenges with adaptive
+// proof-of-work over the reported features and embedded anomaly signals.
+//
+// Challenge state lives in process memory; multi-instance deployments should route a session's
+// challenge and finger reports to the same instance.
+type ReportVerifier struct {
+	secret              []byte
+	ttl                 time.Duration
+	baseDifficulty      int
+	maxDifficulty       int
+	escalationThreshold int
+	rateWindow          time.Duration
+	maxChallenges       int
+	bindIP              bool
+	bindUA              bool
+	bindJA4             bool
+	now                 func() time.Time
+
+	mu         sync.Mutex
+	active     map[string]reportChallengeEntry
+	old        map[string]reportChallengeEntry
+	rateActive map[string]*ipRateEntry
+	rateOld    map[string]*ipRateEntry
+}
+
+type reportChallengeEntry struct {
+	issuedAt   time.Time
+	difficulty int
+}
+
+type ipRateEntry struct {
+	windowStart time.Time
+	count       int
+}
+
+// NewReportVerifier creates a ReportVerifier keyed with secret. When secret is empty, a random
+// process-local key is generated.
+func NewReportVerifier(secret string, opts ...ReportVerifierOptions) *ReportVerifier {
+	var cfg ReportVerifierOptions
+	if len(opts) > 0 {
+		cfg = opts[0]
+	}
+
+	var key []byte
+	if secret != "" {
+		sum := sha256.Sum256([]byte("opentivec:report-verifier:" + secret))
+		key = sum[:]
+	} else {
+		key = make([]byte, 32)
+		_, _ = rand.Read(key)
+	}
+
+	ttl := cfg.TTL
+	if ttl <= 0 {
+		ttl = defaultChallengeTTL
+	}
+	baseDiff := cfg.BaseDifficulty
+	if baseDiff == 0 {
+		baseDiff = defaultChallengeBaseDifficulty
+	} else if baseDiff < 0 {
+		baseDiff = 0
+	}
+	maxDiff := cfg.MaxDifficulty
+	if maxDiff <= 0 {
+		maxDiff = defaultChallengeMaxDifficulty
+	}
+	if maxDiff > 32 {
+		maxDiff = 32
+	}
+	if baseDiff > maxDiff {
+		baseDiff = maxDiff
+	}
+	escThresh := cfg.EscalationThreshold
+	if escThresh <= 0 {
+		escThresh = defaultChallengeEscalationThreshold
+	}
+	rateWindow := cfg.RateWindow
+	if rateWindow <= 0 {
+		rateWindow = defaultChallengeRateWindow
+	}
+	maxCh := cfg.MaxChallenges
+	if maxCh <= 0 {
+		maxCh = defaultMaxReportChallenges
+	}
+	bindIP := cfg.BindIP == nil || *cfg.BindIP
+	bindUA := cfg.BindUA == nil || *cfg.BindUA
+	bindJA4 := cfg.BindJA4 == nil || *cfg.BindJA4
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	return &ReportVerifier{
+		secret:              key,
+		ttl:                 ttl,
+		baseDifficulty:      baseDiff,
+		maxDifficulty:       maxDiff,
+		escalationThreshold: escThresh,
+		rateWindow:          rateWindow,
+		maxChallenges:       maxCh,
+		bindIP:              bindIP,
+		bindUA:              bindUA,
+		bindJA4:             bindJA4,
+		now:                 nowFn,
+	}
+}
+
+// Issue creates a one-time challenge bound to ctx and returns (token, difficulty).
+// Repeated requests from the same ClientIP within RateWindow escalate difficulty up to MaxDifficulty.
+func (v *ReportVerifier) Issue(ctx ReportContext) (token string, difficulty int) {
+	if v == nil {
+		return "", 0
+	}
+	var rawID [16]byte
+	_, _ = rand.Read(rawID[:])
+	idHex := hex.EncodeToString(rawID[:])
+	now := v.now()
+
+	v.mu.Lock()
+	difficulty = v.nextDifficultyLocked(ctx.ClientIP, now)
+	if v.active == nil || len(v.active) >= v.maxChallenges {
+		v.active, v.old = make(map[string]reportChallengeEntry), v.active
+	}
+	v.active[idHex] = reportChallengeEntry{
+		issuedAt:   now,
+		difficulty: difficulty,
+	}
+	v.mu.Unlock()
+
+	payload := idHex + "." + strconv.FormatInt(now.Unix(), 10) + "." + strconv.Itoa(difficulty)
+	sig := v.signChallenge(payload, v.contextBinding(ctx))
+	return payload + "." + sig, difficulty
+}
+
+// Verify validates that token was issued by v for ctx, has not expired or been consumed yet,
+// and that nonce satisfies the PoW target over (token, rawFeatures, canonicalSignals).
+// On success, the challenge is atomically consumed so it cannot be replayed.
+func (v *ReportVerifier) Verify(ctx ReportContext, token, nonce, rawFeatures, canonicalSignals string) bool {
+	if v == nil || token == "" || len(nonce) > maxChallengeNonceLen {
+		return false
+	}
+	idHex, issuedUnix, difficulty, sig, ok := parseChallengeToken(token)
+	if !ok {
+		return false
+	}
+	now := v.now()
+	issuedAt := time.Unix(issuedUnix, 0)
+	if now.Sub(issuedAt) > v.ttl || issuedAt.Sub(now) > challengeClockSkew {
+		return false
+	}
+	payload := token[:len(token)-len(sig)-1]
+	expectedSig := v.signChallenge(payload, v.contextBinding(ctx))
+	if !hmac.Equal([]byte(sig), []byte(expectedSig)) {
+		return false
+	}
+	if difficulty > 0 {
+		if nonce == "" || !verifyProofOfWork(token, rawFeatures, canonicalSignals, nonce, difficulty) {
+			return false
+		}
+	}
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if entry, found := v.active[idHex]; found {
+		delete(v.active, idHex)
+		return now.Sub(entry.issuedAt) <= v.ttl && entry.difficulty == difficulty
+	}
+	if entry, found := v.old[idHex]; found {
+		delete(v.old, idHex)
+		return now.Sub(entry.issuedAt) <= v.ttl && entry.difficulty == difficulty
+	}
+	return false
+}
+
+// SolveReportChallenge finds a hex nonce satisfying the SHA-256 leading-zero-bit difficulty
+// over (token, rawFeatures, canonicalSignals). Intended for tests and Go clients.
+func SolveReportChallenge(token, rawFeatures, canonicalSignals string, difficulty int) string {
+	if difficulty <= 0 {
+		return "0"
+	}
+	prefix := challengePoWPrefix(token, rawFeatures, canonicalSignals)
+	var buf []byte
+	for n := uint64(0); ; n++ {
+		nonce := strconv.FormatUint(n, 16)
+		buf = append(buf[:0], prefix...)
+		buf = append(buf, nonce...)
+		sum := sha256.Sum256(buf)
+		if hasLeadingZeroBits(sum[:], difficulty) {
+			return nonce
+		}
+	}
+}
+
+// CanonicalSignals produces the deterministic canonical representation of embedded signals
+// covered by the challenge proof-of-work. Both Go and collector.js implement this exact format:
+//   - empty slice -> ""
+//   - each signal -> "action" or "action?k1=v1&k2=v2" (detail keys sorted lexicographically)
+//   - entries joined by "\n"
+func CanonicalSignals(signals []ReportSignal) string {
+	if len(signals) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, sig := range signals {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(sig.Action)
+		if len(sig.Detail) == 0 {
+			continue
+		}
+		keys := make([]string, 0, len(sig.Detail))
+		for k := range sig.Detail {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		b.WriteByte('?')
+		for j, k := range keys {
+			if j > 0 {
+				b.WriteByte('&')
+			}
+			b.WriteString(k)
+			b.WriteByte('=')
+			b.WriteString(sig.Detail[k])
+		}
+	}
+	return b.String()
+}
+
+func (v *ReportVerifier) nextDifficultyLocked(clientIP string, now time.Time) int {
+	if v.baseDifficulty <= 0 {
+		return 0
+	}
+	ipKey := strings.TrimSpace(clientIP)
+	if ipKey == "" {
+		return v.baseDifficulty
+	}
+	if v.rateActive == nil || len(v.rateActive) >= v.maxChallenges {
+		v.rateActive, v.rateOld = make(map[string]*ipRateEntry), v.rateActive
+	}
+	entry := v.rateActive[ipKey]
+	if entry == nil {
+		if old := v.rateOld[ipKey]; old != nil && now.Sub(old.windowStart) < v.rateWindow {
+			entry = &ipRateEntry{windowStart: old.windowStart, count: old.count}
+		} else {
+			entry = &ipRateEntry{windowStart: now}
+		}
+		v.rateActive[ipKey] = entry
+	}
+	if now.Sub(entry.windowStart) >= v.rateWindow {
+		entry.windowStart = now
+		entry.count = 0
+	}
+	entry.count++
+	if entry.count <= v.escalationThreshold {
+		return v.baseDifficulty
+	}
+	extra := (entry.count - v.escalationThreshold + 1) / 2
+	return min(v.baseDifficulty+extra, v.maxDifficulty)
+}
+
+func (v *ReportVerifier) contextBinding(ctx ReportContext) string {
+	var b strings.Builder
+	b.WriteString(strings.ToLower(strings.TrimSpace(ctx.Owner)))
+	b.WriteByte(0)
+	if v.bindIP {
+		b.WriteString(strings.TrimSpace(ctx.ClientIP))
+	}
+	b.WriteByte(0)
+	if v.bindUA {
+		b.WriteString(strings.TrimSpace(ctx.UserAgent))
+	}
+	b.WriteByte(0)
+	if v.bindJA4 {
+		b.WriteString(NormalizeJA4Stable(ctx.JA4))
+	}
+	return b.String()
+}
+
+func (v *ReportVerifier) signChallenge(payload, binding string) string {
+	mac := hmac.New(sha256.New, v.secret)
+	_, _ = mac.Write([]byte(payload))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(binding))
+	return hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
+func parseChallengeToken(token string) (idHex string, issuedUnix int64, difficulty int, sig string, ok bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 4 || len(parts[0]) != 32 || len(parts[3]) != 32 {
+		return "", 0, 0, "", false
+	}
+	if !isLowerHexStr(parts[0]) || !isLowerHexStr(parts[3]) {
+		return "", 0, 0, "", false
+	}
+	issued, err1 := strconv.ParseInt(parts[1], 10, 64)
+	diff, err2 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || diff < 0 || diff > 32 {
+		return "", 0, 0, "", false
+	}
+	return parts[0], issued, diff, parts[3], true
+}
+
+func isLowerHexStr(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func challengePoWPrefix(token, rawFeatures, canonicalSignals string) []byte {
+	out := make([]byte, 0, len(token)+len(rawFeatures)+len(canonicalSignals)+4)
+	out = append(out, token...)
+	out = append(out, 0)
+	out = append(out, rawFeatures...)
+	out = append(out, 0)
+	out = append(out, canonicalSignals...)
+	out = append(out, 0)
+	return out
+}
+
+func verifyProofOfWork(token, rawFeatures, canonicalSignals, nonce string, difficulty int) bool {
+	if difficulty <= 0 {
+		return true
+	}
+	buf := append(challengePoWPrefix(token, rawFeatures, canonicalSignals), nonce...)
+	sum := sha256.Sum256(buf)
+	return hasLeadingZeroBits(sum[:], difficulty)
+}
+
+func hasLeadingZeroBits(hash []byte, difficulty int) bool {
+	fullBytes := difficulty / 8
+	remBits := difficulty % 8
+	if fullBytes > len(hash) {
+		return false
+	}
+	for i := 0; i < fullBytes; i++ {
+		if hash[i] != 0 {
+			return false
+		}
+	}
+	if remBits == 0 {
+		return true
+	}
+	if fullBytes >= len(hash) {
+		return false
+	}
+	return bits.LeadingZeros8(hash[fullBytes]) >= remBits
+}

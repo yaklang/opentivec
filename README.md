@@ -81,14 +81,18 @@ func main() {
 }
 ```
 
-### Evaluation errors
+### Evaluation errors and hardening
 
 `Handler.Middleware` allows a request when `Engine.Evaluate` returns an error, for example after a store timeout. Set `OnError` to log or count these errors. Set `FailClosed` to reject the affected requests with HTTP 503 instead:
 
 ```go
 otv.OnError = func(r *http.Request, err error) { log.Printf("opentivec: %v", err) }
 otv.FailClosed = true
+otv.AllowedHosts = []string{"example.com", "*.app.example.com"} // 421 Misdirected Request otherwise
+otv.ReportVerifier = collect.NewReportVerifier(secret)          // one-time context-bound PoW on /otv/report
 ```
+
+- **Report challenges & bundled anti-fingerprint probes**: `collector.js` bundles static anti-fingerprint probes (`canvas_noise`, `env_mismatch`, `worker_mismatch`, `proto_tamper`, `webdriver`, `chrome_inconsistent`, `gpu_os_mismatch`, `engine_mismatch`) directly into the `finger` report so dropping `type:"abnormal"` requests cannot hide them, and attributes them atomically to the issued credential via `Engine.ReportSignalClaims`. Setting `Handler.ReportVerifier` requires each `finger` report to solve a one-time, context-bound (owner, client IP, User-Agent, stable JA4) adaptive proof-of-work covering both `f` and the bundled `signals`; stripping signals or replaying proofs returns HTTP 403 without issuing a credential.
 
 ### Redis Store (`store/redis`)
 

@@ -19,8 +19,12 @@ const (
 	ReportTypeAbnormal = "abnormal"
 	// ReportTypeWebRTC identifies the public address that a STUN server saw for the browser.
 	ReportTypeWebRTC = "webrtc"
+	// ReportTypeChallenge requests a one-time report challenge when ReportVerifier is enabled.
+	ReportTypeChallenge = "challenge"
 	// MaxReportBytes is the maximum allowed JSON request body size for browser reports.
 	MaxReportBytes = 16 << 10
+	// maxEmbeddedSignals caps how many anti-fingerprint signals may be bundled inside one finger report.
+	maxEmbeddedSignals = 32
 )
 
 // DefaultAllowedSignals is the default set of browser-reported anomaly signal names.
@@ -36,12 +40,21 @@ var DefaultAllowedSignals = map[string]bool{
 	"robotic_input":       true,
 }
 
+// ReportSignal represents one validated anomaly signal bundled inside a finger report.
+type ReportSignal struct {
+	Action string            `json:"action"`
+	Detail map[string]string `json:"detail,omitempty"`
+}
+
 // Report represents a validated browser collector report payload.
 type Report struct {
 	Type         string               `json:"type"`
 	RawFeatures  string               `json:"raw_features,omitempty"`
 	Features     fingerprint.Features `json:"features,omitempty"`
 	RestoreToken string               `json:"restore_token,omitempty"`
+	Signals      []ReportSignal       `json:"signals,omitempty"`
+	Challenge    string               `json:"challenge,omitempty"`
+	Nonce        string               `json:"nonce,omitempty"`
 	Action       string               `json:"action,omitempty"`
 	Detail       map[string]string    `json:"detail,omitempty"`
 	Address      string               `json:"address,omitempty"`
@@ -51,9 +64,12 @@ type Report struct {
 type wireReportPayload struct {
 	Type    string            `json:"type"`
 	Data    map[string]string `json:"data"`
+	Signals []json.RawMessage `json:"signals"`
 	F       string            `json:"f"`
 	Restore string            `json:"restore"`
 	Action  string            `json:"action"`
+	C       string            `json:"c"`
+	N       string            `json:"n"`
 }
 
 // ParseReport validates and decodes an incoming POST /otv/report HTTP request independently
@@ -92,9 +108,25 @@ func ParseReport(
 	}
 
 	switch payload.Type {
+	case ReportTypeChallenge:
+		return Report{Type: ReportTypeChallenge}, http.StatusOK, nil
+
 	case ReportTypeFinger:
 		rawFeatures := fieldOrData(payload.F, payload.Data, "f")
 		restore := fieldOrData(payload.Restore, payload.Data, "restore")
+		challenge := strings.TrimSpace(fieldOrData(payload.C, payload.Data, "c"))
+		nonce := strings.TrimSpace(fieldOrData(payload.N, payload.Data, "n"))
+		if len(challenge) > 128 || len(nonce) > maxChallengeNonceLen {
+			return Report{}, http.StatusBadRequest, errors.New("collect: invalid challenge field")
+		}
+		allow := allowedSignals
+		if len(allow) == 0 {
+			allow = DefaultAllowedSignals
+		}
+		signals, err := parseEmbeddedSignals(payload.Signals, allow)
+		if err != nil {
+			return Report{}, http.StatusBadRequest, err
+		}
 		if profile == nil {
 			profile = fingerprint.DefaultBrowserProfile()
 		}
@@ -104,6 +136,9 @@ func ParseReport(
 			RawFeatures:  rawFeatures,
 			Features:     features,
 			RestoreToken: restore,
+			Signals:      signals,
+			Challenge:    challenge,
+			Nonce:        nonce,
 		}, http.StatusOK, nil
 
 	case ReportTypeAbnormal:
@@ -179,4 +214,44 @@ func fieldOrData(top string, data map[string]string, key string) string {
 		return v
 	}
 	return top
+}
+
+func parseEmbeddedSignals(raw []json.RawMessage, allow map[string]bool) ([]ReportSignal, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > maxEmbeddedSignals {
+		return nil, errors.New("collect: too many embedded signals")
+	}
+	out := make([]ReportSignal, 0, len(raw))
+	for _, item := range raw {
+		var action string
+		var detail map[string]string
+		if err := json.Unmarshal(item, &action); err == nil {
+			action = strings.TrimSpace(action)
+		} else {
+			var obj map[string]string
+			if err := json.Unmarshal(item, &obj); err != nil {
+				return nil, errors.New("collect: invalid embedded signal")
+			}
+			action = strings.TrimSpace(obj["action"])
+			if len(obj) > 1 {
+				detail = make(map[string]string, len(obj)-1)
+				for k, v := range obj {
+					if k == "action" {
+						continue
+					}
+					detail[k] = v
+				}
+				if len(detail) == 0 {
+					detail = nil
+				}
+			}
+		}
+		if !allow[action] {
+			return nil, errors.New("collect: disallowed embedded signal action")
+		}
+		out = append(out, ReportSignal{Action: action, Detail: detail})
+	}
+	return out, nil
 }

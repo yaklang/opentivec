@@ -507,6 +507,76 @@ func TestCheckHTTPHeaderConsistency(t *testing.T) {
 			wantMatch:  true,
 			wantReason: "invalid_sec_fetch_site",
 		},
+		{
+			name: "sec-ch-ua-platform sent with firefox UA",
+			headers: map[string]string{
+				"User-Agent":         firefoxUA,
+				"Sec-CH-UA-Platform": `"Windows"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_for_non_chromium",
+		},
+		{
+			name: "sec-ch-ua-mobile sent with safari UA",
+			headers: map[string]string{
+				"User-Agent":       safariUA,
+				"Sec-CH-UA-Mobile": `?0`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_for_non_chromium",
+		},
+		{
+			name: "sec-ch-ua major version contradicts chrome UA",
+			headers: map[string]string{
+				"User-Agent": chromeWinUA,
+				"Sec-CH-UA":  `"Chromium";v="110", "Google Chrome";v="110", "Not=A?Brand";v="99"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_version_mismatch",
+		},
+		{
+			name: "sec-ch-ua minor drift within 2 major versions is allowed",
+			headers: map[string]string{
+				"User-Agent": chromeWinUA,
+				"Sec-CH-UA":  `"Chromium";v="130", "Google Chrome";v="130", "Not=A?Brand";v="99"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "edge brand in sec-ch-ua contradicts plain chrome UA",
+			headers: map[string]string{
+				"User-Agent": chromeWinUA,
+				"Sec-CH-UA":  `"Chromium";v="131", "Microsoft Edge";v="131"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_brand_mismatch",
+		},
+		{
+			name: "google chrome brand in sec-ch-ua contradicts edge UA",
+			headers: map[string]string{
+				"User-Agent": chromeWinUA + " Edg/131.0.0.0",
+				"Sec-CH-UA":  `"Chromium";v="131", "Google Chrome";v="131"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_brand_mismatch",
+		},
+		{
+			name: "valid edge sec-ch-ua matches edge UA",
+			headers: map[string]string{
+				"User-Agent": chromeWinUA + " Edg/131.0.0.0",
+				"Sec-CH-UA":  `"Chromium";v="131", "Microsoft Edge";v="131"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "invalid sec-fetch-mode value",
+			headers: map[string]string{
+				"User-Agent":     chromeWinUA,
+				"Sec-Fetch-Mode": "script-fetch",
+			},
+			wantMatch:  true,
+			wantReason: "invalid_sec_fetch_mode",
+		},
 	}
 
 	if mismatch, reason := CheckHTTPHeaderConsistency(nil); mismatch || reason != "" {

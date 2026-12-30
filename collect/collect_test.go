@@ -198,3 +198,37 @@ func TestParseWebRTCReport(t *testing.T) {
 		t.Fatalf("overlong proof: code=%d err=%v", code, err)
 	}
 }
+
+func TestParseReportChallengeAndEmbeddedSignals(t *testing.T) {
+	// 1. Challenge request
+	reqCh := httptest.NewRequest(http.MethodPost, "https://example.com/otv/report",
+		strings.NewReader(`{"type":"challenge"}`))
+	reqCh.Header.Set("Content-Type", "application/json")
+	repCh, code, err := ParseReport(reqCh, nil, "example.com", nil)
+	if err != nil || code != http.StatusOK || repCh.Type != ReportTypeChallenge {
+		t.Fatalf("challenge parse: rep=%+v code=%d err=%v", repCh, code, err)
+	}
+
+	// 2. Finger report with challenge, nonce, and embedded signals (string + object)
+	body := `{"type":"finger","data":{"f":"gl:a1b2c3d4","c":"tok-1","n":"1a"},"signals":["webdriver",{"action":"engine_mismatch","claim":"firefox","engine":"v8"}]}`
+	reqF := httptest.NewRequest(http.MethodPost, "https://example.com/otv/report", strings.NewReader(body))
+	reqF.Header.Set("Content-Type", "application/json")
+	repF, code, err := ParseReport(reqF, nil, "example.com", nil)
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("finger embedded signals: code=%d err=%v", code, err)
+	}
+	if repF.Challenge != "tok-1" || repF.Nonce != "1a" || len(repF.Signals) != 2 {
+		t.Fatalf("unexpected finger report: %+v", repF)
+	}
+	if repF.Signals[0].Action != "webdriver" || repF.Signals[1].Action != "engine_mismatch" || repF.Signals[1].Detail["claim"] != "firefox" {
+		t.Fatalf("unexpected embedded signals: %+v", repF.Signals)
+	}
+
+	// 3. Disallowed embedded signal -> 400
+	reqBad := httptest.NewRequest(http.MethodPost, "https://example.com/otv/report",
+		strings.NewReader(`{"type":"finger","data":{"f":"gl:a1b2c3d4"},"signals":["evil_signal"]}`))
+	reqBad.Header.Set("Content-Type", "application/json")
+	if _, code, err := ParseReport(reqBad, nil, "example.com", nil); err == nil || code != http.StatusBadRequest {
+		t.Fatalf("disallowed embedded signal: code=%d err=%v", code, err)
+	}
+}
