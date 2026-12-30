@@ -413,26 +413,35 @@ func TestSimilaritySummaryAndPrivacy(t *testing.T) {
 		}
 	}
 
-	// 3. Cross-browser same machine (no alike visit): returns target="machine" with NO numeric score
-	// or detail so another credential's features cannot be probed even after machine linking.
+	// 3. Cross-browser same machine (no alike visit): compares directly against the linked peer so
+	// the UI shows the fingerprint ring diff, small preview, and weighted similarity breakdown,
+	// while keeping the peer's raw values and differing digests hidden.
 	ff := maps.Clone(phone)
 	ff["pf"], ff["tz"], ff["sc"], ff["pr"] = "pf1", "tz1", "sc1", "pr1"
+	v1WithVal := v1
+	v1WithVal.values = map[string]string{"gl": "secret-gpu-name", "pf": "Win32"}
 	vFF := visit{id: "vff", at: now.Add(3 * time.Minute), ip: exit, device: "dff", credential: "cff", stun: []string{exit}, peers: []string{"d1"}, features: ff}
-	rMach := buildReport(vFF, []visit{v1, vFF})
-	if rMach.Similarity == nil || rMach.Similarity.Target != "machine" || rMach.Similarity.Score != nil || rMach.Similarity.Detail != nil || rMach.Compared != "" {
-		t.Fatalf("machine similarity mismatch: sim=%+v compared=%q", rMach.Similarity, rMach.Compared)
+	rMach := buildReport(vFF, []visit{v1WithVal, vFF})
+	if rMach.Similarity == nil || rMach.Similarity.Target != "machine" || rMach.Similarity.Score == nil || rMach.Similarity.Detail == nil || rMach.Compared == "" {
+		t.Fatalf("machine similarity should include diff & breakdown: sim=%+v compared=%q", rMach.Similarity, rMach.Compared)
 	}
-	// Probing a single feature (matching vs wrong) after linking must produce byte-identical JSON.
-	probeMatch := maps.Clone(ff)
-	probeMatch["gl"] = "g1"
-	probeMiss := maps.Clone(ff)
-	probeMiss["gl"] = "wrong"
-	vMachHit := visit{id: "vmh", at: now.Add(4 * time.Minute), ip: exit, device: "dmh", credential: "cmh", stun: []string{exit}, peers: []string{"d1"}, features: probeMatch}
-	vMachMiss := visit{id: "vmm", at: now.Add(4 * time.Minute), ip: exit, device: "dmm", credential: "cmm", stun: []string{exit}, peers: []string{"d1"}, features: probeMiss}
-	rawMachHit, _ := json.Marshal(buildReport(vMachHit, []visit{v1, vMachHit}).Similarity)
-	rawMachMiss, _ := json.Marshal(buildReport(vMachMiss, []visit{v1, vMachMiss}).Similarity)
-	if string(rawMachHit) != string(rawMachMiss) || strings.Contains(string(rawMachHit), `"score"`) || strings.Contains(string(rawMachHit), `"detail"`) {
-		t.Fatalf("machine similarity oracle detected: hit=%s miss=%s", rawMachHit, rawMachMiss)
+	if rMach.Similarity.MeetsScore || rMach.Similarity.Detail.Equal != 7 || rMach.Similarity.Detail.Common != 24 {
+		t.Fatalf("machine similarity breakdown mismatch: %+v", rMach.Similarity.Detail)
+	}
+	sameCount, changedCount := 0, 0
+	for _, f := range rMach.Features {
+		switch f.State {
+		case "same":
+			sameCount++
+		case "changed":
+			changedCount++
+		}
+		if f.State != "" && (!f.Previous.Hidden || f.Previous.Value != "" || f.Previous.Digest != "") {
+			t.Fatalf("linked peer raw value/digest leaked on feature %s: %+v", f.Code, f.Previous)
+		}
+	}
+	if sameCount != 7 || changedCount != 17 {
+		t.Fatalf("machine feature diff counts = (%d same, %d changed), want (7, 17)", sameCount, changedCount)
 	}
 
 	// 3c. Consistency when both an alike visitor AND a cross-engine machine peer exist:
@@ -602,11 +611,14 @@ func TestDualScreenShellAndNoSTUNFallback(t *testing.T) {
 	if countNetBuild(repChrome.Dossier) != 1 {
 		t.Fatalf("Chrome (no STUN) dossier want 1 Possible net_build entry, got %+v", repChrome.Dossier)
 	}
-	if repChrome.Similarity == nil || repChrome.Similarity.Target != "net_build" || repChrome.Similarity.Score != nil || repChrome.Similarity.Detail != nil {
-		t.Fatalf("no-STUN net_build similarity must stay scoreless: %+v", repChrome.Similarity)
+	if repChrome.Similarity == nil || repChrome.Similarity.Target != "net_build" || repChrome.Similarity.Score == nil || repChrome.Similarity.Detail == nil || repChrome.Compared == "" {
+		t.Fatalf("no-STUN net_build similarity should include diff & breakdown: sim=%+v compared=%q", repChrome.Similarity, repChrome.Compared)
 	}
-	if !strings.Contains(repChrome.Prompt, "未拿到完整 UDP 出口，靠公网出口与核心硬件关联") {
-		t.Fatalf("prompt missing honest net_build similarity note: %s", repChrome.Prompt)
+	if repChrome.Similarity.Detail.Equal != 16 || repChrome.Similarity.Detail.Common != 25 || repChrome.Similarity.Detail.WeightEqual != 36 || repChrome.Similarity.Detail.WeightTotal != 51 {
+		t.Fatalf("no-STUN net_build breakdown mismatch: %+v", repChrome.Similarity.Detail)
+	}
+	if !strings.Contains(repChrome.Prompt, "71%") || !strings.Contains(repChrome.Prompt, "未拿到完整 UDP 出口，靠公网出口与核心硬件关联") {
+		t.Fatalf("prompt missing detailed net_build similarity note: %s", repChrome.Prompt)
 	}
 	// Earlier visit must NOT learn of later arrivals (prevents arrival-time leak on /dossier polling).
 	if countNetBuild(buildDossier(vWeChat, []visit{vWeChat, vChromeNoSTUN})) != 0 {

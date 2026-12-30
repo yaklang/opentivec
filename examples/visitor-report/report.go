@@ -165,10 +165,6 @@ func buildReport(v visit, all []visit) report {
 	if best != nil && !best.alike {
 		best = nil // somebody else
 	}
-	compared := last
-	if compared == nil && best != nil {
-		compared = &best.visit
-	}
 	vector := vec.Extract128(vec.Input{
 		Observation: v.obs, HeaderOrder: v.obs.HTTP.HeaderOrder, JA4: v.obs.JA4, TCP: v.obs.TCP,
 		Features: v.features, Signals: v.decision.Signals, ChurnCount: v.churn,
@@ -178,22 +174,51 @@ func buildReport(v visit, all []visit) report {
 	})
 	prediction := classifier.Predict(vector)
 
-	dossierEntries, linked, hasNetBuild := dossierWithLinkedCount(v, all)
+	dossierEntries, linked, netBuildPeer := dossierWithLinkedCount(v, all)
+	hasNetBuild := netBuildPeer != nil
+
+	// Pick one comparison target for the fingerprint rings, small preview, feature table, and
+	// similarity card so they always describe the same visit:
+	//   self -> alike -> STUN-linked machine peer -> same-IP no-STUN peer -> none.
+	var compared *visit
+	var comparedLabel string
+	var sim *similarity
+	switch {
+	case last != nil:
+		compared = last
+		if len(last.features) > 0 {
+			comparedLabel = ago(v.at.Sub(last.at)) + "，编号 " + short(last.device)
+		}
+		sim = buildSimilarityFor(v.features, "self", "与上次的你", last.features)
+	case best != nil:
+		compared = &best.visit
+		comparedLabel = "指纹很像的一位旧访客"
+		sim = buildSimilarityFor(v.features, "alike", "与相近旧访客", best.visit.features)
+	case len(v.features) > 0:
+		if peer := linkedMachinePeer(v, past); peer != nil {
+			compared = peer
+			comparedLabel = "同机关联的另一浏览器"
+			sim = buildSimilarityFor(v.features, "machine", "与同机关联来访", peer.features)
+		} else if netBuildPeer != nil && len(netBuildPeer.features) > 0 {
+			compared = netBuildPeer
+			comparedLabel = "同网络关联的另一浏览器"
+			sim = buildSimilarityFor(v.features, "net_build", "与同网络关联来访", netBuildPeer.features)
+		} else {
+			sim = &similarity{Target: "none", Label: "未命中历史记录", Threshold: fingerprint.SameThreshold}
+		}
+	}
 
 	r := report{
 		Headline:   headline(v, seen, linked, best, hasNetBuild),
 		Dossier:    dossierEntries,
 		Identity:   identityBlocks(v),
-		Similarity: buildSimilarity(v, past, last, best, hasNetBuild),
+		Similarity: sim,
 		Sections:   []section{connectionSection(v, mismatch), browserSection(v), behaviorSection(v), verdictSection(v, prediction)},
 		Features:   features(v, compared),
 		Findings:   findings(v, mismatch),
 	}
 	if compared != nil && len(compared.features) > 0 {
-		r.Compared = "指纹很像的一位旧访客"
-		if compared.sameCredential(v) {
-			r.Compared = ago(v.at.Sub(compared.at)) + "，编号 " + short(compared.device)
-		}
+		r.Compared = comparedLabel
 	}
 	for _, t := range vec.AllEntityTypes() {
 		r.Scores = append(r.Scores, score{entityNames[t], prediction.Scores[t]})
@@ -484,18 +509,31 @@ func prompt(v visit, r report) string {
 	if s := r.Similarity; s != nil {
 		thr := int(math.Round(s.Threshold * 100))
 		switch {
+		case s.Score != nil && s.Detail != nil:
+			d := s.Detail
+			pct := displaySimPct(*s.Score, s.Threshold, s.MeetsScore)
+			extra := ""
+			switch s.Target {
+			case "machine":
+				extra = "；靠 UDP 出口与系统环境关联"
+				if !s.MeetsScore {
+					extra = "；跨浏览器静态指纹偏低，靠 UDP 出口与系统环境关联"
+				}
+			case "net_build":
+				extra = "；未拿到完整 UDP 出口，靠公网出口与核心硬件关联"
+				if !s.MeetsScore {
+					extra = "；跨浏览器静态指纹偏低，未拿到完整 UDP 出口，靠公网出口与核心硬件关联"
+				}
+			}
+			line("指纹相似度", fmt.Sprintf("%s %d%%（%d/%d 项相同，权重 %d/%d，硬件 %d/%d · 渲染 %d/%d · 设置 %d/%d%s）",
+				s.Label, pct, d.Equal, d.Common, d.WeightEqual, d.WeightTotal,
+				d.Tiers[0][0], d.Tiers[0][1], d.Tiers[1][0], d.Tiers[1][1], d.Tiers[2][0], d.Tiers[2][1], extra))
 		case s.Target == "machine":
 			line("指纹相似度", s.Label+"（跨浏览器静态指纹差异大，靠 UDP 出口与系统环境关联）")
 		case s.Target == "net_build":
 			line("指纹相似度", s.Label+"（跨浏览器静态指纹差异大，未拿到完整 UDP 出口，靠公网出口与核心硬件关联）")
-		case s.Score == nil || s.Detail == nil:
-			line("指纹相似度", fmt.Sprintf("%s（未达到 %d%% 关联阈值或核心硬件一致条件）", s.Label, thr))
 		default:
-			d := s.Detail
-			pct := displaySimPct(*s.Score, s.Threshold, s.MeetsScore)
-			line("指纹相似度", fmt.Sprintf("%s %d%%（%d/%d 项相同，权重 %d/%d，硬件 %d/%d · 渲染 %d/%d · 设置 %d/%d）",
-				s.Label, pct, d.Equal, d.Common, d.WeightEqual, d.WeightTotal,
-				d.Tiers[0][0], d.Tiers[0][1], d.Tiers[1][0], d.Tiers[1][1], d.Tiers[2][0], d.Tiers[2][1]))
+			line("指纹相似度", fmt.Sprintf("%s（未达到 %d%% 关联阈值或核心硬件一致条件）", s.Label, thr))
 		}
 	}
 	b.WriteString("\n## 规则发现\n")
@@ -534,45 +572,22 @@ func displaySimPct(score, threshold float64, meets bool) int {
 	return pct
 }
 
-// buildSimilarity summarizes the weighted fingerprint score for the UI.
-// Priority matches `compared` (self -> alike) so the sidebar card, small fingerprint, and
-// feature table always describe the same visit. Cross-browser machine peers (when no alike
-// visit exists) and unlinked visitors receive no numeric score at all, eliminating feature-
-// probing side channels against other credentials' fingerprints.
-func buildSimilarity(v visit, past []visit, last *visit, best *match, hasNetBuild bool) *similarity {
-	if len(v.features) == 0 {
+// buildSimilarityFor computes the weighted fingerprint similarity against one resolved comparison
+// target (self, alike, machine, or net_build). Unlinked visitors never call this and receive a
+// scoreless "none" summary, preventing single-feature probing across the store.
+func buildSimilarityFor(cur fingerprint.Features, target, label string, other fingerprint.Features) *similarity {
+	if len(cur) == 0 {
 		return nil
 	}
-	if last != nil && len(last.features) > 0 {
-		if s := detailedSimilarity("self", "与上次的你", v.features, last.features); s != nil {
+	if len(other) > 0 {
+		if s := detailedSimilarity(target, label, cur, other); s != nil {
 			return s
 		}
+	}
+	if target == "self" {
 		return &similarity{Target: "none", Label: "暂无法比对", Threshold: fingerprint.SameThreshold}
 	}
-	if best != nil && len(best.visit.features) > 0 {
-		if s := detailedSimilarity("alike", "与相近旧访客", v.features, best.visit.features); s != nil {
-			return s
-		}
-	}
-	if peer := linkedMachinePeer(v, past); peer != nil {
-		return &similarity{
-			Target:    "machine",
-			Label:     "与同机关联来访",
-			Threshold: fingerprint.SameThreshold,
-		}
-	}
-	if hasNetBuild {
-		return &similarity{
-			Target:    "net_build",
-			Label:     "与同网络硬件一致来访",
-			Threshold: fingerprint.SameThreshold,
-		}
-	}
-	return &similarity{
-		Target:    "none",
-		Label:     "未命中历史记录",
-		Threshold: fingerprint.SameThreshold,
-	}
+	return &similarity{Target: target, Label: label, Threshold: fingerprint.SameThreshold}
 }
 
 func detailedSimilarity(target, label string, a, b fingerprint.Features) *similarity {

@@ -220,7 +220,11 @@
         const [[hEq, hAll], [mEq, mAll], [lEq, lAll]] = d.tiers;
         body.append(el("div", "soft sim-tiers", `硬件 ${hEq}/${hAll} · 渲染 ${mEq}/${mAll} · 设置 ${lEq}/${lAll}`));
       }
-      if (sim.hardwareCore && !sim.meetsScore) {
+      if (sim.target === "machine") {
+        body.append(el("div", "note", "跨浏览器靠 UDP 出口与系统环境关联"));
+      } else if (sim.target === "net_build") {
+        body.append(el("div", "note", "未拿到完整 UDP 出口，靠公网出口与核心硬件关联"));
+      } else if (sim.hardwareCore && !sim.meetsScore) {
         body.append(el("div", "note", "核心硬件与音频一致"));
       }
     }
@@ -261,7 +265,7 @@
     return node;
   }
 
-  function renderValue(f) {
+  function renderValue(f, peerOther) {
     const text = f.value || (f.digest ? "页面没有记下原文" : "没有读到");
     const value = el("div", f.value ? "mono" : "soft", clip(text, 200));
     const out = el("div", "", value);
@@ -281,7 +285,7 @@
     }
     if (f.code === "au" && source) out.prepend(renderWave(source));
     if (f.note) out.append(el("div", "note", f.note));
-    if (f.state === "changed") out.append(el("div", "was", f.previous.hidden ? "和那位旧访客不同" : `上次：${clip(f.previous.value || "没有读到", 200)}`));
+    if (f.state === "changed") out.append(el("div", "was", f.previous.hidden ? (peerOther ? "和关联到的另一浏览器不同" : "和那位旧访客不同") : `上次：${clip(f.previous.value || "没有读到", 200)}`));
     return out;
   }
 
@@ -289,16 +293,18 @@
     const present = features.filter((f) => f.digest).length;
     const changed = features.filter((f) => f.state === "changed").length;
     const compared = features.some((f) => f.state);
-    const aligned = compared && sim && (sim.target === "self" || sim.target === "alike") && typeof sim.score === "number" && sim.detail;
+    const peerOther = Boolean(sim && (sim.target === "machine" || sim.target === "net_build"));
+    const aligned = compared && sim && (sim.target === "self" || sim.target === "alike" || peerOther) && typeof sim.score === "number" && sim.detail;
     const simNote = aligned ? `，加权相似度 ${simPct(sim)}%（权重 ${sim.detail.weightEqual}/${sim.detail.weightTotal}）` : "";
+    const targetName = !isSomebodyElse(features) ? "上次" : peerOther ? "关联到的另一浏览器" : "那位旧访客";
     const groups = [[3, "最可靠"], [2, "较可靠"], [1, "容易变"]];
     return el("section", "",
       el("h2", "", "26 项特征"),
-      el("p", "soft", `读到 ${present} 项${compared ? `，和${isSomebodyElse(features) ? "那位旧访客" : "上次"}比${changed ? `有 ${changed} 项不同` : "没有不同"}` : ""}${simNote}。左边是名字，中间是浏览器给的原始值，右边是用来比对的摘要。`),
+      el("p", "soft", `读到 ${present} 项${compared ? `，和${targetName}比${changed ? `有 ${changed} 项不同` : "没有不同"}` : ""}${simNote}。左边是名字，中间是浏览器给的原始值，右边是用来比对的摘要。`),
       ...groups.flatMap(([weight, name]) => [
         el("h3", "", `${name}（权重 ${weight}）`),
         ...features.filter((f) => f.weight === weight).map((f) => {
-          const row = el("div", `row feature ${f.state}`, el("div", "", f.name), renderValue(f), el("div", "mono", f.digest));
+          const row = el("div", `row feature ${f.state}`, el("div", "", f.name), renderValue(f, peerOther), el("div", "mono", f.digest));
           row.onpointerenter = () => focusRidge(f);
           row.onpointerleave = () => focusRidge();
           return row;
