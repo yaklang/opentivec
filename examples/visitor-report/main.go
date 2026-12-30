@@ -495,14 +495,35 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if rep.Type == collect.ReportTypeChallenge {
+		writeJSON(w, map[string]string{})
+		return
+	}
 	token, claims, source, churn, err := engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
+	for _, sig := range rep.Signals {
+		engine.ReportSignalClaims(r.Context(), r, claims, sig.Action, sig.Detail)
+	}
 	if err != nil {
+		s.mu.Lock()
+		for _, sig := range rep.Signals {
+			if sig.Action != "" && !slices.Contains(v.signals, sig.Action) {
+				v.signals = append(slices.Clone(v.signals), sig.Action)
+				v.details = append(slices.Clone(v.details), detailText(sig.Detail))
+			}
+		}
+		s.mu.Unlock()
 		http.Error(w, "fingerprint not stored", http.StatusInternalServerError)
 		return
 	}
 	s.mu.Lock()
 	v.credential = claims.TokenID
 	v.device, v.issued, v.source, v.churn = claims.DeviceID, claims.IssuedAt, source, churn
+	for _, sig := range rep.Signals {
+		if sig.Action != "" && !slices.Contains(v.signals, sig.Action) {
+			v.signals = append(slices.Clone(v.signals), sig.Action)
+			v.details = append(slices.Clone(v.details), detailText(sig.Detail))
+		}
+	}
 	if !v.fingered {
 		v.fingered = true
 		v.features, v.sent = rep.Features, sentDigests(rep.RawFeatures)

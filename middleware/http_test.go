@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -417,11 +418,18 @@ func TestReportHandlerFingerAndAbnormal(t *testing.T) {
 
 func TestReportHandlerFailsWhenFingerprintStoreFails(t *testing.T) {
 	st := &testStore{fpErr: errors.New("store down")}
-	eng, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: st})
+	var signals []opentivec.Signal
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret",
+		Store:  st,
+		SignalHandler: func(_ context.Context, _ *http.Request, s opentivec.Signal) {
+			signals = append(signals, s)
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := `{"type":"finger","data":{"f":"gl:a1b2c3d4,gp:11223344","restore":""}}`
+	body := `{"type":"finger","data":{"f":"gl:a1b2c3d4,gp:11223344","restore":""},"signals":["webdriver"]}`
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
@@ -432,6 +440,9 @@ func TestReportHandlerFailsWhenFingerprintStoreFails(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), `"d"`) {
 		t.Fatalf("failed report leaked a token body: %q", rec.Body.String())
+	}
+	if len(signals) != 1 || signals[0].Name != opentivec.SignalWebDriver {
+		t.Fatalf("bundled signals dropped on StoreFingerprint error: %+v", signals)
 	}
 }
 
@@ -580,5 +591,203 @@ func TestReportHandlerSTUNVerifierRejectsUnverifiedAddresses(t *testing.T) {
 	h.ReportHandler()(unprovenRec, unprovenReq)
 	if unprovenRec.Code != http.StatusNoContent || len(signals) != 0 {
 		t.Fatalf("unproven challenge accepted: code=%d signals=%v", unprovenRec.Code, signals)
+	}
+}
+
+func TestReportHandlerChallengeAndEmbeddedSignals(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	var signals []opentivec.Signal
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret",
+		Store:  memory.New(),
+		Now:    func() time.Time { return now },
+		SignalHandler: func(_ context.Context, _ *http.Request, s opentivec.Signal) {
+			signals = append(signals, s)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(eng)
+	h.ReportVerifier = collect.NewReportVerifier("secret", collect.ReportVerifierOptions{
+		BaseDifficulty: 8,
+		Now:            func() time.Time { return now },
+	})
+
+	// 1. ScriptHandler injects challenge flag "1" and leaves no placeholder.
+	scriptRec := httptest.NewRecorder()
+	h.ScriptHandler()(scriptRec, httptest.NewRequest(http.MethodGet, "http://example.com/otv/collector.js", nil))
+	if strings.Contains(scriptRec.Body.String(), web.ChallengeModePlaceholder) {
+		t.Fatal("challenge placeholder left in collector.js")
+	}
+	if !strings.Contains(scriptRec.Body.String(), `const CHALLENGE_PLACEHOLDER = "1"`) {
+		t.Fatal("expected challenge mode to be enabled in served script")
+	}
+
+	// 2. Finger report without challenge gets 428 + fresh challenge (no cookie issued).
+	rawF := "gl:a1b2c3d4,gp:11223344"
+	noChReq := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report",
+		strings.NewReader(`{"type":"finger","data":{"f":"`+rawF+`"}}`))
+	noChReq.Header.Set("Content-Type", "application/json")
+	noChReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+	noChRec := httptest.NewRecorder()
+	h.ReportHandler()(noChRec, noChReq)
+	if noChRec.Code != http.StatusPreconditionRequired || len(noChRec.Result().Cookies()) != 0 {
+		t.Fatalf("missing challenge: code=%d cookies=%d", noChRec.Code, len(noChRec.Result().Cookies()))
+	}
+	var chResp struct {
+		C string `json:"c"`
+		D int    `json:"d"`
+	}
+	if err := json.Unmarshal(noChRec.Body.Bytes(), &chResp); err != nil || chResp.C == "" || chResp.D != 8 {
+		t.Fatalf("unexpected 428 challenge body: %q err=%v", noChRec.Body.String(), err)
+	}
+
+	// 3. Explicit type:"challenge" endpoint issues a challenge too.
+	chReq := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(`{"type":"challenge"}`))
+	chReq.Header.Set("Content-Type", "application/json")
+	chReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+	chRec := httptest.NewRecorder()
+	h.ReportHandler()(chRec, chReq)
+	if chRec.Code != http.StatusOK || json.Unmarshal(chRec.Body.Bytes(), &chResp) != nil || chResp.C == "" {
+		t.Fatalf("challenge endpoint failed: code=%d body=%q", chRec.Code, chRec.Body.String())
+	}
+
+	// 4. Solve PoW covering both rawF and embedded signals, then try stripping signals (must fail 403).
+	embedded := []collect.ReportSignal{
+		{Action: "webdriver"},
+		{Action: "engine_mismatch", Detail: map[string]string{"claim": "firefox", "engine": "v8"}},
+	}
+	nonce := collect.SolveReportChallenge(chResp.C, rawF, collect.CanonicalSignals(embedded), chResp.D)
+
+	strippedReq := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report",
+		strings.NewReader(`{"type":"finger","data":{"f":"`+rawF+`","c":"`+chResp.C+`","n":"`+nonce+`"}}`))
+	strippedReq.Header.Set("Content-Type", "application/json")
+	strippedReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+	strippedRec := httptest.NewRecorder()
+	h.ReportHandler()(strippedRec, strippedReq)
+	if strippedRec.Code != http.StatusForbidden || len(strippedRec.Result().Cookies()) != 0 {
+		t.Fatalf("stripped signals must fail PoW with 403: code=%d cookies=%d", strippedRec.Code, len(strippedRec.Result().Cookies()))
+	}
+
+	// 5. Submit unmodified finger + embedded signals -> 200, cookie issued, signals recorded on new credential.
+	validBody := `{"type":"finger","data":{"f":"` + rawF + `","c":"` + chResp.C + `","n":"` + nonce + `"},"signals":["webdriver",{"action":"engine_mismatch","claim":"firefox","engine":"v8"}]}`
+	validReq := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(validBody))
+	validReq.Header.Set("Content-Type", "application/json")
+	validReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+	validRec := httptest.NewRecorder()
+	h.ReportHandler()(validRec, validReq)
+	if validRec.Code != http.StatusOK {
+		t.Fatalf("valid challenged finger failed: code=%d body=%q", validRec.Code, validRec.Body.String())
+	}
+	cookies := validRec.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("expected 1 device cookie, got %d", len(cookies))
+	}
+	if len(signals) != 2 || signals[0].Name != opentivec.SignalWebDriver || signals[1].Name != opentivec.SignalEngineMismatch {
+		t.Fatalf("embedded signals not dispatched: %+v", signals)
+	}
+
+	// Later Evaluate on the freshly issued credential sees the remembered signals and vetoes trust.
+	now = now.Add(8 * time.Hour)
+	evalReq := httptest.NewRequest(http.MethodGet, "http://example.com/app", nil)
+	evalReq.AddCookie(cookies[0])
+	dec, err := eng.Evaluate(httptest.NewRecorder(), evalReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(dec.Signals, opentivec.SignalWebDriver) || !slices.Contains(dec.Signals, opentivec.SignalEngineMismatch) {
+		t.Fatalf("remembered embedded signals missing from Decision.Signals: %v", dec.Signals)
+	}
+	if dec.Trust.Level != opentivec.TrustNone {
+		t.Fatalf("expected trust veto from embedded signal, got %+v", dec.Trust)
+	}
+
+	// 6. Replaying the same challenge/nonce must fail 403 and return a fresh retryable challenge.
+	replayReq := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(validBody))
+	replayReq.Header.Set("Content-Type", "application/json")
+	replayReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+	replayRec := httptest.NewRecorder()
+	h.ReportHandler()(replayRec, replayReq)
+	if replayRec.Code != http.StatusForbidden || len(replayRec.Result().Cookies()) != 0 {
+		t.Fatalf("replayed challenge: code=%d cookies=%d, want 403 and 0 cookies", replayRec.Code, len(replayRec.Result().Cookies()))
+	}
+	var retryResp struct {
+		Error string `json:"error"`
+		C     string `json:"c"`
+		D     int    `json:"d"`
+	}
+	if err := json.Unmarshal(replayRec.Body.Bytes(), &retryResp); err != nil || retryResp.C == "" || retryResp.C == chResp.C {
+		t.Fatalf("expected fresh retryable challenge on 403: body=%q err=%v", replayRec.Body.String(), err)
+	}
+
+	// 7. Capacity exhaustion returns 503 without issuing a new challenge or cookie.
+	hCap := New(eng)
+	hCap.ReportVerifier = collect.NewReportVerifier("secret", collect.ReportVerifierOptions{
+		BaseDifficulty:     8,
+		MaxChallenges:      16,
+		MaxChallengesPerIP: 1,
+		Now:                func() time.Time { return now },
+	})
+	c1, d1 := hCap.ReportVerifier.Issue(collect.ReportContext{Owner: "example.com", ClientIP: "192.0.2.1", UserAgent: "Mozilla/5.0 Chrome/131.0.0.0"})
+	n1 := collect.SolveReportChallenge(c1, rawF, "", d1)
+	okReq := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report",
+		strings.NewReader(`{"type":"finger","data":{"f":"`+rawF+`","c":"`+c1+`","n":"`+n1+`"}}`))
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+	okRec := httptest.NewRecorder()
+	hCap.ReportHandler()(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("first report under cap failed: code=%d", okRec.Code)
+	}
+	c2, d2 := hCap.ReportVerifier.Issue(collect.ReportContext{Owner: "example.com", ClientIP: "192.0.2.1", UserAgent: "Mozilla/5.0 Chrome/131.0.0.0"})
+	n2 := collect.SolveReportChallenge(c2, rawF, "", d2)
+	overReq := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report",
+		strings.NewReader(`{"type":"finger","data":{"f":"`+rawF+`","c":"`+c2+`","n":"`+n2+`"}}`))
+	overReq.Header.Set("Content-Type", "application/json")
+	overReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
+	overRec := httptest.NewRecorder()
+	hCap.ReportHandler()(overRec, overReq)
+	if overRec.Code != http.StatusServiceUnavailable || len(overRec.Result().Cookies()) != 0 || strings.Contains(overRec.Body.String(), `"c"`) {
+		t.Fatalf("capacity exceeded: code=%d cookies=%d body=%q", overRec.Code, len(overRec.Result().Cookies()), overRec.Body.String())
+	}
+}
+
+func TestHandlerAllowedHosts(t *testing.T) {
+	eng, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: &testStore{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(eng)
+	h.AllowedHosts = []string{"example.com", "app.example.com:8443", "*.svc.example.com"}
+	mux := http.NewServeMux()
+	h.Mount(mux)
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	srv := h.Middleware(mux)
+
+	for host, want := range map[string]int{
+		"example.com":             http.StatusOK,
+		"EXAMPLE.COM":             http.StatusOK,
+		"example.com:8080":        http.StatusMisdirectedRequest,
+		"app.example.com:8443":    http.StatusOK,
+		"app.example.com":         http.StatusMisdirectedRequest,
+		"api.svc.example.com":     http.StatusOK,
+		"svc.example.com":         http.StatusMisdirectedRequest,
+		"api.svc.example.com:443": http.StatusMisdirectedRequest,
+		"evil.com":                http.StatusMisdirectedRequest,
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
+		srv.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Errorf("GET / Host=%q: got %d, want %d", host, rec.Code, want)
+		}
+
+		// Collector routes must also enforce AllowedHosts.
+		recScript := httptest.NewRecorder()
+		srv.ServeHTTP(recScript, httptest.NewRequest(http.MethodGet, "http://"+host+DefaultScriptPath, nil))
+		if recScript.Code != want {
+			t.Errorf("GET script Host=%q: got %d, want %d", host, recScript.Code, want)
+		}
 	}
 }

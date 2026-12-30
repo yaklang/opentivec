@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -49,6 +50,18 @@ type Handler struct {
 	// recorded address. Client-supplied addresses without a verified proof are ignored. Challenge state
 	// is kept in process memory, so HTTP reports and UDP STUN traffic must hit the same instance.
 	STUNVerifier *collect.STUNVerifier
+	// ReportVerifier, when set, requires every finger report to carry a valid one-time, context-bound
+	// challenge and proof-of-work covering both the reported features and embedded anomaly signals.
+	// Missing challenges receive HTTP 428 and invalid or expired proofs receive HTTP 403, both carrying
+	// a fresh challenge so collector.js can retry at most once without issuing a device credential.
+	ReportVerifier *collect.ReportVerifier
+	// AllowedHosts optionally restricts which HTTP Host values (exact "host", "host:port", or
+	// wildcard "*.example.com" / "*.example.com:8443") this handler serves. Requests with any other
+	// Host receive HTTP 421 Misdirected Request across Middleware, ScriptHandler, and ReportHandler,
+	// preventing untrusted Host headers from bypassing site-scoped bans. Exact hostnames also bound
+	// owner namespaces; wildcard entries still admit arbitrary subdomains and should be paired with
+	// TenantResolver when bounding owner cardinality.
+	AllowedHosts []string
 	OnBlock      func(w http.ResponseWriter, r *http.Request, d opentivec.Decision)
 	// OnError observes errors returned by Engine.Evaluate, such as a store timeout.
 	OnError func(r *http.Request, err error)
@@ -76,6 +89,10 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 // and blocks disallowed requests via OnBlock (defaulting to HTTP 403 JSON).
 func (h *Handler) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !h.hostAllowed(r.Host) {
+			writeError(w, http.StatusMisdirectedRequest, "misdirected request")
+			return
+		}
 		if h.servesCollector(r) {
 			next.ServeHTTP(w, r)
 			return
@@ -106,9 +123,18 @@ func (h *Handler) Middleware(next http.Handler) http.Handler {
 
 // ScriptHandler serves the embedded collector.js with the configured ReportPath substituted.
 func (h *Handler) ScriptHandler() http.HandlerFunc {
+	challengeFlag := ""
+	if h.ReportVerifier != nil {
+		challengeFlag = "1"
+	}
 	body := bytes.ReplaceAll(collectweb.CollectorJS, []byte(collectweb.ReportEndpointPlaceholder), []byte(muxPattern(h.reportPath())))
 	body = bytes.ReplaceAll(body, []byte(collectweb.STUNServerPlaceholder), []byte(template.JSEscapeString(h.STUNServer)))
+	body = bytes.ReplaceAll(body, []byte(collectweb.ChallengeModePlaceholder), []byte(challengeFlag))
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !h.hostAllowed(r.Host) {
+			writeError(w, http.StatusMisdirectedRequest, "misdirected request")
+			return
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -124,13 +150,19 @@ func (h *Handler) ScriptHandler() http.HandlerFunc {
 }
 
 // ReportHandler processes JSON POST reports from the browser collector using collect.ParseReport:
-//   - type "finger": ensures device identity, records fingerprint features, returns {"d": token},
+//   - type "challenge": issues a one-time report challenge when ReportVerifier is configured
+//   - type "finger": verifies any active report challenge, ensures device identity, records
+//     fingerprint features and embedded anti-fingerprint signals, returns {"d": token},
 //     {"d": ""} when local copies are disabled, or {} when no token was issued
 //   - type "abnormal": validates and dispatches anti-fingerprint signal, returns 204
 //   - type "webrtc": compares the browser's STUN address with its web address and links identities
 //     that may be one machine, returns 204
 func (h *Handler) ReportHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !h.hostAllowed(r.Host) {
+			writeError(w, http.StatusMisdirectedRequest, "misdirected request")
+			return
+		}
 		rep, status, err := collect.ParseReport(
 			r,
 			h.Engine.FingerprintProfile(),
@@ -143,8 +175,49 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 		}
 
 		switch rep.Type {
+		case collect.ReportTypeChallenge:
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			if h.ReportVerifier == nil {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			tok, diff := h.ReportVerifier.Issue(h.Engine.ReportContext(r))
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"c": tok, "d": diff})
+
 		case collect.ReportTypeFinger:
+			if h.ReportVerifier != nil {
+				ctx := h.Engine.ReportContext(r)
+				if rep.Challenge == "" {
+					tok, diff := h.ReportVerifier.Issue(ctx)
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-store")
+					w.WriteHeader(http.StatusPreconditionRequired)
+					_ = json.NewEncoder(w).Encode(map[string]any{"c": tok, "d": diff})
+					return
+				}
+				switch h.ReportVerifier.VerifyStatus(ctx, rep.Challenge, rep.Nonce, rep.RawFeatures, collect.CanonicalSignals(rep.Signals)) {
+				case collect.ChallengeOK:
+				case collect.ChallengeCapacityExceeded:
+					w.Header().Set("Cache-Control", "no-store")
+					writeError(w, http.StatusServiceUnavailable, "report challenge capacity exceeded")
+					return
+				default:
+					tok, diff := h.ReportVerifier.Issue(ctx)
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-store")
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid report challenge", "c": tok, "d": diff})
+					return
+				}
+			}
+
 			token, claims, _, _, err := h.Engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
+			for _, sig := range rep.Signals {
+				h.Engine.ReportSignalClaims(r.Context(), r, claims, sig.Action, sig.Detail)
+			}
 			if err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
@@ -245,6 +318,44 @@ func (h *Handler) reportPath() string {
 		return h.ReportPath
 	}
 	return DefaultReportPath
+}
+
+func (h *Handler) hostAllowed(host string) bool {
+	if len(h.AllowedHosts) == 0 {
+		return true
+	}
+	reqHost := opentivec.SiteScope(host)
+	if reqHost == "" {
+		return false
+	}
+	rName, rPort := splitHostPortExact(reqHost)
+	for _, raw := range h.AllowedHosts {
+		pat := opentivec.SiteScope(raw)
+		if pat == "" {
+			continue
+		}
+		if reqHost == pat {
+			return true
+		}
+		if strings.HasPrefix(pat, "*.") {
+			pName, pPort := splitHostPortExact(pat)
+			if rPort != pPort {
+				continue
+			}
+			suffix := pName[1:] // ".example.com"
+			if len(rName) > len(suffix) && strings.HasSuffix(rName, suffix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func splitHostPortExact(host string) (name, port string) {
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		return h, p
+	}
+	return strings.Trim(host, "[]"), ""
 }
 
 func stunBinding(claims opentivec.DeviceTokenClaims) string {

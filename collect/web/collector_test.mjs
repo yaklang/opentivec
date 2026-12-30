@@ -199,9 +199,13 @@ function createMockEnv(opts = {}) {
     if (opts.throwFetch) throw new Error("network down");
     const body = JSON.parse(init.body);
     posts.push({ url, method: init.method, body });
+    if (typeof opts.onFetch === "function") {
+      return opts.onFetch(url, body, init);
+    }
     if (body.type === "finger" && opts.fingerResponse !== undefined) {
       return {
         ok: true,
+        status: 200,
         async json() {
           return opts.fingerResponse;
         },
@@ -210,12 +214,13 @@ function createMockEnv(opts = {}) {
     if (opts.responseToken !== undefined) {
       return {
         ok: true,
+        status: 200,
         async json() {
           return { d: opts.responseToken };
         },
       };
     }
-    return { ok: true, async json() { return {}; } };
+    return { ok: true, status: 200, async json() { return {}; } };
   };
 
   class MockOfflineAudioContext {
@@ -713,17 +718,16 @@ for (const tokens of [["first_token", "second_token"], ["first_token", ""], ["",
   });
 }
 
-test("collector.js reports canvas_noise and env_mismatch abnormal signals", async () => {
+test("collector.js reports canvas_noise and env_mismatch bundled inside finger report", async () => {
   const env = await runCollector(source, {
     canvasNoise: true,
     userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
     platform: "Linux x86_64",
   });
-  const abnormals = env.posts
-    .filter((p) => p.body.type === "abnormal")
-    .map((p) => p.body.data.action)
-    .sort();
-  assert.deepEqual(abnormals, ["canvas_noise", "env_mismatch"]);
+  const finger = env.posts.find((p) => p.body.type === "finger");
+  const sigNames = (finger.body.signals || []).map((s) => (typeof s === "string" ? s : s.action)).sort();
+  assert.deepEqual(sigNames, ["canvas_noise", "env_mismatch"]);
+  assert.deepEqual(env.posts.filter((p) => p.body.type === "abnormal"), []);
 });
 
 test("collector.js isolates storage and network errors without throwing", async () => {
@@ -780,11 +784,18 @@ for (const [code, hang] of [
     hang(env.sandbox);
     env.sandbox.setTimeout = (fn, ms) => setTimeout(fn, ms / 100);
     await runInEnv(source, env);
-    assert.deepEqual(env.posts.map((p) => p.body.type), ["finger", "abnormal"]);
+    assert.deepEqual(env.posts.map((p) => p.body.type), ["finger"]);
+    assert.deepEqual(env.posts[0].body.signals, ["webdriver"]);
     const codes = env.posts[0].body.data.f.split(",").map((pair) => pair.split(":")[0]);
     assert.deepEqual(codes.sort(), [...DEFAULT_FEATURES, "x2"].filter((c) => c !== code).sort());
   });
 }
+
+const fingerSignals = (env) => {
+  const finger = env.posts.find((p) => p.body.type === "finger");
+  return (finger && finger.body.signals) || [];
+};
+const fingerSignalNames = (env) => fingerSignals(env).map((s) => (typeof s === "string" ? s : s.action));
 
 test("collector.js reports proto_tamper when native APIs are replaced, and stays silent when native", async () => {
   const nativeFn = (() => {}).bind();
@@ -802,8 +813,7 @@ test("collector.js reports proto_tamper when native APIs are replaced, and stays
 
   // Native functions -> no proto_tamper
   const cleanEnv = await runCollector(source, { globals: makeNativeGlobals() });
-  const cleanAbnormals = cleanEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action);
-  assert.deepEqual(cleanAbnormals, []);
+  assert.deepEqual(fingerSignalNames(cleanEnv), []);
 
   // Replaced HTMLCanvasElement.prototype.toDataURL -> proto_tamper
   const canvasTamperGlobals = makeNativeGlobals();
@@ -811,8 +821,7 @@ test("collector.js reports proto_tamper when native APIs are replaced, and stays
     return "";
   };
   const canvasEnv = await runCollector(source, { globals: canvasTamperGlobals });
-  const canvasAbnormals = canvasEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action);
-  assert.deepEqual(canvasAbnormals, ["proto_tamper"]);
+  assert.deepEqual(fingerSignalNames(canvasEnv), ["proto_tamper"]);
 
   // Replaced Navigator.prototype.platform getter -> proto_tamper
   const navTamperGlobals = makeNativeGlobals();
@@ -821,8 +830,7 @@ test("collector.js reports proto_tamper when native APIs are replaced, and stays
     configurable: true,
   });
   const navEnv = await runCollector(source, { globals: navTamperGlobals });
-  const navAbnormals = navEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action);
-  assert.deepEqual(navAbnormals, ["proto_tamper"]);
+  assert.deepEqual(fingerSignalNames(navEnv), ["proto_tamper"]);
 });
 
 test("collector.js reports worker_mismatch on cross-thread drift and silently skips CSP errors", async () => {
@@ -837,10 +845,7 @@ test("collector.js reports worker_mismatch on cross-thread drift and silently sk
       timeZone: mainTZ,
     },
   });
-  assert.deepEqual(
-    matchEnv.posts.filter((p) => p.body.type === "abnormal"),
-    []
-  );
+  assert.deepEqual(fingerSignalNames(matchEnv), []);
   assert.equal(matchEnv.workerState.terminated, true);
   assert.equal(matchEnv.workerState.revoked, true);
 
@@ -855,10 +860,7 @@ test("collector.js reports worker_mismatch on cross-thread drift and silently sk
       timeZone: mainTZ,
     },
   });
-  assert.deepEqual(
-    platformEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
-    ["worker_mismatch"]
-  );
+  assert.deepEqual(fingerSignalNames(platformEnv), ["worker_mismatch"]);
 
   // Mismatched hardwareConcurrency -> worker_mismatch
   const hcEnv = await runCollector(source, {
@@ -870,10 +872,7 @@ test("collector.js reports worker_mismatch on cross-thread drift and silently sk
       timeZone: mainTZ,
     },
   });
-  assert.deepEqual(
-    hcEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
-    ["worker_mismatch"]
-  );
+  assert.deepEqual(fingerSignalNames(hcEnv), ["worker_mismatch"]);
 
   // Mismatched timeZone -> worker_mismatch
   const tzEnv = await runCollector(source, {
@@ -884,32 +883,20 @@ test("collector.js reports worker_mismatch on cross-thread drift and silently sk
       timeZone: mainTZ === "UTC" ? "America/New_York" : "UTC",
     },
   });
-  assert.deepEqual(
-    tzEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
-    ["worker_mismatch"]
-  );
+  assert.deepEqual(fingerSignalNames(tzEnv), ["worker_mismatch"]);
 
   // Strict CSP throws when creating blob: Worker -> silently skipped, zero false positives
   const cspEnv = await runCollector(source, { workerThrow: true });
-  assert.deepEqual(
-    cspEnv.posts.filter((p) => p.body.type === "abnormal"),
-    []
-  );
+  assert.deepEqual(fingerSignalNames(cspEnv), []);
   assert.equal(cspEnv.workerState.revoked, true);
 });
 
 test("collector.js reports webdriver when navigator.webdriver is true and stays silent otherwise", async () => {
   const botEnv = await runCollector(source, { webdriver: true });
-  assert.deepEqual(
-    botEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
-    ["webdriver"]
-  );
+  assert.deepEqual(fingerSignalNames(botEnv), ["webdriver"]);
 
   const cleanEnv = await runCollector(source, { webdriver: false });
-  assert.deepEqual(
-    cleanEnv.posts.filter((p) => p.body.type === "abnormal"),
-    []
-  );
+  assert.deepEqual(fingerSignalNames(cleanEnv), []);
 });
 
 test("collector.js reports chrome_inconsistent on desktop Chrome UA without window.chrome", async () => {
@@ -919,20 +906,14 @@ test("collector.js reports chrome_inconsistent on desktop Chrome UA without wind
     platform: "Win32",
     omitChrome: true,
   });
-  assert.deepEqual(
-    missingChromeEnv.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
-    ["chrome_inconsistent"]
-  );
+  assert.deepEqual(fingerSignalNames(missingChromeEnv), ["chrome_inconsistent"]);
 
   // Desktop Chrome UA with window.chrome -> silent
   const normalChromeEnv = await runCollector(source, {
     userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
     platform: "Win32",
   });
-  assert.deepEqual(
-    normalChromeEnv.posts.filter((p) => p.body.type === "abnormal"),
-    []
-  );
+  assert.deepEqual(fingerSignalNames(normalChromeEnv), []);
 
   // Excluded non-desktop-Chrome UAs without window.chrome -> silent
   const exemptUAs = [
@@ -962,7 +943,7 @@ test("collector.js reports chrome_inconsistent on desktop Chrome UA without wind
   for (const cfg of exemptUAs) {
     const env = await runCollector(source, { ...cfg, omitChrome: true });
     assert.deepEqual(
-      env.posts.filter((p) => p.body.data.action === "chrome_inconsistent"),
+      fingerSignalNames(env).filter((a) => a === "chrome_inconsistent"),
       [],
       `unexpected chrome_inconsistent for UA: ${cfg.userAgent}`
     );
@@ -976,10 +957,7 @@ test("collector.js reports gpu_os_mismatch on contradictory OS and WebGL rendere
     platform: "MacIntel",
     webglRenderer: "ANGLE (Intel, Intel(R) UHD Graphics Direct3D11 vs_5_0 ps_5_0)",
   });
-  assert.deepEqual(
-    macD3D.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
-    ["gpu_os_mismatch"]
-  );
+  assert.deepEqual(fingerSignalNames(macD3D), ["gpu_os_mismatch"]);
 
   // Windows claiming Apple M / Apple GPU -> gpu_os_mismatch
   const winApple = await runCollector(source, {
@@ -987,20 +965,14 @@ test("collector.js reports gpu_os_mismatch on contradictory OS and WebGL rendere
     platform: "Win32",
     webglRenderer: "ANGLE (Apple, Apple M2 Pro, OpenGL 4.1)",
   });
-  assert.deepEqual(
-    winApple.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
-    ["gpu_os_mismatch"]
-  );
+  assert.deepEqual(fingerSignalNames(winApple), ["gpu_os_mismatch"]);
 
   const winAppleGPU = await runCollector(source, {
     userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
     platform: "Win32",
     webglRenderer: "Apple GPU",
   });
-  assert.deepEqual(
-    winAppleGPU.posts.filter((p) => p.body.type === "abnormal").map((p) => p.body.data.action),
-    ["gpu_os_mismatch"]
-  );
+  assert.deepEqual(fingerSignalNames(winAppleGPU), ["gpu_os_mismatch"]);
 
   // Consistent macOS + Apple M2 -> silent
   const macConsistent = await runCollector(source, {
@@ -1008,10 +980,7 @@ test("collector.js reports gpu_os_mismatch on contradictory OS and WebGL rendere
     platform: "MacIntel",
     webglRenderer: "ANGLE (Apple, Apple M2, OpenGL 4.1)",
   });
-  assert.deepEqual(
-    macConsistent.posts.filter((p) => p.body.type === "abnormal"),
-    []
-  );
+  assert.deepEqual(fingerSignalNames(macConsistent), []);
 
   // Consistent Windows + Direct3D11 -> silent
   const winConsistent = await runCollector(source, {
@@ -1019,10 +988,7 @@ test("collector.js reports gpu_os_mismatch on contradictory OS and WebGL rendere
     platform: "Win32",
     webglRenderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 Direct3D11 vs_5_0 ps_5_0)",
   });
-  assert.deepEqual(
-    winConsistent.posts.filter((p) => p.body.type === "abnormal"),
-    []
-  );
+  assert.deepEqual(fingerSignalNames(winConsistent), []);
 });
 
 const hash8 = (text) => crypto.createHash("sha256").update(text).digest("hex").slice(0, 8);
@@ -1146,7 +1112,7 @@ test("collector.js reports engine_mismatch when the engine contradicts the User-
   ];
   for (const { want, before = "", ...opts } of cases) {
     const env = await runCollector(before + source, { ...opts, omitChrome: false });
-    assert.deepEqual(abnormal(env), want, `${opts.userAgent} ${before}`);
+    assert.deepEqual(fingerSignals(env), want, `${opts.userAgent} ${before}`);
   }
 });
 
@@ -1380,4 +1346,125 @@ test("collector.js finishes webrtcProof promptly after receiving a 403 error fro
   assert.equal(posts[0].proof, "u-403");
   assert.equal(closed, true);
   assert.ok(elapsed < 1800, `expected webrtcProof to settle promptly after 403, took ${elapsed}ms`);
+});
+
+test("collector.js solves PoW challenges covering features and embedded signals without using subtle.digest", async () => {
+  const challengeToken = "0123456789abcdef0123456789abcdef.1800000000.10.fedcba9876543210fedcba9876543210";
+  const difficulty = 10;
+  const verifyPoW = (token, rawF, signals, nonce, bits) => {
+    const canon = (signals || [])
+      .map((s) => {
+        if (typeof s === "string") return s;
+        const ks = Object.keys(s).filter((k) => k !== "action").sort();
+        return ks.length ? `${s.action}?${ks.map((k) => `${k}=${s[k]}`).join("&")}` : s.action;
+      })
+      .join("\n");
+    const sum = crypto.createHash("sha256").update(`${token}\x00${rawF}\x00${canon}\x00${nonce}`).digest();
+    const full = bits >> 3;
+    const rem = bits & 7;
+    for (let i = 0; i < full; i++) assert.equal(sum[i], 0);
+    if (rem > 0) assert.equal(sum[full] >>> (8 - rem), 0);
+  };
+
+  // Mode 1: Proactive challenge via __OTV_CHALLENGE__="1"
+  const envProactive = createMockEnv({
+    webdriver: true,
+    userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0",
+    onFetch: async (_url, body) => {
+      if (body.type === "challenge") {
+        return { ok: true, status: 200, async json() { return { c: challengeToken, d: difficulty }; } };
+      }
+      return { ok: true, status: 200, async json() { return { d: "tok-proactive" }; } };
+    },
+  });
+  let subtleCalls = 0;
+  const origDigest = envProactive.sandbox.crypto.subtle.digest;
+  envProactive.sandbox.crypto.subtle.digest = async (...args) => {
+    subtleCalls++;
+    return origDigest(...args);
+  };
+  await runInEnv(source.replace("__OTV_CHALLENGE__", "1"), envProactive);
+  assert.deepEqual(envProactive.posts.map((p) => p.body.type), ["challenge", "finger"]);
+  const fingerBody = envProactive.posts[1].body;
+  assert.equal(fingerBody.data.c, challengeToken);
+  assert.ok(fingerBody.data.n, "expected non-empty PoW nonce");
+  assert.equal(fingerBody.signals.length, 2);
+  verifyPoW(challengeToken, fingerBody.data.f, fingerBody.signals, fingerBody.data.n, difficulty);
+  assert.ok(subtleCalls < 40, `PoW must not call crypto.subtle.digest (called ${subtleCalls} times)`);
+  assert.equal(envProactive.localMap.get("_otv_k"), "tok-proactive");
+
+  // Mode 2: Automatic 428 challenge negotiation when placeholder is not enabled
+  let fingerAttempts = 0;
+  const env428 = createMockEnv({
+    onFetch: async (_url, body) => {
+      if (body.type === "finger") {
+        fingerAttempts++;
+        if (!body.data.c) {
+          return { ok: false, status: 428, async json() { return { c: challengeToken, d: difficulty }; } };
+        }
+        return { ok: true, status: 200, async json() { return { d: "tok-428" }; } };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    },
+  });
+  await runInEnv(source, env428);
+  assert.equal(fingerAttempts, 2);
+  const retried = env428.posts[1].body;
+  assert.equal(retried.data.c, challengeToken);
+  verifyPoW(challengeToken, retried.data.f, retried.signals, retried.data.n, difficulty);
+  assert.equal(env428.localMap.get("_otv_k"), "tok-428");
+
+  // Mode 3: 403 with a fresh challenge retries once and succeeds; plain 403 without "c" does not retry
+  const freshToken = "abcdef0123456789abcdef0123456789.1800000001.10.0123456789abcdef0123456789abcdef";
+  let attempts403 = 0;
+  const env403Retry = createMockEnv({
+    onFetch: async (_url, body) => {
+      if (body.type === "challenge") {
+        return { ok: true, status: 200, async json() { return { c: challengeToken, d: difficulty }; } };
+      }
+      if (body.type === "finger") {
+        attempts403++;
+        if (attempts403 === 1) {
+          return { ok: false, status: 403, async json() { return { error: "invalid report challenge", c: freshToken, d: difficulty }; } };
+        }
+        return { ok: true, status: 200, async json() { return { d: "tok-403-recovered" }; } };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    },
+  });
+  await runInEnv(source.replace("__OTV_CHALLENGE__", "1"), env403Retry);
+  assert.equal(attempts403, 2);
+  const recovered = env403Retry.posts[2].body;
+  assert.equal(recovered.data.c, freshToken);
+  verifyPoW(freshToken, recovered.data.f, recovered.signals, recovered.data.n, difficulty);
+  assert.equal(env403Retry.localMap.get("_otv_k"), "tok-403-recovered");
+
+  let plain403Attempts = 0;
+  const envPlain403 = createMockEnv({
+    onFetch: async (_url, body) => {
+      if (body.type === "finger") {
+        plain403Attempts++;
+        return { ok: false, status: 403, async json() { return { error: "forbidden" }; } };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    },
+  });
+  await runInEnv(source, envPlain403);
+  assert.equal(plain403Attempts, 1);
+
+  // Mode 4: Incremental SHA-256 prefix boundary check (tail lengths spanning 55/56/63/64 bytes)
+  for (const padLen of [0, 1, 7, 52, 55, 56, 62, 63, 64, 65, 119, 127]) {
+    const tok = "a".repeat(padLen) + ".1800000000.8.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const envPad = createMockEnv({
+      onFetch: async (_url, body) => {
+        if (body.type === "challenge") {
+          return { ok: true, status: 200, async json() { return { c: tok, d: 8 }; } };
+        }
+        return { ok: true, status: 200, async json() { return { d: "tok-pad" }; } };
+      },
+    });
+    await runInEnv(source.replace("__OTV_CHALLENGE__", "1"), envPad);
+    const fb = envPad.posts[1].body;
+    verifyPoW(tok, fb.data.f, fb.signals, fb.data.n, 8);
+  }
 });

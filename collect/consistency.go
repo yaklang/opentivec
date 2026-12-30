@@ -18,7 +18,10 @@ func CheckHTTPHeaderConsistency(r *http.Request) (mismatch bool, reason string) 
 
 // CheckHTTPMetaConsistency inspects cross-header contradictions on pure HTTPMeta and UATraits.
 func CheckHTTPMetaConsistency(h HTTPMeta, ua UATraits) (mismatch bool, reason string) {
-	if strings.TrimSpace(h.SecCHUA) != "" && ua.Raw != "" {
+	hasAnyCH := strings.TrimSpace(h.SecCHUA) != "" ||
+		strings.TrimSpace(h.SecCHUAPlatform) != "" ||
+		strings.TrimSpace(h.SecCHUAMobile) != ""
+	if hasAnyCH && ua.Raw != "" {
 		if ua.BrowserFirefox || ua.BrowserSafari {
 			return true, "sec_ch_ua_for_non_chromium"
 		}
@@ -37,7 +40,22 @@ func CheckHTTPMetaConsistency(h HTTPMeta, ua UATraits) (mismatch bool, reason st
 		return true, "sec_ch_ua_mobile_mismatch"
 	}
 
-	if equalFoldASCII(strings.TrimSpace(h.SecFetchMode), "navigate") &&
+	if secCHUA := strings.TrimSpace(h.SecCHUA); secCHUA != "" && (ua.BrowserChrome || ua.BrowserEdge) && !ua.IsGoodBot && !ua.OSAndroid {
+		var buf [384]byte
+		lu := lowerASCII(buf[:0], ua.Raw)
+		if !isDualCoreShellUALower(lu) {
+			if mismatchReason := checkSecCHUABrandAndVersion(secCHUA, ua, lu); mismatchReason != "" {
+				return true, mismatchReason
+			}
+		}
+	}
+
+	fetchMode := strings.TrimSpace(h.SecFetchMode)
+	if fetchMode != "" && !isValidSecFetchMode(fetchMode) {
+		return true, "invalid_sec_fetch_mode"
+	}
+
+	if equalFoldASCII(fetchMode, "navigate") &&
 		equalFoldASCII(strings.TrimSpace(h.XRequestedWith), "XMLHttpRequest") {
 		return true, "navigate_with_xhr"
 	}
@@ -53,7 +71,7 @@ func CheckHTTPMetaConsistency(h HTTPMeta, ua UATraits) (mismatch bool, reason st
 	}
 
 	hasSecFetch := fetchSite != "" ||
-		strings.TrimSpace(h.SecFetchMode) != "" ||
+		fetchMode != "" ||
 		strings.TrimSpace(h.SecFetchDest) != "" ||
 		strings.TrimSpace(h.SecFetchUser) != ""
 	if hasSecFetch && ua.Raw != "" {
@@ -196,4 +214,134 @@ func mobileContradictsUATraits(mobile string, ua UATraits) bool {
 func rawUAContainsLower(ua UATraits, token string) bool {
 	var buf [384]byte
 	return strings.Contains(lowerASCII(buf[:0], ua.Raw), token)
+}
+
+func isValidSecFetchMode(mode string) bool {
+	return equalFoldASCII(mode, "cors") ||
+		equalFoldASCII(mode, "navigate") ||
+		equalFoldASCII(mode, "no-cors") ||
+		equalFoldASCII(mode, "same-origin") ||
+		equalFoldASCII(mode, "websocket") ||
+		equalFoldASCII(mode, "nested-navigate")
+}
+
+// checkSecCHUABrandAndVersion detects Chromium brand and major-version contradictions between
+// Sec-CH-UA and User-Agent (e.g. scripts bumping the UA Chrome version while leaving a stale
+// hardcoded Sec-CH-UA header, or pairing an Edge UA with a Google Chrome Client Hint).
+// Chromium/Google Chrome brands are compared against the UA's Chrome/Chromium major version and
+// Microsoft Edge against Edg/EdgA/EdgIOS, so Chromium forks with their own version numbering
+// (such as Opera's OPR/117 on Chromium 132) are not misclassified. Android WebView is skipped
+// because host apps frequently override User-Agent with setUserAgentString while WebView keeps
+// sending its real Client Hints.
+func checkSecCHUABrandAndVersion(secCHUA string, ua UATraits, uaLower string) string {
+	var chromeMajor, edgeMajor int
+	for _, m := range []string{"chrome/", "chromium/", "crios/"} {
+		if v, ok := extractMajorVerLower(uaLower, m); ok {
+			chromeMajor = v
+			break
+		}
+	}
+	for _, m := range []string{"edg/", "edga/", "edgios/"} {
+		if v, ok := extractMajorVerLower(uaLower, m); ok {
+			edgeMajor = v
+			break
+		}
+	}
+
+	var (
+		hasGoogleChrome bool
+		hasEdgeBrand    bool
+		chromeVersions  [4]int
+		chromeCount     int
+		edgeVersions    [4]int
+		edgeCount       int
+	)
+	for entry := range strings.SplitSeq(secCHUA, ",") {
+		brandPart, verPart, hasSemi := strings.Cut(entry, ";")
+		brand := strings.Trim(strings.TrimSpace(brandPart), `"'`)
+		if brand == "" {
+			continue
+		}
+		if equalFoldASCII(brand, "Android WebView") {
+			return ""
+		}
+		isGoogleChrome := equalFoldASCII(brand, "Google Chrome")
+		isEdge := equalFoldASCII(brand, "Microsoft Edge")
+		isChromium := equalFoldASCII(brand, "Chromium")
+		if isGoogleChrome {
+			hasGoogleChrome = true
+		}
+		if isEdge {
+			hasEdgeBrand = true
+		}
+		if !hasSemi || (!isGoogleChrome && !isEdge && !isChromium) {
+			continue
+		}
+		v, ok := parseSecCHUAVersion(verPart)
+		if !ok || v <= 0 {
+			continue
+		}
+		if isEdge {
+			if edgeCount < len(edgeVersions) {
+				edgeVersions[edgeCount] = v
+				edgeCount++
+			}
+		} else if chromeCount < len(chromeVersions) {
+			chromeVersions[chromeCount] = v
+			chromeCount++
+		}
+	}
+
+	if ua.BrowserEdge && hasGoogleChrome && !hasEdgeBrand {
+		return "sec_ch_ua_brand_mismatch"
+	}
+	if ua.BrowserChrome && !ua.BrowserEdge && hasEdgeBrand && !hasGoogleChrome {
+		return "sec_ch_ua_brand_mismatch"
+	}
+	if chromeMajor >= 90 && chromeCount > 0 {
+		if !anyMajorWithin(chromeVersions[:chromeCount], chromeMajor, 2) {
+			return "sec_ch_ua_version_mismatch"
+		}
+	}
+	if edgeMajor >= 90 && edgeCount > 0 {
+		if !anyMajorWithin(edgeVersions[:edgeCount], edgeMajor, 2) {
+			return "sec_ch_ua_version_mismatch"
+		}
+	}
+	return ""
+}
+
+func anyMajorWithin(versions []int, target, tol int) bool {
+	for _, v := range versions {
+		diff := v - target
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= tol {
+			return true
+		}
+	}
+	return false
+}
+
+func parseSecCHUAVersion(params string) (int, bool) {
+	for param := range strings.SplitSeq(params, ";") {
+		k, v, ok := strings.Cut(param, "=")
+		if !ok || !equalFoldASCII(strings.TrimSpace(k), "v") {
+			continue
+		}
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		if dot := strings.IndexByte(v, '.'); dot >= 0 {
+			v = v[:dot]
+		}
+		if v == "" {
+			return 0, false
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return 0, false
+		}
+		return n, true
+	}
+	return 0, false
 }

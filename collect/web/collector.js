@@ -49,8 +49,156 @@
             document.currentScript.dataset &&
             document.currentScript.dataset.stun) ||
           "";
+    const CHALLENGE_PLACEHOLDER = "__OTV_CHALLENGE__";
+    const challengeEnabled =
+      (CHALLENGE_PLACEHOLDER !== "__OTV_" + "CHALLENGE__"
+        ? CHALLENGE_PLACEHOLDER
+        : (document.currentScript &&
+            document.currentScript.dataset &&
+            document.currentScript.dataset.challenge) ||
+          "") === "1";
 
     const encoder = new TextEncoder();
+
+    // Pure-JS incremental SHA-256 for PoW solving: pre-compresses all full 64-byte blocks of the
+    // fixed prefix once so each nonce attempt hashes only 1-2 blocks with zero per-attempt heap
+    // allocations and never touches crypto.subtle.digest.
+    const SHA256_K = new Int32Array([
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]);
+    const SHA256_IV = new Int32Array([
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    const HEX_BYTES = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+    const sha256W = new Int32Array(64);
+
+    function compressSHA256Block(state, buf, off) {
+      for (let i = 0; i < 16; i++) {
+        const j = off + i * 4;
+        sha256W[i] = (buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3];
+      }
+      for (let i = 16; i < 64; i++) {
+        const w15 = sha256W[i - 15];
+        const w2 = sha256W[i - 2];
+        const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+        const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+        sha256W[i] = (sha256W[i - 16] + s0 + sha256W[i - 7] + s1) | 0;
+      }
+      let a = state[0], b = state[1], c = state[2], d = state[3];
+      let e = state[4], f = state[5], g = state[6], h = state[7];
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + SHA256_K[i] + sha256W[i]) | 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + t1) | 0;
+        d = c; c = b; b = a; a = (t1 + t2) | 0;
+      }
+      state[0] = (state[0] + a) | 0; state[1] = (state[1] + b) | 0;
+      state[2] = (state[2] + c) | 0; state[3] = (state[3] + d) | 0;
+      state[4] = (state[4] + e) | 0; state[5] = (state[5] + f) | 0;
+      state[6] = (state[6] + g) | 0; state[7] = (state[7] + h) | 0;
+    }
+
+    function hasZeroBitsWords(state, bits) {
+      const full = bits >> 5;
+      const rem = bits & 31;
+      for (let i = 0; i < full; i++) {
+        if (state[i] !== 0) return false;
+      }
+      return rem === 0 || (state[full] >>> (32 - rem)) === 0;
+    }
+
+    // Matches collect.CanonicalSignals in Go byte-for-byte so challenge proofs cover embedded signals.
+    function canonicalSignals(signals) {
+      if (!signals || !signals.length) return "";
+      return signals
+        .map((sig) => {
+          if (typeof sig === "string") return sig;
+          const action = String(sig.action || "");
+          const keys = Object.keys(sig).filter((k) => k !== "action").sort();
+          if (!keys.length) return action;
+          return action + "?" + keys.map((k) => `${k}=${sig[k]}`).join("&");
+        })
+        .join("\n");
+    }
+
+    async function solveChallenge(token, rawFeatures, signals, difficulty) {
+      if (!token) return "";
+      if (!difficulty || difficulty <= 0) return "0";
+      if (difficulty > 20) return "";
+      const prefix = encoder.encode(`${token}\x00${rawFeatures || ""}\x00${canonicalSignals(signals)}\x00`);
+      const fullBytes = prefix.length & ~63;
+      const tailLen = prefix.length - fullBytes;
+      const baseState = new Int32Array(SHA256_IV);
+      for (let off = 0; off < fullBytes; off += 64) {
+        compressSHA256Block(baseState, prefix, off);
+      }
+      const tailBuf = new Uint8Array(128);
+      if (tailLen > 0) tailBuf.set(prefix.subarray(fullBytes), 0);
+      const workState = new Int32Array(8);
+      const maxAttempts = Math.min(1 << 24, Math.max(1 << 16, 1 << Math.min(difficulty + 4, 24)));
+      const nowMs = () =>
+        typeof performance === "object" && performance && typeof performance.now === "function"
+          ? performance.now()
+          : Date.now();
+      let sliceStart = nowMs();
+
+      for (let n = 0; n < maxAttempts; n++) {
+        let nonceLen = 0;
+        if (n === 0) {
+          tailBuf[tailLen] = 48;
+          nonceLen = 1;
+        } else {
+          let v = n;
+          while (v > 0) {
+            tailBuf[tailLen + nonceLen++] = HEX_BYTES[v & 15];
+            v >>>= 4;
+          }
+          for (let l = tailLen, r = tailLen + nonceLen - 1; l < r; l++, r--) {
+            const tmp = tailBuf[l];
+            tailBuf[l] = tailBuf[r];
+            tailBuf[r] = tmp;
+          }
+        }
+        const remLen = tailLen + nonceLen;
+        const paddedLen = ((remLen + 9 + 63) >> 6) << 6;
+        tailBuf[remLen] = 0x80;
+        tailBuf.fill(0, remLen + 1, paddedLen - 8);
+        const bitLen = (prefix.length + nonceLen) * 8;
+        const hi = Math.floor(bitLen / 0x100000000);
+        const lo = bitLen >>> 0;
+        tailBuf[paddedLen - 8] = (hi >>> 24) & 0xff;
+        tailBuf[paddedLen - 7] = (hi >>> 16) & 0xff;
+        tailBuf[paddedLen - 6] = (hi >>> 8) & 0xff;
+        tailBuf[paddedLen - 5] = hi & 0xff;
+        tailBuf[paddedLen - 4] = (lo >>> 24) & 0xff;
+        tailBuf[paddedLen - 3] = (lo >>> 16) & 0xff;
+        tailBuf[paddedLen - 2] = (lo >>> 8) & 0xff;
+        tailBuf[paddedLen - 1] = lo & 0xff;
+
+        workState.set(baseState);
+        compressSHA256Block(workState, tailBuf, 0);
+        if (paddedLen === 128) compressSHA256Block(workState, tailBuf, 64);
+        if (hasZeroBitsWords(workState, difficulty)) return n.toString(16);
+
+        if ((n & 255) === 255 && nowMs() - sliceStart >= 12) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          sliceStart = nowMs();
+        }
+      }
+      return "";
+    }
 
     async function digest(value) {
       const bytes = await crypto.subtle.digest("SHA-256", encoder.encode(String(value)));
@@ -646,11 +794,12 @@
     //   gpu_os_mismatch: WebGL renderer contradicts OS claimed by UA/platform
     //   engine_mismatch: the JavaScript engine is not the browser or version that the UA claims
     // watchInput reports robotic_input. The server derives webrtc_mismatch from webrtcAddresses.
-    async function antiFingerprintSignals(renderer) {
+    async function antiFingerprintSignals(renderer, firstCanvas) {
       const signals = [];
       const workerPromise = workerMismatch().catch(() => false);
       try {
-        const [a, b] = await Promise.all([canvasFingerprint(), canvasFingerprint()]);
+        const a = firstCanvas !== undefined ? firstCanvas : await canvasFingerprint();
+        const b = await canvasFingerprint();
         if (a && b && a !== b) signals.push("canvas_noise");
       } catch (_) {}
       try {
@@ -883,7 +1032,20 @@
     let ready;
     const credential = new Promise((resolve) => (ready = resolve));
 
+    async function requestChallenge() {
+      const res = await post({ type: "challenge" });
+      if (!res || !res.ok) return null;
+      try {
+        const body = await res.json();
+        if (body && typeof body.c === "string" && body.c) {
+          return { c: body.c, d: Number(body.d) || 0 };
+        }
+      } catch (_) {}
+      return null;
+    }
+
     async function collect() {
+      const challengePromise = challengeEnabled ? requestChallenge().catch(() => null) : Promise.resolve(null);
       const [canvas, audio, restore, system] = await Promise.all([
         canvasFingerprint().catch(() => ""),
         audioFingerprint().catch(() => ""),
@@ -896,16 +1058,38 @@
         details = webglDetails();
       } catch (_) {}
 
-      let features = "";
-      try {
-        features = await featureDigests(canvas, audio, details, system);
-      } catch (_) {}
+      const [features, signals, initialChallenge] = await Promise.all([
+        featureDigests(canvas, audio, details, system).catch(() => ""),
+        antiFingerprintSignals(details.renderer, canvas).catch(() => []),
+        challengePromise,
+      ]);
 
-      const data = {};
-      if (features) data.f = features;
-      if (restore) data.restore = restore;
+      const buildFingerPayload = async (ch) => {
+        const data = {};
+        if (features) data.f = features;
+        if (restore) data.restore = restore;
+        if (ch && ch.c) {
+          const nonce = await solveChallenge(ch.c, features, signals, ch.d);
+          if (nonce) {
+            data.c = ch.c;
+            data.n = nonce;
+          }
+        }
+        const payload = { type: "finger", data };
+        if (signals.length) payload.signals = signals;
+        return payload;
+      };
 
-      const answer = await post({ type: "finger", data });
+      let answer = await post(await buildFingerPayload(initialChallenge));
+      if (answer && (answer.status === 428 || answer.status === 403)) {
+        try {
+          const chBody = await answer.json();
+          if (chBody && typeof chBody.c === "string" && chBody.c) {
+            answer = await post(await buildFingerPayload({ c: chBody.c, d: Number(chBody.d) || 0 }));
+          }
+        } catch (_) {}
+      }
+
       let mayStore = false; // the server allows data in this browser's storage
       let stunUser = "";
       let stunPass = "";
@@ -940,15 +1124,6 @@
           }
         }
       } catch (_) {}
-
-      let signals = [];
-      try {
-        signals = await antiFingerprintSignals(details.renderer);
-      } catch (_) {}
-      for (const signal of signals) {
-        const data = typeof signal === "string" ? { action: signal } : signal;
-        await post({ type: "abnormal", data });
-      }
 
       try {
         if (mayStore) await refreshWebGPU();

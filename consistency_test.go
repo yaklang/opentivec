@@ -507,6 +507,109 @@ func TestCheckHTTPHeaderConsistency(t *testing.T) {
 			wantMatch:  true,
 			wantReason: "invalid_sec_fetch_site",
 		},
+		{
+			name: "sec-ch-ua-platform sent with firefox UA",
+			headers: map[string]string{
+				"User-Agent":         firefoxUA,
+				"Sec-CH-UA-Platform": `"Windows"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_for_non_chromium",
+		},
+		{
+			name: "sec-ch-ua-mobile sent with safari UA",
+			headers: map[string]string{
+				"User-Agent":       safariUA,
+				"Sec-CH-UA-Mobile": `?0`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_for_non_chromium",
+		},
+		{
+			name: "sec-ch-ua major version contradicts chrome UA",
+			headers: map[string]string{
+				"User-Agent": chromeWinUA,
+				"Sec-CH-UA":  `"Chromium";v="110", "Google Chrome";v="110", "Not=A?Brand";v="99"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_version_mismatch",
+		},
+		{
+			name: "sec-ch-ua minor drift within 2 major versions is allowed",
+			headers: map[string]string{
+				"User-Agent": chromeWinUA,
+				"Sec-CH-UA":  `"Chromium";v="130", "Google Chrome";v="130", "Not=A?Brand";v="99"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "edge brand in sec-ch-ua contradicts plain chrome UA",
+			headers: map[string]string{
+				"User-Agent": chromeWinUA,
+				"Sec-CH-UA":  `"Chromium";v="131", "Microsoft Edge";v="131"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_brand_mismatch",
+		},
+		{
+			name: "google chrome brand in sec-ch-ua contradicts edge UA",
+			headers: map[string]string{
+				"User-Agent": chromeWinUA + " Edg/131.0.0.0",
+				"Sec-CH-UA":  `"Chromium";v="131", "Google Chrome";v="131"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_brand_mismatch",
+		},
+		{
+			name: "valid edge sec-ch-ua matches edge UA",
+			headers: map[string]string{
+				"User-Agent": chromeWinUA + " Edg/131.0.0.0",
+				"Sec-CH-UA":  `"Chromium";v="131", "Microsoft Edge";v="131"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "valid desktop opera sec-ch-ua matches chromium major despite lower OPR version",
+			headers: map[string]string{
+				"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 OPR/117.0.0.0",
+				"Sec-CH-UA":  `"Not A(Brand";v="8", "Chromium";v="132", "Opera";v="117"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "stale chromium version in opera sec-ch-ua is still caught",
+			headers: map[string]string{
+				"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 OPR/117.0.0.0",
+				"Sec-CH-UA":  `"Not A(Brand";v="8", "Chromium";v="110", "Opera";v="96"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_version_mismatch",
+		},
+		{
+			name: "android app with fixed old chrome UA and newer webview client hints is allowed",
+			headers: map[string]string{
+				"User-Agent": "Mozilla/5.0 (Linux; Android 10; Pixel 4) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/95.0.0.0 Mobile Safari/537.36",
+				"Sec-CH-UA":  `"Android WebView";v="140", "Chromium";v="140", "Not?A_Brand";v="24"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "android webview spoofing desktop UA keeps real webview client hints without false positive",
+			headers: map[string]string{
+				"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/95.0.0.0 Safari/537.36",
+				"Sec-CH-UA":  `"Android WebView";v="140", "Chromium";v="140", "Not?A_Brand";v="24"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "invalid sec-fetch-mode value",
+			headers: map[string]string{
+				"User-Agent":     chromeWinUA,
+				"Sec-Fetch-Mode": "script-fetch",
+			},
+			wantMatch:  true,
+			wantReason: "invalid_sec_fetch_mode",
+		},
 	}
 
 	if mismatch, reason := CheckHTTPHeaderConsistency(nil); mismatch || reason != "" {

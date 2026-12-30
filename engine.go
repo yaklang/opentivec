@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yaklang/opentivec/collect"
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/infer"
 	"github.com/yaklang/opentivec/telemetry"
@@ -1208,6 +1209,39 @@ func (e *Engine) ReportSignal(ctx context.Context, r *http.Request, action strin
 	return true
 }
 
+// ReportSignalClaims is like ReportSignal, attributing the signal directly to claims (for example
+// signals bundled with a finger report on a visitor's first visit before the cookie is stored).
+// When claims.DeviceID is empty it falls back to the request cookie.
+func (e *Engine) ReportSignalClaims(ctx context.Context, r *http.Request, claims DeviceTokenClaims, action string, detail map[string]string) bool {
+	if !e.allowedSignals[action] {
+		return false
+	}
+	if claims.DeviceID == "" {
+		e.recordBrowserSignal(ctx, r, action, detail)
+		return true
+	}
+	e.recordSignalForClaims(ctx, r, claims, action, detail)
+	return true
+}
+
+// ReportContext builds a collect.ReportContext from r for binding report challenges to the
+// visitor's owner scope, client IP, User-Agent, and optional JA4 TLS fingerprint.
+func (e *Engine) ReportContext(r *http.Request) collect.ReportContext {
+	if r == nil {
+		return collect.ReportContext{}
+	}
+	var ja4 string
+	if e.ja4Resolver != nil {
+		ja4 = e.ja4Resolver(r)
+	}
+	return collect.ReportContext{
+		Owner:     Owner(r.Host, e.tenant(r)),
+		ClientIP:  ClientNetwork(e.clientIP(r)),
+		UserAgent: r.Header.Get("User-Agent"),
+		JA4:       ja4,
+	}
+}
+
 // ReportWebRTCAddress compares the public address that a STUN server saw for the browser with the
 // address of its HTTP requests, and records webrtc_mismatch when they belong to different networks.
 // It reports whether they do. Only global unicast addresses of the same IP version are compared, and
@@ -1403,12 +1437,19 @@ func (e *Engine) usesDefaultBrowserProfile(snap *ModelSnapshot) bool {
 }
 
 func (e *Engine) recordBrowserSignal(ctx context.Context, r *http.Request, action string, detail map[string]string) {
+	if r == nil {
+		return
+	}
+	_, claims, _ := e.requestDeviceClaims(r, e.now())
+	e.recordSignalForClaims(ctx, r, claims, action, detail)
+}
+
+func (e *Engine) recordSignalForClaims(ctx context.Context, r *http.Request, claims DeviceTokenClaims, action string, detail map[string]string) {
 	rs, remember := e.store.(DeviceRiskStore)
 	if r == nil || (!remember && e.signalHandler == nil) {
 		return
 	}
 	now := e.now()
-	_, claims, _ := e.requestDeviceClaims(r, now)
 	deviceID := claims.DeviceID
 	// Remember the signal so later decisions on this credential can score it. Reporting is
 	// best effort: a store failure must not reject the client's report.

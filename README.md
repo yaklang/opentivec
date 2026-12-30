@@ -81,14 +81,18 @@ func main() {
 }
 ```
 
-### Evaluation errors
+### Evaluation errors and hardening
 
 `Handler.Middleware` allows a request when `Engine.Evaluate` returns an error, for example after a store timeout. Set `OnError` to log or count these errors. Set `FailClosed` to reject the affected requests with HTTP 503 instead:
 
 ```go
 otv.OnError = func(r *http.Request, err error) { log.Printf("opentivec: %v", err) }
 otv.FailClosed = true
+otv.AllowedHosts = []string{"example.com", "*.app.example.com"} // 421 Misdirected Request otherwise
+otv.ReportVerifier = collect.NewReportVerifier(secret)          // one-time context-bound PoW on /otv/report
 ```
+
+- **Report challenges & bundled anti-fingerprint probes**: `collector.js` bundles static anti-fingerprint probes (`canvas_noise`, `env_mismatch`, `worker_mismatch`, `proto_tamper`, `webdriver`, `chrome_inconsistent`, `gpu_os_mismatch`, `engine_mismatch`) directly into the `finger` report so they do not depend on a separate `type:"abnormal"` request and attach atomically to the issued credential via `Engine.ReportSignalClaims`. Setting `Handler.ReportVerifier` requires each `finger` report to solve a statelessly issued, one-time, context-bound (owner, client IP, User-Agent, and opt-in JA4 cipher hash) adaptive proof-of-work covering both `f` and the bundled `signals`; it prevents post-solve tampering and replay and raises submission cost, though like any client-side telemetry it cannot prove an untrusted client ran the probes honestly. `AllowedHosts` rejects untrusted `Host` headers with HTTP 421 (exact hostnames also bound owner namespaces; wildcard patterns should be paired with `TenantResolver` when bounding owner cardinality).
 
 ### Redis Store (`store/redis`)
 
