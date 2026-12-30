@@ -778,7 +778,7 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 	now := e.now()
 	owner := Owner(r.Host, e.tenant(r))
 
-	if tok, c, ok := e.requestDeviceClaims(r, now); ok {
+	if tok, c, tokDomain, ok := e.requestDeviceToken(r, now); ok {
 		twin, err := e.isTwinCopy(ctx, owner, c, now)
 		if err != nil {
 			// A failed lookup cannot rule out a twin.
@@ -791,11 +791,9 @@ func (e *Engine) ensureDeviceClaimsWithSnap(w http.ResponseWriter, r *http.Reque
 		if newTok, newClaims, src := e.recoverSharedDevice(w, r, owner, tok, c, features, snap, now); src != "" {
 			return newTok, newClaims, src
 		}
-		if domain := MatchCookieDomain(r.Host, e.cookieDomains); domain != "" {
-			if _, domainOK := OpenDeviceTokenClaims(e.secret, domain, tok, e.deviceLifetime, now); !domainOK && !e.otherDeviceOnDomain(r, now) {
-				newTok, sealed := e.issueDeviceClaims(w, r, c, "", now)
-				return newTok, sealed, SourceCookie
-			}
+		if tokDomain == "" && MatchCookieDomain(r.Host, e.cookieDomains) != "" && !e.otherDeviceOnDomain(r, now) {
+			newTok, sealed := e.issueDeviceClaims(w, r, c, "", now)
+			return newTok, sealed, SourceCookie
 		}
 		return tok, c, SourceCookie
 	}
@@ -883,15 +881,14 @@ func (e *Engine) issueRecovered(w http.ResponseWriter, r *http.Request, owner st
 // have issued. It is false with a Store that does not implement DeviceRiskStore, because the engine
 // cannot tell there whether the device has a fingerprint on the site.
 func (e *Engine) isSharedCredential(r *http.Request, token string, now time.Time) bool {
-	domain := MatchCookieDomain(r.Host, e.cookieDomains)
-	if domain == "" {
+	if len(e.cookieDomains) == 0 {
 		return false
 	}
 	if _, ok := e.store.(DeviceRiskStore); !ok {
 		return false
 	}
-	_, shared := OpenDeviceTokenClaims(e.secret, domain, token, e.deviceLifetime, now)
-	return shared
+	_, domain, ok := e.openRequestDeviceToken(r, token, now)
+	return ok && domain != ""
 }
 
 // recoverSharedDevice applies fingerprint recovery to a parent domain credential whose device has no
@@ -1434,53 +1431,70 @@ func (e *Engine) session(r *http.Request) string {
 	return ""
 }
 
-func (e *Engine) openRequestDeviceClaims(r *http.Request, token string, now time.Time) (DeviceTokenClaims, bool) {
+// openRequestDeviceToken verifies token for r and returns its claims along with the matching
+// configured parent cookie domain that verified it (empty for a host-only scope).
+func (e *Engine) openRequestDeviceToken(r *http.Request, token string, now time.Time) (DeviceTokenClaims, string, bool) {
 	if token == "" {
-		return DeviceTokenClaims{}, false
+		return DeviceTokenClaims{}, "", false
 	}
-	if c, ok := OpenDeviceTokenClaims(e.secret, SiteScope(r.Host), token, e.deviceLifetime, now); ok {
-		return c, true
+	domains := matchingCookieDomains(r.Host, e.cookieDomains)
+	if len(domains) == 0 {
+		c, ok := OpenDeviceTokenClaims(e.secret, SiteScope(r.Host), token, e.deviceLifetime, now)
+		return c, "", ok
 	}
-	domain := MatchCookieDomain(r.Host, e.cookieDomains)
-	if domain == "" {
-		return DeviceTokenClaims{}, false
+	if c, ok := OpenDeviceTokenClaims(e.secret, hostOnlyScope(r.Host, domains[0]), token, e.deviceLifetime, now); ok {
+		return c, "", true
 	}
-	if c, ok := OpenDeviceTokenClaims(e.secret, domain, token, e.deviceLifetime, now); ok {
-		return c, true
+	for _, domain := range domains {
+		if c, ok := OpenDeviceTokenClaims(e.secret, domain, token, e.deviceLifetime, now); ok {
+			return c, domain, true
+		}
 	}
-	return OpenDeviceTokenClaims(e.secret, hostOnlyScope(r.Host, domain), token, e.deviceLifetime, now)
+	return DeviceTokenClaims{}, "", false
+}
+
+func (e *Engine) openRequestDeviceClaims(r *http.Request, token string, now time.Time) (DeviceTokenClaims, bool) {
+	c, _, ok := e.openRequestDeviceToken(r, token, now)
+	return c, ok
+}
+
+// requestDeviceToken returns the request's device credential and the matching configured parent
+// domain that verified it (empty for a host-only credential). Host-only credentials precede
+// parent domain ones, and more specific parent domains precede shorter ones, because cookie
+// order changes in browsers when a cookie is rewritten.
+func (e *Engine) requestDeviceToken(r *http.Request, now time.Time) (token string, claims DeviceTokenClaims, domain string, ok bool) {
+	for _, cookie := range r.CookiesNamed(e.cookieName) {
+		c, d, valid := e.openRequestDeviceToken(r, cookie.Value, now)
+		if !valid {
+			continue
+		}
+		if d == "" {
+			return cookie.Value, c, "", true
+		}
+		if !ok || len(d) > len(domain) {
+			token, claims, domain, ok = cookie.Value, c, d, true
+		}
+	}
+	return token, claims, domain, ok
 }
 
 // requestDeviceClaims returns the request's device credential. A host-only credential precedes
 // a parent domain one, because cookie order changes in browsers when a cookie is rewritten.
 func (e *Engine) requestDeviceClaims(r *http.Request, now time.Time) (token string, claims DeviceTokenClaims, ok bool) {
-	domain := MatchCookieDomain(r.Host, e.cookieDomains)
-	for _, cookie := range r.CookiesNamed(e.cookieName) {
-		c, valid := e.openRequestDeviceClaims(r, cookie.Value, now)
-		if !valid {
-			continue
-		}
-		if _, shared := OpenDeviceTokenClaims(e.secret, domain, cookie.Value, e.deviceLifetime, now); domain == "" || !shared {
-			return cookie.Value, c, true
-		}
-		if !ok {
-			token, claims, ok = cookie.Value, c, true
-		}
-	}
+	token, claims, _, ok = e.requestDeviceToken(r, now)
 	return token, claims, ok
 }
 
 // otherDeviceOnDomain reports whether the request also carries a parent domain credential of a
 // device other than the current one. Overwriting it would drop that device's bans on other subdomains.
 func (e *Engine) otherDeviceOnDomain(r *http.Request, now time.Time) bool {
-	domain := MatchCookieDomain(r.Host, e.cookieDomains)
-	if domain == "" {
+	if len(e.cookieDomains) == 0 {
 		return false
 	}
 	_, current, _ := e.requestDeviceClaims(r, now)
 	return slices.ContainsFunc(r.CookiesNamed(e.cookieName), func(cookie *http.Cookie) bool {
-		c, ok := OpenDeviceTokenClaims(e.secret, domain, cookie.Value, e.deviceLifetime, now)
-		return ok && c.DeviceID != current.DeviceID
+		c, domain, ok := e.openRequestDeviceToken(r, cookie.Value, now)
+		return ok && domain != "" && c.DeviceID != current.DeviceID
 	})
 }
 
