@@ -44,9 +44,10 @@ type Handler struct {
 	// the browser asks it for its public address and a web proxy that leaves out UDP shows up as
 	// webrtc_mismatch. Empty by default: it reveals the visitor's address behind such a proxy to you.
 	STUNServer string
-	// STUNVerifier, when set together with STUNServer, proves that a reported UDP exit actually came
-	// from the browser's session via a TURN-style 401 challenge served by STUNVerifier.Serve.
-	// Client-supplied addresses without a verified proof are ignored.
+	// STUNVerifier, when set together with STUNServer, verifies via a TURN-style 401 challenge served
+	// by STUNVerifier.Serve that a browser holding the issued credential sent UDP traffic from the
+	// recorded address. Client-supplied addresses without a verified proof are ignored. Challenge state
+	// is kept in process memory, so HTTP reports and UDP STUN traffic must hit the same instance.
 	STUNVerifier *collect.STUNVerifier
 	OnBlock      func(w http.ResponseWriter, r *http.Request, d opentivec.Decision)
 	// OnError observes errors returned by Engine.Evaluate, such as a store timeout.

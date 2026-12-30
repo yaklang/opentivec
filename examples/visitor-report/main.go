@@ -44,7 +44,8 @@ const (
 	maxVisits     = 500
 	maxUses       = 20000 // requests per engine
 	maxProbeBytes = 128 << 10
-	maxAddresses  = 8 // STUN addresses per visit
+	maxAddresses  = 8  // STUN addresses per visit
+	maxPeers      = 64 // linked peer device IDs per visit (matches opentivec.MaxMachineSightings)
 )
 
 // visit is everything one page load revealed. The server's mutex guards it.
@@ -74,6 +75,7 @@ type visit struct {
 	signals     []string
 	details     []string // what the browser added to each signal
 	stun        []string // public addresses that the STUN server saw
+	stunIssued  bool     // at most one STUN challenge per visit
 	decision    opentivec.Decision
 	probe       probe
 }
@@ -448,7 +450,7 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 		}
 		s.mu.Lock()
 		for _, linked := range peers {
-			if !slices.Contains(v.peers, linked) && len(v.peers) < maxAddresses {
+			if !slices.Contains(v.peers, linked) && len(v.peers) < maxPeers {
 				v.peers = append(slices.Clone(v.peers), linked) // copies of the visit share the slice
 			}
 		}
@@ -473,9 +475,13 @@ func (s *server) collect(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	v.credential = claims.TokenID
 	v.device, v.issued, v.source, v.churn, v.features, v.sent = claims.DeviceID, claims.IssuedAt, source, churn, rep.Features, sentDigests(rep.RawFeatures)
+	issueSTUN := s.stun != nil && !v.stunIssued
+	if issueSTUN {
+		v.stunIssued = true
+	}
 	s.mu.Unlock()
 	resp := map[string]string{"d": token}
-	if s.stun != nil {
+	if issueSTUN {
 		if su, sp := s.stun.Issue(v.id); su != "" {
 			resp["su"], resp["sp"] = su, sp
 		}

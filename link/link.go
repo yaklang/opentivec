@@ -125,8 +125,7 @@ const (
 	// tutorial or a single-directory mirror does not connect unrelated visitors.
 	minRarePaths = 4
 	minRareDirs  = 2
-	// maxFocusedPaths keeps site-wide crawlers from colliding with ordinary visitors
-	// on rare served paths unless the shared set is a substantial fraction of each.
+	// maxFocusedPaths keeps site-wide crawlers out of RarePath matching altogether.
 	maxFocusedPaths = 50
 )
 
@@ -312,6 +311,9 @@ func linkRare(sources map[string]*source, maxSources int, add func(a, b string, 
 			})
 			e := Evidence{Kind: kind, Count: len(values), Sources: len(holders[trait{kind, values[0]}])}
 			for _, v := range values[:min(len(values), maxExamples)] {
+				if kind == RarePath || kind == MissingPath {
+					v = redactPathTokens(v)
+				}
 				e.Examples = append(e.Examples, clip(v))
 			}
 			e.Text = fmt.Sprintf("%s %q; %d of %d sources on this site did", phrase[kind], e.Examples[0], e.Sources, len(sources))
@@ -353,10 +355,7 @@ func qualifiesRarePaths(values []string, a, b *source) bool {
 	if len(values) < minRarePaths {
 		return false
 	}
-	if len(a.paths) > maxFocusedPaths && len(values)*4 < len(a.paths) {
-		return false
-	}
-	if len(b.paths) > maxFocusedPaths && len(values)*4 < len(b.paths) {
+	if len(a.paths) > maxFocusedPaths || len(b.paths) > maxFocusedPaths {
 		return false
 	}
 	dirs := map[string]bool{}

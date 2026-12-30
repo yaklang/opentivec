@@ -312,10 +312,15 @@ func TestRefererEvidenceAndNoiseSuppression(t *testing.T) {
 		t.Fatalf("referer evidence leaked query or wrong host: %+v", p.Evidence)
 	}
 
-	// 2. Public platforms (search engines, HN, GitHub, shorteners) never connect.
+	// 2. Public platforms (search engines, regional Google/Yahoo, AI chat, HN, GitHub, shorteners) never connect.
 	for _, ref := range []string{
 		"https://www.google.com/",
+		"https://www.google.co.in/search?q=x",
+		"https://www.google.com.br/",
 		"https://m.baidu.com/s?wd=test",
+		"https://search.yahoo.co.jp/search",
+		"https://search.naver.com/search.naver",
+		"https://chatgpt.com/",
 		"https://news.ycombinator.com/item?id=1",
 		"https://github.com/org/repo",
 		"https://t.co/abc",
@@ -398,12 +403,51 @@ func TestRareServedPathsHabits(t *testing.T) {
 		t.Fatalf("short 3-file tutorial connected: %+v", p)
 	}
 
-	// 4. Site-wide crawler colliding on 4 rare paths with a focused visitor does not connect.
+	// 4. Site-wide crawlers (crawler vs visitor, and crawler vs crawler) do not connect.
 	crawlLogs := slices.Clone(logs)
 	for i := range 80 {
 		crawlLogs = append(crawlLogs, get("a", fmt.Sprintf("/catalog/item-%d", i), 200, time.Duration(i)*time.Second))
 	}
 	if p := pair(Analyze(crawlLogs, Options{}), "a", "b"); p != nil {
-		t.Fatalf("site-wide crawler connected: %+v", p)
+		t.Fatalf("site-wide crawler connected with visitor: %+v", p)
+	}
+	twoCrawlers := crowd()
+	for _, who := range []string{"c1", "c2"} {
+		for i := range 80 {
+			twoCrawlers = append(twoCrawlers, get(who, fmt.Sprintf("/dir%d/longtail-%d", i%5, i), 200, time.Duration(i)*time.Second))
+		}
+	}
+	if p := pair(Analyze(twoCrawlers, Options{}), "c1", "c2"); p != nil {
+		t.Fatalf("two site-wide crawlers connected: %+v", p)
+	}
+
+	// 5. One rare article plus its static subresources (.css, .png) must not connect two readers.
+	article := []string{"/post/rare-article", "/static/rare-article.css", "/img/rare-1.png", "/img/rare-2.png"}
+	artLogs := crowd()
+	for _, who := range []string{"r1", "r2"} {
+		for i, path := range article {
+			artLogs = append(artLogs, get(who, path, 200, time.Duration(i)*time.Second))
+		}
+	}
+	if p := pair(Analyze(artLogs, Options{}), "r1", "r2"); p != nil {
+		t.Fatalf("article subresources connected unrelated readers: %+v", p)
+	}
+
+	// 6. High-entropy tokens and JWTs in path segments are masked in reported Examples.
+	const hexTok = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+	const jwtTok = "eyJhbGciOiJIUzI1NiJ9.eyJ1IjoxfQ.aB3dE6gH9jK2mN5p"
+	tokPaths := []string{"/reset/" + hexTok, "/invite/" + jwtTok, "/alpha/item1", "/beta/item2"}
+	tokLogs := crowd()
+	for _, who := range []string{"ta", "tb"} {
+		for i, path := range tokPaths {
+			tokLogs = append(tokLogs, get(who, path, 200, time.Duration(i)*time.Second))
+		}
+	}
+	pt := pair(Analyze(tokLogs, Options{}), "ta", "tb")
+	if pt == nil {
+		t.Fatal("expected rare token paths to connect")
+	}
+	if rendered := fmt.Sprint(pt.Evidence); strings.Contains(rendered, hexTok) || strings.Contains(rendered, jwtTok) {
+		t.Fatalf("token leaked into report examples: %s", rendered)
 	}
 }

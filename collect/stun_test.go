@@ -20,7 +20,7 @@ func stunRequest() []byte {
 
 func allocateRequest(user, realm, nonce, password string) []byte {
 	tx := append(binary.BigEndian.AppendUint32(nil, stunMagicCookie), "1234567890ab"...)
-	var attrs []byte
+	attrs := appendSTUNAttr(nil, stunAttrRequestedTransport, []byte{17, 0, 0, 0})
 	if user != "" {
 		attrs = appendSTUNAttr(attrs, stunAttrUsername, []byte(user))
 	}
@@ -121,6 +121,12 @@ func TestSTUNVerifierChallengeAndIsolation(t *testing.T) {
 	// Plain binding requests still work on the same socket.
 	if resp := v.handlePacket(stunRequest(), victimIP); resp == nil || binary.BigEndian.Uint16(resp) != stunBindingSuccess {
 		t.Fatalf("plain binding failed: %x", resp)
+	}
+
+	// Allocate without RFC 8656 REQUESTED-TRANSPORT is silently dropped (curbs amplification).
+	bareAlloc := append(binary.BigEndian.AppendUint32([]byte{0, 3, 0, 0}, stunMagicCookie), "1234567890ab"...)
+	if resp := v.handlePacket(bareAlloc, victimIP); resp != nil {
+		t.Fatalf("allocate without REQUESTED-TRANSPORT got response: %x", resp)
 	}
 
 	u, p := v.Issue("session-a")

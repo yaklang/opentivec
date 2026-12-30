@@ -54,16 +54,24 @@ var registries = []string{"com", "net", "org", "gov", "edu", "mil", "ac", "co", 
 // commonReferers are public search engines, social networks, link shorteners and
 // large developer/news sites that send unrelated visitors to the same pages.
 var commonReferers = []string{
-	"google.com", "google.co.uk", "google.co.jp", "google.de", "google.fr", "google.com.hk", "google.com.tw",
 	"bing.com", "baidu.com", "duckduckgo.com", "yahoo.com", "yandex.ru", "yandex.com",
-	"sogou.com", "so.com", "ecosia.org", "search.brave.com", "kagi.com",
+	"sogou.com", "so.com", "ecosia.org", "search.brave.com", "kagi.com", "naver.com", "daum.net",
+	"chatgpt.com", "openai.com", "claude.ai", "perplexity.ai",
 	"t.co", "twitter.com", "x.com", "facebook.com", "instagram.com", "linkedin.com",
 	"reddit.com", "news.ycombinator.com", "youtube.com", "youtu.be", "wikipedia.org",
 	"github.com", "gitlab.com", "bitbucket.org", "stackoverflow.com", "medium.com",
 	"substack.com", "dev.to", "lobste.rs", "producthunt.com", "discord.com", "t.me",
+	"quora.com", "pinterest.com", "tiktok.com", "threads.net", "bsky.app", "mastodon.social",
 	"zhihu.com", "weibo.com", "bilibili.com", "csdn.net", "juejin.cn", "cnblogs.com",
 	"v2ex.com", "jianshu.com", "qq.com", "douban.com",
-	"bit.ly", "tinyurl.com", "ow.ly", "buff.ly",
+	"bit.ly", "tinyurl.com", "ow.ly", "buff.ly", "linktr.ee",
+}
+
+// subresourceExtensions are page assets fetched automatically by browsers when loading a page.
+var subresourceExtensions = []string{
+	".css", ".js", ".mjs", ".map",
+	".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif", ".bmp",
+	".woff", ".woff2", ".ttf", ".otf", ".eot",
 }
 
 var (
@@ -116,7 +124,7 @@ func (x *extractor) add(s *source, r Request) {
 	missing := r.Blocked || r.Status == 404 || r.Status == 403
 	if missing {
 		x.keep(s, MissingPath, path)
-	} else if r.Status == 200 || r.Status == 206 {
+	} else if (r.Status == 200 || r.Status == 206) && isReadMethod(r.Method) && !isSubresource(path) {
 		x.keep(s, RarePath, path)
 	}
 
@@ -306,9 +314,85 @@ func (x *extractor) referer(s *source, raw string) {
 }
 
 func isCommonReferer(host string) bool {
-	return slices.ContainsFunc(commonReferers, func(pub string) bool {
+	if slices.ContainsFunc(commonReferers, func(pub string) bool {
 		return host == pub || strings.HasSuffix(host, "."+pub)
+	}) {
+		return true
+	}
+	// Match regional search/portal domains such as google.co.in, google.com.br, search.yahoo.co.jp.
+	base := refererBaseDomain(host)
+	brand, _, ok := strings.Cut(base, ".")
+	return ok && slices.Contains([]string{"google", "yahoo", "bing", "yandex", "amazon"}, brand)
+}
+
+func isReadMethod(method string) bool {
+	if method == "" {
+		return true
+	}
+	m := strings.ToUpper(method)
+	return m == "GET" || m == "HEAD"
+}
+
+func isSubresource(path string) bool {
+	lower := strings.ToLower(path)
+	return slices.ContainsFunc(subresourceExtensions, func(ext string) bool {
+		return strings.HasSuffix(lower, ext)
 	})
+}
+
+// redactPathTokens masks path segments that look like JWTs or high-entropy bearer/reset tokens so
+// live URLs are not printed verbatim in reports.
+func redactPathTokens(path string) string {
+	parts := strings.Split(path, "/")
+	changed := false
+	for i, seg := range parts {
+		if looksLikeTokenSegment(seg) {
+			parts[i] = "[redacted]"
+			changed = true
+		}
+	}
+	if !changed {
+		return path
+	}
+	return strings.Join(parts, "/")
+}
+
+func looksLikeTokenSegment(seg string) bool {
+	if len(seg) < 20 {
+		return false
+	}
+	if strings.HasPrefix(seg, "eyJ") && strings.Count(seg, ".") == 2 {
+		return true
+	}
+	// Ordinary filenames with extensions (e.g. access.log.2026-12-08.gz) are not bearer tokens.
+	if strings.Contains(seg, ".") {
+		return false
+	}
+	var digits, letters, hexChars, other int
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+			hexChars++
+		case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+			letters++
+			hexChars++
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			letters++
+		case c == '-' || c == '_':
+		default:
+			other++
+		}
+	}
+	if other > 0 || digits == 0 || letters == 0 {
+		return false
+	}
+	// Pure hex >= 24 chars (MD5/SHA/128-bit random token) or mixed alphanumeric token >= 24 chars with many digits.
+	if hexChars == len(seg) && len(seg) >= 24 {
+		return true
+	}
+	return len(seg) >= 24 && digits >= 4 && !strings.Contains(seg, "-")
 }
 
 // refererBaseDomain collapses ordinary subdomains (such as www.site.example and m.site.example)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -108,7 +109,7 @@ func TestReportOnLinkedBrowser(t *testing.T) {
 		t.Error(got)
 	}
 	before := visit{id: "b", device: "new", credential: "new"}
-	if r := buildReport(v, []visit{old, before, v}); !strings.Contains(r.Headline, "第 3 次") || !strings.Contains(r.Headline, "别的编号") || !strings.Contains(r.Conclusion, "别的浏览器") {
+	if r := buildReport(v, []visit{old, before, v}); !strings.Contains(r.Headline, "可能是第 3 次") || !strings.Contains(r.Headline, "别的编号") || !strings.Contains(r.Conclusion, "别的浏览器") {
 		t.Errorf("returning visitor: headline %q, conclusion %q", r.Headline, r.Conclusion)
 	}
 	same := fingerprint.Features{}
@@ -213,6 +214,13 @@ func TestWebRTCReportRequiresVerifiedProof(t *testing.T) {
 		t.Fatalf("finger resp = %s err=%v", fBody, err)
 	}
 
+	// Repeating finger for the same visit must not issue a second STUN challenge.
+	_, fBody2 := postJSON("/collect/"+visitID, `{"type":"finger","data":{"f":"`+feat+`"}}`, fResp.Cookies())
+	var issued2 map[string]string
+	if err := json.Unmarshal([]byte(fBody2), &issued2); err != nil || issued2["su"] != "" || issued2["sp"] != "" {
+		t.Fatalf("second finger issued another STUN challenge: %s", fBody2)
+	}
+
 	// Self-reported external address without a UDP-verified proof must not enter v.stun or link peers.
 	wResp, _ := postJSON("/collect/"+visitID, `{"type":"webrtc","data":{"address":"198.51.100.77","f":"`+feat+`"}}`, fResp.Cookies())
 	if wResp.StatusCode != http.StatusNoContent {
@@ -247,15 +255,34 @@ func TestLinkedVisitCountIncrementsAcrossBrowsers(t *testing.T) {
 	}{
 		{chrome1, "初次见面，记住了"},
 		{chrome2, "第 2 次见到你"},
-		{firefox1, "第 3 次见到你"},
-		{firefox2, "第 4 次见到你"},
-		{chrome3, "第 5 次见到你"},
-		{cleared1, "第 6 次见到你"},
+		{firefox1, "可能是第 3 次见到你"},
+		{firefox2, "可能是第 4 次见到你"},
+		{chrome3, "可能是第 5 次见到你"},
+		{cleared1, "可能是第 6 次见到你"},
 	}
 	for i, tc := range wantHeadlines {
 		r := buildReport(tc.v, timeline[:i+2])
 		if !strings.Contains(r.Headline, tc.want) {
 			t.Errorf("step %d (%s): headline=%q, want substring %q (conclusion=%q)", i+1, tc.v.id, r.Headline, tc.want, r.Conclusion)
 		}
+	}
+
+	// Marker-only links (and repeated curl hits) must never disclose the carrier's visit count or inflate totals.
+	alice1 := visit{id: "a1", at: now, ip: "198.51.100.1", credential: "cred-alice", marker: "MARKERALICE"}
+	var bobVisits []visit
+	for i := range 6 {
+		bobVisits = append(bobVisits, visit{id: fmt.Sprintf("b%d", i), at: now.Add(time.Duration(i+1) * time.Second), ip: "203.0.113.2", credential: "cred-bob"})
+	}
+	bobClick := visit{id: "bclick", at: now.Add(10 * time.Second), ip: "203.0.113.2", credential: "cred-bob", uri: "/with/MARKERALICE"}
+	var curls []visit
+	for i := range 5 {
+		curls = append(curls, visit{id: fmt.Sprintf("curl%d", i), at: now.Add(time.Duration(20+i) * time.Second), ip: "203.0.113.3", uri: "/with/MARKERALICE"})
+	}
+	alice2 := visit{id: "a2", at: now.Add(time.Minute), ip: "198.51.100.1", credential: "cred-alice"}
+	markerTimeline := append(append([]visit{alice1}, bobVisits...), bobClick)
+	markerTimeline = append(append(markerTimeline, curls...), alice2)
+	rAlice := buildReport(alice2, markerTimeline)
+	if rAlice.Headline != "第 2 次见到你" {
+		t.Fatalf("marker link inflated Alice's count: headline=%q conclusion=%q", rAlice.Headline, rAlice.Conclusion)
 	}
 }

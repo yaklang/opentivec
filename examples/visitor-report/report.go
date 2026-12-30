@@ -189,19 +189,19 @@ func headline(v visit, seen, linked int, best *match) string {
 	total := seen + linked + 1
 	switch {
 	case seen > 0 && linked > 0 && len(v.peers) > 0:
-		return fmt.Sprintf("第 %d 次见到你，这台机器好像还有别的编号", total)
+		return fmt.Sprintf("可能是第 %d 次见到你，这台机器好像还有别的编号", total)
 	case seen > 0 && linked > 0:
-		return fmt.Sprintf("第 %d 次见到你（含关联来访）", total)
+		return fmt.Sprintf("可能是第 %d 次见到你（含关联来访）", total)
 	case seen > 0 && len(v.peers) > 0:
 		return fmt.Sprintf("第 %d 次见到你，这台机器好像还有别的编号", seen+1)
 	case seen > 0:
 		return fmt.Sprintf("第 %d 次见到你", seen+1)
 	case linked > 0 && (v.source == opentivec.SourceRecover || (best != nil && best.same)):
-		return fmt.Sprintf("第 %d 次见到你，编号换了但好像见过你", total)
+		return fmt.Sprintf("可能是第 %d 次见到你，编号换了但好像见过你", total)
 	case linked > 0 && len(v.peers) > 0:
-		return fmt.Sprintf("第 %d 次见到你，换了个浏览器？这台机器好像来过", total)
+		return fmt.Sprintf("可能是第 %d 次见到你，换了个浏览器？这台机器好像来过", total)
 	case linked > 0:
-		return fmt.Sprintf("第 %d 次见到你（含关联来访）", total)
+		return fmt.Sprintf("可能是第 %d 次见到你（含关联来访）", total)
 	case best != nil && best.same: // the same browser without its cookies
 		return "编号换了，但好像见过你"
 	case len(v.peers) > 0:

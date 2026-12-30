@@ -20,18 +20,19 @@ import (
 )
 
 const (
-	stunHeaderBytes          = 20
-	stunMagicCookie          = 0x2112A442
-	stunBindingRequest       = 0x0001
-	stunBindingSuccess       = 0x0101
-	stunAllocateRequest      = 0x0003
-	stunAllocateError        = 0x0113
-	stunAttrUsername         = 0x0006
-	stunAttrMessageIntegrity = 0x0008
-	stunAttrErrorCode        = 0x0009
-	stunAttrRealm            = 0x0014
-	stunAttrNonce            = 0x0015
-	stunAttrXORMappedAddress = 0x0020
+	stunHeaderBytes            = 20
+	stunMagicCookie            = 0x2112A442
+	stunBindingRequest         = 0x0001
+	stunBindingSuccess         = 0x0101
+	stunAllocateRequest        = 0x0003
+	stunAllocateError          = 0x0113
+	stunAttrUsername           = 0x0006
+	stunAttrMessageIntegrity   = 0x0008
+	stunAttrErrorCode          = 0x0009
+	stunAttrRealm              = 0x0014
+	stunAttrNonce              = 0x0015
+	stunAttrRequestedTransport = 0x0019
+	stunAttrXORMappedAddress   = 0x0020
 
 	stunRealm          = "opentivec"
 	stunChallengeTTL   = time.Minute
@@ -77,13 +78,16 @@ func serveSTUN(pc net.PacketConn, v *STUNVerifier) error {
 	}
 }
 
-// STUNVerifier binds a browser's public UDP address to its HTTP session through a stateless
-// TURN-style 401 challenge (RFC 5389 / RFC 8656) without allocating any relay ports.
+// STUNVerifier binds a browser's public UDP address to a one-time challenge credential through a
+// stateless TURN-style 401 challenge (RFC 5389 / RFC 8656) without allocating any relay ports.
 //
 // Serve answers both plain STUN binding requests and authenticated Allocate challenges on the same
 // UDP socket. After verifying the round-trip nonce (bound to the UDP source address) and the
-// session's MESSAGE-INTEGRITY credential, it records the observed UDP source IP under that
+// challenge's MESSAGE-INTEGRITY credential, it records the observed UDP source IP under that
 // one-time username and replies 403 Forbidden so no relay is ever created.
+//
+// Challenge state lives in process memory; multi-instance deployments must route a session's HTTP
+// report and UDP STUN traffic to the same instance.
 type STUNVerifier struct {
 	secret []byte
 	now    func() time.Time
@@ -207,6 +211,7 @@ func (v *STUNVerifier) handleAllocate(req []byte, from netip.AddrPort) []byte {
 	now := v.now()
 
 	var user, realm, nonce, integrity []byte
+	hasTransport := false
 	miOffset := -1
 	pos := stunHeaderBytes
 	for pos+4 <= len(req) {
@@ -218,6 +223,10 @@ func (v *STUNVerifier) handleAllocate(req []byte, from netip.AddrPort) []byte {
 		}
 		val := req[pos+4 : pos+4+length]
 		switch typ {
+		case stunAttrRequestedTransport:
+			if length == 4 && val[0] == 17 { // RFC 8656 §7.2: UDP transport protocol number 17
+				hasTransport = true
+			}
 		case stunAttrUsername:
 			user = val
 		case stunAttrRealm:
@@ -235,32 +244,36 @@ func (v *STUNVerifier) handleAllocate(req []byte, from netip.AddrPort) []byte {
 		}
 	}
 
+	if !hasTransport {
+		// Drop malformed Allocate probes without RFC 8656 REQUESTED-TRANSPORT to curb UDP amplification.
+		return nil
+	}
 	if len(user) == 0 || len(nonce) == 0 || miOffset < 0 || len(integrity) != stunIntegrityBytes {
-		return stunErrorResponse(tx, 401, "Unauthorized", stunRealm, v.nonceFor(ip, now), nil)
+		return stunErrorResponse(tx, 401, "", stunRealm, v.nonceFor(ip, now), nil)
 	}
 	if string(realm) != stunRealm {
-		return stunErrorResponse(tx, 401, "Unauthorized", stunRealm, v.nonceFor(ip, now), nil)
+		return stunErrorResponse(tx, 401, "", stunRealm, v.nonceFor(ip, now), nil)
 	}
 	ok, stale := v.checkNonce(string(nonce), ip, now)
 	if stale {
-		return stunErrorResponse(tx, 438, "Stale Nonce", stunRealm, v.nonceFor(ip, now), nil)
+		return stunErrorResponse(tx, 438, "", stunRealm, v.nonceFor(ip, now), nil)
 	}
 	if !ok {
-		return stunErrorResponse(tx, 401, "Unauthorized", stunRealm, v.nonceFor(ip, now), nil)
+		return stunErrorResponse(tx, 401, "", stunRealm, v.nonceFor(ip, now), nil)
 	}
 
 	password, found := v.lookupPassword(string(user), now)
 	if !found {
-		return stunErrorResponse(tx, 401, "Unauthorized", stunRealm, v.nonceFor(ip, now), nil)
+		return stunErrorResponse(tx, 401, "", stunRealm, v.nonceFor(ip, now), nil)
 	}
 	key := md5.Sum([]byte(string(user) + ":" + stunRealm + ":" + password))
 	if !verifyMessageIntegrity(req, miOffset, key[:], integrity) {
-		return stunErrorResponse(tx, 401, "Unauthorized", stunRealm, v.nonceFor(ip, now), nil)
+		return stunErrorResponse(tx, 401, "", stunRealm, v.nonceFor(ip, now), nil)
 	}
 
 	v.recordAddr(string(user), ip.String(), now)
 	// Signed 403 ends ICE gathering promptly in both Chromium and Firefox without allocating any relay.
-	return stunErrorResponse(tx, 403, "Forbidden", "", "", key[:])
+	return stunErrorResponse(tx, 403, "", "", "", key[:])
 }
 
 func (v *STUNVerifier) lookupPassword(username string, now time.Time) (string, bool) {

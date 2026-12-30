@@ -132,8 +132,9 @@ func buildDossier(v visit, all []visit) []entry {
 	return entries
 }
 
-// dossierWithLinkedCount builds the dossier for v and also returns how many visits before v belong
-// to visitors linked at Level Possible (same machine, recovered identity, or unspread marker).
+// dossierWithLinkedCount builds the dossier for v and also returns how many page visits before v
+// belong to visitors linked as the same machine or a recovered identity. Marker carriers are
+// excluded so clicking someone's /with/<marker> link does not disclose their browsing count.
 func dossierWithLinkedCount(v visit, all []visit) ([]entry, int) {
 	key := v.entry().Key()
 	visits := make([]dossier.Visit, len(all))
@@ -185,17 +186,24 @@ func dossierWithLinkedCount(v visit, all []visit) ([]entry, int) {
 	}
 
 	d := dossier.Open(key, visits, ties)
-	pastIDs := make(map[string]bool, len(past))
+	pastPageIDs := make(map[string]bool, len(past))
 	for _, p := range past {
-		pastIDs[p.id] = true
+		if p.uri == "" {
+			pastPageIDs[p.id] = true
+		}
 	}
 	linkedPast := 0
 	for _, r := range d.Related {
 		if r.Level != dossier.Possible {
 			continue
 		}
+		if !slices.ContainsFunc(r.Reasons, func(x dossier.Reason) bool {
+			return x.Kind == kindMachine || x.Kind == dossier.Recovered
+		}) {
+			continue
+		}
 		for _, rv := range r.Visits {
-			if pastIDs[rv.ID] {
+			if pastPageIDs[rv.ID] {
 				linkedPast++
 			}
 		}

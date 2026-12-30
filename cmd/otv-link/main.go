@@ -177,7 +177,7 @@ func parseJSON(line string) (link.Request, error) {
 }
 
 var (
-	combined = regexp.MustCompile(`^(\S+) \S+ .*?\[([^\]]+)\] "([A-Z-]+) (\S.*?)(?: HTTP/[0-9.]+)?" (\d{3})(?: \S+(?: "((?:\\.|[^"\\])*)")?)?`)
+	combined = regexp.MustCompile(`^(\S+) \S+ .*?\[([^\]]+)\] "([A-Z-]+) ((?:\\.|[^"\\])*?)(?: HTTP/[0-9.]+)?" (\d{3})(?:$| \S+(?: "((?:\\.|[^"\\])*)")?)`)
 	escaped  = regexp.MustCompile(`\\x[0-9A-Fa-f]{2}|\\["\\]`)
 )
 
