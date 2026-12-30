@@ -65,15 +65,15 @@ type visit struct {
 	marker     string // only this page knows it
 	uri        string // of a visit that brought back a marker
 	// carriedFrom lists the networks that brought back the marker, up to one more than maxSpread.
-	carriedFrom []string
-	peers       []string // device identities that may be other browsers on this machine
-	source      string   // how the device identity was obtained, one of opentivec.Source*
-	features    fingerprint.Features
-	sent        map[string]string // feature digests as the browser sent them
-	values      map[string]string // raw feature values, for display only
-	churn       int
-	signals     []string
-	details     []string // what the browser added to each signal
+	carriedFrom  []string
+	peers        []string // device identities that may be other browsers on this machine
+	source       string   // how the device identity was obtained, one of opentivec.Source*
+	features     fingerprint.Features
+	sent         map[string]string // feature digests as the browser sent them
+	values       map[string]string // raw feature values, for display only
+	churn        int
+	signals      []string
+	details      []string  // what the browser added to each signal
 	stun         []string  // public addresses that the STUN server saw
 	fingered     bool      // features locked after the first finger report for this visit
 	stunIssued   bool      // at most one STUN challenge per visit
