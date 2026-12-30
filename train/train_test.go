@@ -1257,6 +1257,47 @@ func TestRepeatedFingerprintHardNegativesAcrossDevicesAreBounded(t *testing.T) {
 		}
 	})
 
+	t.Run("later confirmation of an earlier recovery keeps independent evidence", func(t *testing.T) {
+		const n = 7
+		cands := make([]fingerprint.Features, n)
+		currs := make([]fingerprint.Features, n)
+		for i := range n {
+			cands[i] = makeTestFP(fmt.Sprintf("confirm-fp-%d", i), nil)
+			currs[i] = makeTestFP(fmt.Sprintf("confirm-fp-%d", i), map[string]string{"pf": "p", "tz": "t", "vo": "v"})
+		}
+		// Each entry is the device, candidate, and current index of one recovery. The seven
+		// entries with equal indices are independent of each other.
+		triples := strings.Fields("345 510 004 322 111 036 210 631 666 424 116 025 655 105 112 332 " +
+			"235 422 362 501 014 213 255 341 444 333 430 000 222 351 555")
+		events := makePositives(20)
+		var last telemetry.Event
+		for i, tr := range triples {
+			split := splitEvs(fmt.Sprintf("old-%c", tr[0]), fmt.Sprintf("tok-%02d", i), cands[tr[1]-'0'], currs[tr[2]-'0'])
+			split[0].Time = ts.Add(time.Duration(100+i) * time.Second)
+			split[1].Time = ts.Add(time.Duration(200+i) * time.Second)
+			events = append(events, split[0])
+			if i == 0 {
+				last = split[1]
+				last.Time = ts.Add(300 * time.Second)
+				continue
+			}
+			events = append(events, split[1])
+		}
+		for _, evs := range [][]telemetry.Event{events, append(slices.Clone(events), last)} {
+			ds := train.BuildDataset(evs, train.DatasetOptions{
+				MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+			})
+			report, err := train.TrainMatcher(ds, train.MatcherTrainConfig{MinHardNegatives: n})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report.HardNegativeDevices != n || !report.Model.Learned {
+				t.Fatalf("%d hard negatives: devices=%d learned=%t reason=%q, want %d, true, admitted",
+					ds.HardNegatives, report.HardNegativeDevices, report.Model.Learned, report.Gate.Reason, n)
+			}
+		}
+	})
+
 	t.Run("later overlapping records never reduce a large independent set", func(t *testing.T) {
 		const n = 60
 		fps := make([]fingerprint.Features, n)

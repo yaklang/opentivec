@@ -91,9 +91,10 @@ func sufficientPositives(ds *Dataset, minPositives int) bool {
 // fingerprint of an owner appears twice. Repeating any one of them cannot inflate the
 // count, and the count is always backed by records that exist in the dataset.
 //
-// Records are considered in time order and the set only ever grows, so evidence observed
-// later never lowers the count. Finding the largest such set is NP-hard; the search per
-// record is bounded, so on large, heavily overlapping data the count may be conservative.
+// Records are considered in the order they were confirmed and the set only ever grows, so
+// evidence confirmed later never lowers the count. Finding the largest such set is NP-hard;
+// the search per record is bounded, so on large, heavily overlapping data the count may be
+// conservative.
 func (ds *Dataset) HardNegativeDevices() int {
 	if ds == nil {
 		return 0
@@ -108,7 +109,10 @@ func (ds *Dataset) HardNegativeDevices() int {
 			continue
 		}
 		// A sample without features is only identified by its device.
-		r := record{at: s.Time}
+		r := record{at: s.confirmed}
+		if r.at.IsZero() {
+			r.at = s.Time
+		}
 		for i, id := range [3]string{s.DeviceDigest, featuresFingerprint(s.A), featuresFingerprint(s.B)} {
 			if id == "" {
 				id = "device:" + s.DeviceDigest
@@ -134,7 +138,7 @@ func (ds *Dataset) HardNegativeDevices() int {
 }
 
 // maxDisjointSearchSteps bounds the records examined while making room for one new record.
-const maxDisjointSearchSteps = 1 << 12
+const maxDisjointSearchSteps = 1 << 14
 
 // disjointSet incrementally selects records that share no key.
 type disjointSet struct {

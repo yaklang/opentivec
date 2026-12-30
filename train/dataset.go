@@ -58,6 +58,8 @@ type PairSample struct {
 	// uncalibrated marks positive pairs that must not enter stability estimation.
 	uncalibrated bool
 	network      string
+	// confirmed is when a hard negative was established, or zero if only Time is known.
+	confirmed time.Time
 }
 
 // Trajectory groups chronological fingerprint observations for a single (Owner, DeviceDigest, TokenDigest).
@@ -181,6 +183,7 @@ type recoverRecord struct {
 	ev    telemetry.Event
 	count int
 	split bool
+	at    time.Time // latest of the recovery and its first split
 }
 
 // LoadDataset reads line-delimited JSON telemetry events from path and constructs an offline Dataset.
@@ -329,7 +332,7 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 			if rec, exists := recovers[k]; exists {
 				rec.count++
 			} else {
-				recovers[k] = &recoverRecord{ev: ev, count: 1, split: tr.Split}
+				recovers[k] = &recoverRecord{ev: ev, count: 1, split: tr.Split, at: ev.Time}
 			}
 
 		case telemetry.KindTwinSplit:
@@ -353,8 +356,9 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 				}
 				continue
 			}
-			if rec, ok := recovers[k]; ok {
+			if rec, ok := recovers[k]; ok && !rec.split {
 				rec.split = true
+				rec.at = ev.Time // events are in time order
 			}
 
 		case telemetry.KindFinger:
@@ -439,6 +443,7 @@ func BuildDataset(events []telemetry.Event, opts DatasetOptions) *Dataset {
 				A:            cloneFeaturesOpt(rPayload.Candidate, opts.ReadOnlyFeatures),
 				B:            cloneFeaturesOpt(rPayload.Current, opts.ReadOnlyFeatures),
 				Time:         rec.ev.Time,
+				confirmed:    rec.at,
 			})
 			ds.HardNegatives++
 		} else {
