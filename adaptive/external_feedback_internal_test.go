@@ -329,3 +329,77 @@ func TestFeatureFeedbackUsesScopedBanEntity(t *testing.T) {
 		t.Fatalf("unrelated scope inherited a ban: %+v", ds.Samples)
 	}
 }
+
+func TestRenewedBanFeedback(t *testing.T) {
+	at := time.Unix(1_800_000_000, 0)
+	ban := func(id, kind, digest string, when time.Time) telemetry.Event {
+		return telemetry.Event{ID: id, Kind: telemetry.KindBan, Owner: "site", Time: when,
+			Ban: &telemetry.BanEvent{Scope: "site", EntityID: "e", Trigger: &telemetry.RiskFeatures{},
+				Identifiers: []telemetry.DigestRef{{Kind: kind, Digest: digest}}}}
+	}
+	first := ban("first", "device", "a", at)
+	renewal := ban("renewal", "ip", "ip", at.Add(time.Minute))
+	fb := telemetry.Event{ID: "feedback", Kind: telemetry.KindFeedback, Owner: "site", Time: at.Add(2 * time.Minute),
+		Feedback: &telemetry.FeedbackEvent{EntityID: "e", Label: telemetry.FeedbackFalseNegative, Features: &telemetry.RiskFeatures{}}}
+	opts := train.RiskDatasetOptions{MaxEntityCleanWeight: 1, ReferenceTime: at.Add(48 * time.Hour)}
+
+	t.Run("weight and split", func(t *testing.T) {
+		for _, next := range []telemetry.Event{renewal, ban("second", "device", "b", renewal.Time)} {
+			ds := BuildRiskDataset([]telemetry.Event{first, next, fb}, opts)
+			if ds.Positives != 3 {
+				t.Fatalf("got %d positives", ds.Positives)
+			}
+			var weight float64
+			for _, s := range ds.Samples {
+				if s.EntityKey != "site\x00device:a" {
+					t.Errorf("unexpected entity %q", s.EntityKey)
+				}
+				weight += s.Weight
+			}
+			if weight > 1+1e-9 {
+				t.Errorf("combined weight = %v", weight)
+			}
+		}
+	})
+	t.Run("trigger identity and distinct refs", func(t *testing.T) {
+		events, _ := makeIPOnlyBanTriggerFixtures(at)
+		next := ban("renewal", "ip", "b", at.Add(2*time.Minute))
+		next.Owner, next.Ban.Scope, next.Ban.EntityID = "app.example", "app.example", "ent-ban-1"
+		next.Ban.Identifiers = append(next.Ban.Identifiers, telemetry.DigestRef{Kind: "ip", Digest: "b"})
+		events = append(events, next)
+		ctx := indexFeedbackContext(events, opts)
+		reconcileExistingSamples(train.BuildRiskDataset(events, opts), ctx)
+		key, complete, refs := ctx.feedbackEntityKey(next.Owner, &telemetry.FeedbackEvent{EntityID: next.Ban.EntityID}, nil)
+		if key != "app.example\x00subject:A" || !complete || len(refs) != 2 || refs[0].Digest != "a" || refs[1].Digest != "b" {
+			t.Fatalf("key=%q complete=%v refs=%v", key, complete, refs)
+		}
+	})
+	t.Run("quarantine", func(t *testing.T) {
+		expired := ban("expired", "device", "z", at.Add(-48*time.Hour))
+		clean := telemetry.Event{ID: "clean", Kind: telemetry.KindDecision, Owner: "site", Time: at,
+			Decision: &telemetry.DecisionEvent{DeviceDigest: "z", Allowed: true}}
+		o := opts
+		o.PositiveWindow = 72 * time.Hour
+		ds := BuildRiskDataset([]telemetry.Event{expired, first, clean, fb}, o)
+		if ds.QuarantinedDecisions != 1 || ds.Negatives != 0 || ds.Positives != 2 {
+			t.Fatalf("quarantined=%d negatives=%d positives=%d", ds.QuarantinedDecisions, ds.Negatives, ds.Positives)
+		}
+	})
+	t.Run("link loss", func(t *testing.T) {
+		events := []telemetry.Event{first, renewal, fb}
+		ds := train.BuildRiskDataset(events, opts)
+		o := opts
+		o.LinkLosses = make(train.RiskLinkLosses, 16)
+		o.LinkLosses.Record(train.RiskEntityLink{Owner: "site", Time: at, Identifiers: first.Ban.Identifiers}, o.ReferenceTime.Add(time.Hour))
+		stats, _ := mergeExternalFeedback(ds, events, o)
+		if stats.positives != 0 || ds.LossTaintedBans < 2 {
+			t.Fatalf("feedback positives=%d tainted=%d", stats.positives, ds.LossTaintedBans)
+		}
+		lift := telemetry.Event{ID: "lift", Kind: telemetry.KindLift, Owner: "site", Time: at.Add(time.Hour),
+			Lift: &telemetry.LiftEvent{Scope: "site", EntityID: "e", FalsePositive: true}}
+		ds = BuildRiskDataset(append(events, lift), o)
+		if len(ds.Samples) != 0 || ds.FalsePositiveLifts != 0 || ds.LossTaintedBans != 3 {
+			t.Fatalf("incomplete entity with lift: %+v", ds)
+		}
+	})
+}

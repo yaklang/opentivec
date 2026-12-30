@@ -385,9 +385,21 @@ type feedbackEntity struct {
 }
 
 type feedbackBan struct {
-	refs     []telemetry.DigestRef
-	key      string
-	complete bool
+	refs       []telemetry.DigestRef
+	seen       map[telemetry.DigestRef]bool
+	key        string
+	incomplete bool
+}
+
+func (b *feedbackBan) consider(key string, complete bool) {
+	b.incomplete = b.incomplete || !complete
+	if key == "" {
+		return
+	}
+	rank, best := entityKeyRank(key), entityKeyRank(b.key)
+	if b.key == "" || rank < best || (rank == best && key < b.key) {
+		b.key = key
+	}
 }
 
 type feedbackContext struct {
@@ -499,6 +511,15 @@ func indexFeedbackContext(events []telemetry.Event, opts train.RiskDatasetOption
 		observeFeedbackContextEvent(ctx, item.ev, item.key, linkCutoff)
 	}
 	ctx.resolver.markIncomplete(opts.LinkLosses, opts.ReferenceTime)
+	// Resolve each renewal separately. Its identifiers can belong to a
+	// different component, even when the ban no longer yields a sample.
+	for key, entity := range ctx.banEntities {
+		if refs := ctx.refsByEventKey[key]; entity.id != "" && len(refs) > 0 {
+			ban := ctx.bans[entity]
+			ban.consider(ctx.resolver.resolve(entity.owner, "", refs))
+			ctx.bans[entity] = ban
+		}
+	}
 	return ctx
 }
 
@@ -554,7 +575,17 @@ func observeFeedbackContextEvent(ctx *feedbackContext, ev telemetry.Event, key s
 		entity := feedbackEntity{ev.Owner, b.Scope, b.EntityID}
 		ctx.banEntities[key] = entity
 		if b.EntityID != "" && len(b.Identifiers) > 0 {
-			ctx.bans[entity] = feedbackBan{refs: b.Identifiers}
+			ban := ctx.bans[entity]
+			if ban.seen == nil {
+				ban.seen = make(map[telemetry.DigestRef]bool)
+			}
+			for _, ref := range b.Identifiers {
+				if !ban.seen[ref] {
+					ban.seen[ref] = true
+					ban.refs = append(ban.refs, ref)
+				}
+			}
+			ctx.bans[entity] = ban
 		}
 		if inLinkWin {
 			ctx.resolver.observe(ev.Owner, "", ev.Ban.Identifiers)
@@ -587,52 +618,46 @@ func (ctx *feedbackContext) verdictTime(s train.RiskSample) time.Time {
 }
 
 func reconcileExistingSamples(ds *train.RiskDataset, ctx *feedbackContext) {
+	// Collect all trigger identities before assigning a shared key to renewals.
+	for _, s := range ds.Samples {
+		if entity := ctx.banEntities[s.EventKey]; entity.id != "" {
+			ban := ctx.bans[entity]
+			ban.consider(resolveSampleEntity(ctx, s))
+			ctx.bans[entity] = ban
+		}
+	}
 	kept := ds.Samples[:0]
 	for _, s := range ds.Samples {
-		entKey, complete := resolveSampleEntity(ctx, s)
-		// The trigger can identify a stronger entity than the ban alone.
+		var complete bool
 		if entity := ctx.banEntities[s.EventKey]; entity.id != "" {
-			ctx.bans[entity] = feedbackBan{refs: ctx.refsByEventKey[s.EventKey], key: entKey, complete: complete}
+			ban := ctx.bans[entity]
+			s.EntityKey, complete = ban.key, !ban.incomplete
+		} else {
+			s.EntityKey, complete = resolveSampleEntity(ctx, s)
 		}
 		if !complete {
 			dropTaintedSample(ds, s)
 			continue
 		}
-		s.EntityKey = entKey
 		kept = append(kept, s)
 	}
 	ds.Samples = kept
 }
 
 func resolveSampleEntity(ctx *feedbackContext, s train.RiskSample) (string, bool) {
-	bestKey := ""
-	bestRank := 6
-	complete := true
-	consider := func(key string, ok bool) {
-		if !ok {
-			complete = false
-		}
-		if key == "" {
-			return
-		}
-		rank := entityKeyRank(key)
-		if bestKey == "" || rank < bestRank || (rank == bestRank && key < bestKey) {
-			bestKey = key
-			bestRank = rank
-		}
-	}
+	var best feedbackBan
 	if s.TriggerEventKey != "" {
 		if refs := ctx.refsByEventKey[s.TriggerEventKey]; len(refs) > 0 {
-			consider(ctx.resolver.resolve(s.Owner, "", refs))
+			best.consider(ctx.resolver.resolve(s.Owner, "", refs))
 		}
 	}
 	if s.EntityKey != "" {
-		consider(ctx.resolver.resolveNodeKey(s.EntityKey))
+		best.consider(ctx.resolver.resolveNodeKey(s.EntityKey))
 	}
 	if refs := ctx.refsByEventKey[s.EventKey]; len(refs) > 0 {
-		consider(ctx.resolver.resolve(s.Owner, "", refs))
+		best.consider(ctx.resolver.resolve(s.Owner, "", refs))
 	}
-	return bestKey, complete
+	return best.key, !best.incomplete
 }
 
 func entityKeyRank(key string) int {
@@ -657,6 +682,9 @@ func dropTaintedSample(ds *train.RiskDataset, s train.RiskSample) {
 		return
 	}
 	ds.Negatives--
+	if s.Kind == train.RiskSampleFalsePositiveLift {
+		ds.FalsePositiveLifts--
+	}
 	if s.Kind == train.RiskSampleCleanDecision {
 		ds.LossTaintedDecisions++
 	} else {
@@ -890,7 +918,7 @@ func (ctx *feedbackContext) feedbackEntityKey(owner string, fb *telemetry.Feedba
 			ban = ctx.bans[feedbackEntity{owner, owner, fb.EntityID}]
 		}
 		if ban.key != "" {
-			return ban.key, ban.complete, ban.refs
+			return ban.key, !ban.incomplete, ban.refs
 		}
 		refs = ban.refs
 		if len(refs) == 0 {
