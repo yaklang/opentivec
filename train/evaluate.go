@@ -1,6 +1,9 @@
 package train
 
 import (
+	"cmp"
+	"slices"
+
 	"github.com/yaklang/opentivec/fingerprint"
 	"github.com/yaklang/opentivec/infer"
 )
@@ -82,34 +85,30 @@ func sufficientPositives(ds *Dataset, minPositives int) bool {
 	return total+1e-9 >= float64(minPositives)
 }
 
+type rawHardNegTriple struct {
+	old  string
+	cand string
+	curr string
+}
+
 type hardNegTriple struct {
 	old  int
 	cand int
 	curr int
 }
 
-// HardNegativeDevices counts independent hard-negative evidence, bounding each recovered
-// device, candidate fingerprint, and current fingerprint to at most one so repeated
-// recoveries of one device or fingerprint do not inflate evidence while overlapping
-// records do not reduce already independent evidence.
+// HardNegativeDevices counts independent hard-negative evidence by finding mutually
+// disjoint hard-negative records across recovered device, candidate fingerprint, and
+// current fingerprint within each owner. Repeated recoveries of one device or
+// fingerprint cannot inflate the count, and adding overlapping records does not
+// reduce already independent evidence.
 func (ds *Dataset) HardNegativeDevices() int {
 	if ds == nil {
 		return 0
 	}
-	oldIDs := make(map[string]int)
-	candIDs := make(map[string]int)
-	currIDs := make(map[string]int)
-	intern := func(m map[string]int, key string) int {
-		if id, ok := m[key]; ok {
-			return id
-		}
-		id := len(m)
-		m[key] = id
-		return id
-	}
 
-	seen := make(map[hardNegTriple]struct{})
-	var triples []hardNegTriple
+	seen := make(map[rawHardNegTriple]struct{})
+	var raw []rawHardNegTriple
 	for _, s := range ds.Samples {
 		if s.Kind != PairHardNegative {
 			continue
@@ -122,22 +121,66 @@ func (ds *Dataset) HardNegativeDevices() int {
 		if currFP == "" {
 			currFP = "dev:" + s.DeviceDigest
 		}
-		t := hardNegTriple{
-			old:  intern(oldIDs, s.Owner+"\x00"+s.DeviceDigest),
-			cand: intern(candIDs, s.Owner+"\x00"+candFP),
-			curr: intern(currIDs, s.Owner+"\x00"+currFP),
+		rt := rawHardNegTriple{
+			old:  s.Owner + "\x00" + s.DeviceDigest,
+			cand: s.Owner + "\x00" + candFP,
+			curr: s.Owner + "\x00" + currFP,
 		}
-		if _, dup := seen[t]; dup {
+		if _, dup := seen[rt]; dup {
 			continue
 		}
-		seen[t] = struct{}{}
-		triples = append(triples, t)
+		seen[rt] = struct{}{}
+		raw = append(raw, rt)
 	}
+	if len(raw) == 0 {
+		return 0
+	}
+	if len(raw) == 1 {
+		return 1
+	}
+
+	// Sort raw triples so ID assignment and component processing are independent of sample order.
+	slices.SortFunc(raw, func(a, b rawHardNegTriple) int {
+		if c := cmp.Compare(a.old, b.old); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.cand, b.cand); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.curr, b.curr)
+	})
+
+	oldIDs := make(map[string]int, len(raw))
+	candIDs := make(map[string]int, len(raw))
+	currIDs := make(map[string]int, len(raw))
+	intern := func(m map[string]int, key string) int {
+		if id, ok := m[key]; ok {
+			return id
+		}
+		id := len(m)
+		m[key] = id
+		return id
+	}
+
+	triples := make([]hardNegTriple, len(raw))
+	for i, rt := range raw {
+		triples[i] = hardNegTriple{
+			old:  intern(oldIDs, rt.old),
+			cand: intern(candIDs, rt.cand),
+			curr: intern(currIDs, rt.curr),
+		}
+	}
+	return splitAndCountHardNegatives(triples, len(oldIDs), len(candIDs), len(currIDs))
+}
+
+func splitAndCountHardNegatives(triples []hardNegTriple, nOld, nCand, nCurr int) int {
 	if len(triples) == 0 {
 		return 0
 	}
+	if len(triples) == 1 {
+		return 1
+	}
 
-	nOld, nCand, nCurr := len(oldIDs), len(candIDs), len(currIDs)
 	parent := make([]int, nOld+nCand+nCurr)
 	for i := range parent {
 		parent[i] = i
@@ -164,14 +207,18 @@ func (ds *Dataset) HardNegativeDevices() int {
 	}
 
 	comps := make(map[int][]hardNegTriple)
+	var roots []int
 	for _, t := range triples {
 		root := find(t.old)
+		if _, exists := comps[root]; !exists {
+			roots = append(roots, root)
+		}
 		comps[root] = append(comps[root], t)
 	}
 
 	total := 0
-	for _, comp := range comps {
-		total += countComponentHardNegatives(comp)
+	for _, root := range roots {
+		total += countComponentHardNegatives(comps[root])
 	}
 	return total
 }
@@ -206,25 +253,330 @@ func countComponentHardNegatives(comp []hardNegTriple) int {
 	if nOld == 1 || nCand == 1 || nCurr == 1 {
 		return 1
 	}
-	// Each layered network bounds every node in all three key sets to capacity 1;
-	// taking the minimum across all three middle layers stays monotone and order-independent.
-	best := layeredUnitMaxFlow(nOld, nCand, nCurr, local, func(t hardNegTriple) (int, int, int) {
+
+	byOld := make([][]int, nOld)
+	byCand := make([][]int, nCand)
+	byCurr := make([][]int, nCurr)
+	degOld := make([]int, nOld)
+	degCand := make([]int, nCand)
+	degCurr := make([]int, nCurr)
+	alive := make([]bool, len(local))
+	for i, t := range local {
+		byOld[t.old] = append(byOld[t.old], i)
+		byCand[t.cand] = append(byCand[t.cand], i)
+		byCurr[t.curr] = append(byCurr[t.curr], i)
+		degOld[t.old]++
+		degCand[t.cand]++
+		degCurr[t.curr]++
+		alive[i] = true
+	}
+
+	removeTriple := func(i int) {
+		if !alive[i] {
+			return
+		}
+		alive[i] = false
+		t := local[i]
+		degOld[t.old]--
+		degCand[t.cand]--
+		degCurr[t.curr]--
+	}
+
+	// Lossless kernelization:
+	// 1. A triple with at least two degree-1 coordinates conflicts only on its third coordinate,
+	//    so selecting it is always part of an optimal 3D matching.
+	// 2. If a triple has one degree-1 coordinate and another triple shares its other two
+	//    coordinates, the first triple's conflict set is a subset of the second's, so the
+	//    second triple can be discarded without changing the maximum matching size.
+	forced := 0
+	for {
+		changed := false
+		for i, t := range local {
+			if !alive[i] {
+				continue
+			}
+			d1 := 0
+			if degOld[t.old] == 1 {
+				d1++
+			}
+			if degCand[t.cand] == 1 {
+				d1++
+			}
+			if degCurr[t.curr] == 1 {
+				d1++
+			}
+			if d1 >= 2 {
+				forced++
+				changed = true
+				for _, j := range byOld[t.old] {
+					removeTriple(j)
+				}
+				for _, j := range byCand[t.cand] {
+					removeTriple(j)
+				}
+				for _, j := range byCurr[t.curr] {
+					removeTriple(j)
+				}
+			}
+		}
+		if changed {
+			continue
+		}
+		for i, t := range local {
+			if !alive[i] {
+				continue
+			}
+			switch {
+			case degOld[t.old] == 1:
+				list := byCand[t.cand]
+				if len(byCurr[t.curr]) < len(list) {
+					list = byCurr[t.curr]
+				}
+				for _, j := range list {
+					if j != i && alive[j] && local[j].cand == t.cand && local[j].curr == t.curr {
+						removeTriple(j)
+						changed = true
+					}
+				}
+			case degCand[t.cand] == 1:
+				list := byOld[t.old]
+				if len(byCurr[t.curr]) < len(list) {
+					list = byCurr[t.curr]
+				}
+				for _, j := range list {
+					if j != i && alive[j] && local[j].old == t.old && local[j].curr == t.curr {
+						removeTriple(j)
+						changed = true
+					}
+				}
+			case degCurr[t.curr] == 1:
+				list := byOld[t.old]
+				if len(byCand[t.cand]) < len(list) {
+					list = byCand[t.cand]
+				}
+				for _, j := range list {
+					if j != i && alive[j] && local[j].old == t.old && local[j].cand == t.cand {
+						removeTriple(j)
+						changed = true
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	var rem []hardNegTriple
+	for i, t := range local {
+		if alive[i] {
+			rem = append(rem, t)
+		}
+	}
+	if len(rem) == 0 {
+		return forced
+	}
+	if len(rem) < len(local) {
+		return forced + splitAndCountHardNegatives(rem, nOld, nCand, nCurr)
+	}
+	return forced + solveReducedHardNegComponent(local, nOld, nCand, nCurr, degOld, degCand, degCurr)
+}
+
+func solveReducedHardNegComponent(local []hardNegTriple, nOld, nCand, nCurr int, degOld, degCand, degCurr []int) int {
+	// Layered unit-capacity max flows across all three middle layers provide a tight
+	// upper bound on the true 3-dimensional matching size of original triples.
+	ub := layeredUnitMaxFlow(nOld, nCand, nCurr, local, func(t hardNegTriple) (int, int, int) {
 		return t.old, t.cand, t.curr
 	})
-	if best > 1 {
+	if ub > 1 {
 		if f := layeredUnitMaxFlow(nCand, nOld, nCurr, local, func(t hardNegTriple) (int, int, int) {
 			return t.cand, t.old, t.curr
-		}); f < best {
-			best = f
+		}); f < ub {
+			ub = f
 		}
 	}
-	if best > 1 {
+	if ub > 1 {
 		if f := layeredUnitMaxFlow(nOld, nCurr, nCand, local, func(t hardNegTriple) (int, int, int) {
 			return t.old, t.curr, t.cand
-		}); f < best {
-			best = f
+		}); f < ub {
+			ub = f
 		}
 	}
+	if ub <= 1 {
+		return ub
+	}
+
+	// Build a deterministic initial valid matching (lower bound) using least-constraining triples first.
+	order := make([]int, len(local))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(i, j int) int {
+		ti, tj := local[i], local[j]
+		si := degOld[ti.old] + degCand[ti.cand] + degCurr[ti.curr]
+		sj := degOld[tj.old] + degCand[tj.cand] + degCurr[tj.curr]
+		if c := cmp.Compare(si, sj); c != 0 {
+			return c
+		}
+		return cmp.Compare(i, j)
+	})
+	usedOld := make([]bool, nOld)
+	usedCand := make([]bool, nCand)
+	usedCurr := make([]bool, nCurr)
+	best := 0
+	for _, idx := range order {
+		t := local[idx]
+		if usedOld[t.old] || usedCand[t.cand] || usedCurr[t.curr] {
+			continue
+		}
+		usedOld[t.old] = true
+		usedCand[t.cand] = true
+		usedCurr[t.curr] = true
+		best++
+	}
+	if best >= ub {
+		return best
+	}
+
+	// Branch over the smallest dimension to find a verified maximum set of disjoint original triples.
+	var nA, nB, nC int
+	var degB, degC []int
+	var project func(hardNegTriple) (int, int, int)
+	switch {
+	case nOld <= nCand && nOld <= nCurr:
+		nA, nB, nC = nOld, nCand, nCurr
+		degB, degC = degCand, degCurr
+		project = func(t hardNegTriple) (int, int, int) { return t.old, t.cand, t.curr }
+	case nCand <= nOld && nCand <= nCurr:
+		nA, nB, nC = nCand, nOld, nCurr
+		degB, degC = degOld, degCurr
+		project = func(t hardNegTriple) (int, int, int) { return t.cand, t.old, t.curr }
+	default:
+		nA, nB, nC = nCurr, nOld, nCand
+		degB, degC = degOld, degCand
+		project = func(t hardNegTriple) (int, int, int) { return t.curr, t.old, t.cand }
+	}
+
+	type pairBC struct{ b, c int }
+	adjA := make([][]pairBC, nA)
+	for _, t := range local {
+		a, b, c := project(t)
+		adjA[a] = append(adjA[a], pairBC{b: b, c: c})
+	}
+	for a := range nA {
+		slices.SortFunc(adjA[a], func(x, y pairBC) int {
+			if c := cmp.Compare(degB[x.b]+degC[x.c], degB[y.b]+degC[y.c]); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(x.b, y.b); c != 0 {
+				return c
+			}
+			return cmp.Compare(x.c, y.c)
+		})
+	}
+
+	const maxHardNegBranchSteps = 200_000
+	steps := 0
+	usedA := make([]bool, nA)
+	usedB := make([]bool, nB)
+	usedC := make([]bool, nC)
+	seenB := make([]int, nB)
+	seenC := make([]int, nC)
+	remDegB := make([]int, nB)
+	remDegC := make([]int, nC)
+	availCount := make([]int, nA)
+	onlyB := make([]int, nA)
+	onlyC := make([]int, nA)
+	gen := 0
+
+	var dfs func(cur int)
+	dfs = func(cur int) {
+		if cur > best {
+			best = cur
+		}
+		if best >= ub || steps >= maxHardNegBranchSteps {
+			return
+		}
+		steps++
+
+		gen++
+		remA, remB, remC := 0, 0, 0
+		bestA, minDeg := -1, len(local)+1
+		for a := range nA {
+			if usedA[a] {
+				availCount[a] = 0
+				continue
+			}
+			avail := 0
+			for _, e := range adjA[a] {
+				if usedB[e.b] || usedC[e.c] {
+					continue
+				}
+				if avail == 0 {
+					onlyB[a] = e.b
+					onlyC[a] = e.c
+				}
+				avail++
+				if seenB[e.b] != gen {
+					seenB[e.b] = gen
+					remDegB[e.b] = 1
+					remB++
+				} else {
+					remDegB[e.b]++
+				}
+				if seenC[e.c] != gen {
+					seenC[e.c] = gen
+					remDegC[e.c] = 1
+					remC++
+				} else {
+					remDegC[e.c]++
+				}
+			}
+			availCount[a] = avail
+			if avail > 0 {
+				remA++
+				if avail < minDeg {
+					minDeg = avail
+					bestA = a
+				}
+			}
+		}
+		if remA == 0 || cur+min(remA, remB, remC) <= best {
+			return
+		}
+
+		mustTake := false
+		if minDeg == 1 {
+			for a := range nA {
+				if availCount[a] == 1 && (remDegB[onlyB[a]] == 1 || remDegC[onlyC[a]] == 1) {
+					bestA = a
+					mustTake = true
+					break
+				}
+			}
+		}
+
+		usedA[bestA] = true
+		for _, e := range adjA[bestA] {
+			if usedB[e.b] || usedC[e.c] {
+				continue
+			}
+			usedB[e.b] = true
+			usedC[e.c] = true
+			dfs(cur + 1)
+			usedB[e.b] = false
+			usedC[e.c] = false
+			if best >= ub || steps >= maxHardNegBranchSteps {
+				break
+			}
+		}
+		if !mustTake && best < ub && steps < maxHardNegBranchSteps && cur+min(remA-1, remB, remC) > best {
+			dfs(cur)
+		}
+		usedA[bestA] = false
+	}
+
+	dfs(0)
 	return best
 }
 

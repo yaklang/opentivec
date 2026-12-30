@@ -1093,4 +1093,166 @@ func TestRepeatedFingerprintHardNegativesAcrossDevicesAreBounded(t *testing.T) {
 			t.Fatalf("combined bursts HardNegativeDevices() = %d, want 3", got)
 		}
 	})
+
+	t.Run("pairwise conflicting triangle is not overcounted", func(t *testing.T) {
+		cand0 := makeTestFP("tri-c-0", nil)
+		cand1 := makeTestFP("tri-c-1", nil)
+		curr0 := makeTestFP("tri-c-0", map[string]string{"pf": "p", "tz": "t", "vo": "v"})
+		curr1 := makeTestFP("tri-c-1", map[string]string{"pf": "p", "tz": "t", "vo": "v"})
+		curr2 := makeTestFP("tri-c-1", map[string]string{"pf": "p2", "tz": "t2", "vo": "v2"})
+
+		// Three triples where every pair shares one dimension (old device, candidate, or current):
+		// (0,0,0), (0,1,1), (1,0,1) -> at most 1 mutually disjoint record can be chosen.
+		triEvents := append([]telemetry.Event{}, splitEvs("tri-dev-0", "tok-000", cand0, curr0)...)
+		triEvents = append(triEvents, splitEvs("tri-dev-0", "tok-011", cand1, curr1)...)
+		triEvents = append(triEvents, splitEvs("tri-dev-1", "tok-101", cand0, curr1)...)
+
+		triDS := train.BuildDataset(triEvents, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := triDS.HardNegativeDevices(); got != 1 {
+			t.Fatalf("triangle HardNegativeDevices() = %d, want 1", got)
+		}
+
+		// Add 3 independent records and 20 positives: maximum independent hard negatives is 4 (< default 5).
+		events := makePositives(20)
+		events = append(events, triEvents...)
+		for i := range 3 {
+			dev := fmt.Sprintf("tri-indep-%02d", i)
+			events = append(events, splitEvs(dev, "tok-"+dev,
+				makeTestFP(dev, nil),
+				makeTestFP(dev, map[string]string{"pf": "p", "tz": "t", "vo": "v"}),
+			)...)
+		}
+
+		ds := train.BuildDataset(events, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := ds.HardNegativeDevices(); got != 4 {
+			t.Fatalf("triangle + 3 independent HardNegativeDevices() = %d, want 4", got)
+		}
+		report, err := train.TrainMatcher(ds, train.MatcherTrainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.HardNegativeDevices != 4 || report.Model.Learned || report.Gate.Reason != "insufficient_hard_negatives" {
+			t.Fatalf("got devices=%d learned=%t reason=%q, want 4, false, insufficient_hard_negatives",
+				report.HardNegativeDevices, report.Model.Learned, report.Gate.Reason)
+		}
+
+		// Adding (1,1,0) still conflicts pairwise with all three triangle records, so the count stays 4.
+		fourConflict := append(slices.Clone(events), splitEvs("tri-dev-1", "tok-110", cand1, curr0)...)
+		fourDS := train.BuildDataset(fourConflict, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := fourDS.HardNegativeDevices(); got != 4 {
+			t.Fatalf("4-way conflicting + 3 independent HardNegativeDevices() = %d, want 4", got)
+		}
+
+		// Adding (1,1,2) allows selecting (0,0,0) and (1,1,2) simultaneously -> 2 + 3 = 5 independent records.
+		fiveEvents := append(slices.Clone(fourConflict), splitEvs("tri-dev-1", "tok-112", cand1, curr2)...)
+		fiveDS := train.BuildDataset(fiveEvents, train.DatasetOptions{
+			MaxEntityHardNegativeWeight: train.DefaultMaxEntityHardNegativeWeight,
+		})
+		if got := fiveDS.HardNegativeDevices(); got != 5 {
+			t.Fatalf("resolved triangle + 3 independent HardNegativeDevices() = %d, want 5", got)
+		}
+		fiveReport, err := train.TrainMatcher(fiveDS, train.MatcherTrainConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fiveReport.HardNegativeDevices != 5 || !fiveReport.Model.Learned || fiveReport.Gate.Reason != "admitted" {
+			t.Fatalf("got devices=%d learned=%t reason=%q, want 5, true, admitted",
+				fiveReport.HardNegativeDevices, fiveReport.Model.Learned, fiveReport.Gate.Reason)
+		}
+	})
+
+	t.Run("matches exact 3d matching and stays monotone and order-independent", func(t *testing.T) {
+		type triple struct{ o, c, u int }
+		bruteMax := func(ts []triple) int {
+			best := 0
+			n := len(ts)
+			for mask := 1; mask < (1 << n); mask++ {
+				var usedO, usedC, usedU uint32
+				cnt := 0
+				ok := true
+				for i := range n {
+					if mask&(1<<i) == 0 {
+						continue
+					}
+					ob, cb, ub := uint32(1)<<ts[i].o, uint32(1)<<ts[i].c, uint32(1)<<ts[i].u
+					if usedO&ob != 0 || usedC&cb != 0 || usedU&ub != 0 {
+						ok = false
+						break
+					}
+					usedO |= ob
+					usedC |= cb
+					usedU |= ub
+					cnt++
+				}
+				if ok && cnt > best {
+					best = cnt
+				}
+			}
+			return best
+		}
+
+		fps := make([]fingerprint.Features, 6)
+		for i := range fps {
+			fps[i] = makeTestFP(fmt.Sprintf("exact-fp-%d", i), nil)
+		}
+		buildDS := func(ts []triple) *train.Dataset {
+			samples := make([]train.PairSample, len(ts))
+			for i, tr := range ts {
+				samples[i] = train.PairSample{
+					Owner:        "example.com",
+					DeviceDigest: fmt.Sprintf("dev-%d", tr.o),
+					Kind:         train.PairHardNegative,
+					Weight:       1.0,
+					A:            fps[tr.c],
+					B:            fps[tr.u],
+				}
+			}
+			return &train.Dataset{Samples: samples, HardNegatives: len(samples)}
+		}
+
+		var state uint64 = 0x9e3779b97f4a7c15
+		nextInt := func(n int) int {
+			state = state*6364136223846793005 + 1442695040888963407
+			return int((state >> 33) % uint64(n))
+		}
+
+		for trial := range 200 {
+			dimO := 2 + nextInt(4)
+			dimC := 2 + nextInt(4)
+			dimU := 2 + nextInt(4)
+			m := 2 + nextInt(10)
+			ts := make([]triple, 0, m)
+			for range m {
+				ts = append(ts, triple{nextInt(dimO), nextInt(dimC), nextInt(dimU)})
+			}
+
+			want := bruteMax(ts)
+			ds := buildDS(ts)
+			got := ds.HardNegativeDevices()
+			if got != want {
+				t.Fatalf("trial %d (%v): HardNegativeDevices() = %d, want exact %d", trial, ts, got, want)
+			}
+
+			// Reversed sample order must produce the exact same count.
+			rev := slices.Clone(ts)
+			slices.Reverse(rev)
+			if gotRev := buildDS(rev).HardNegativeDevices(); gotRev != want {
+				t.Fatalf("trial %d reversed: HardNegativeDevices() = %d, want %d", trial, gotRev, want)
+			}
+
+			// Adding an extra triple must never decrease the count.
+			ext := append(slices.Clone(ts), triple{nextInt(dimO), nextInt(dimC), nextInt(dimU)})
+			wantExt := bruteMax(ext)
+			gotExt := buildDS(ext).HardNegativeDevices()
+			if gotExt != wantExt || gotExt < got {
+				t.Fatalf("trial %d extended: got=%d want=%d prev=%d", trial, gotExt, wantExt, got)
+			}
+		}
+	})
 }

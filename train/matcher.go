@@ -124,7 +124,7 @@ func TrainMatcher(ds *Dataset, cfg MatcherTrainConfig) (*MatcherTrainReport, err
 		AmbiguousRecovers:   ds.AmbiguousRecovers,
 	}
 
-	if !sufficientPositives(ds, minPos) || ds.HardNegativeDevices() < minHardNeg {
+	if !sufficientPositives(ds, minPos) || report.HardNegativeDevices < minHardNeg {
 		report.Gate = EvaluateMatcherGate(ds, nil, baselineMatcher, minPos, minHardNeg, minRecall)
 		return report, nil
 	}
