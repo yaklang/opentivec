@@ -276,8 +276,29 @@ func asset(name, contentType string) http.HandlerFunc {
 	}
 }
 
+// isPrefetch reports whether r is a speculative browser prefetch or prerender that should not be
+// recorded as a real page visit.
+func isPrefetch(r *http.Request) bool {
+	for _, h := range []string{"Sec-Purpose", "Purpose", "X-Moz"} {
+		v := strings.ToLower(r.Header.Get(h))
+		if strings.Contains(v, "prefetch") || strings.Contains(v, "prerender") {
+			return true
+		}
+	}
+	return false
+}
+
 // open starts a visit with what the server alone can see.
 func (s *server) open(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if isPrefetch(r) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	decision, err := s.engine().Evaluate(w, r)
 	if err != nil {
 		http.Error(w, "evaluation failed", http.StatusInternalServerError)

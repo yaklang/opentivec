@@ -192,6 +192,33 @@ func TestLinkMachinesReturnsAllMutualPeers(t *testing.T) {
 	if err != nil || len(got) != 2 || !slices.Contains(got, id1) || !slices.Contains(got, id2) {
 		t.Fatalf("third: got=%v want both %s and %s, err=%v", got, id1, id2, err)
 	}
+
+	// Chrome + WeChat (distinct Chromium shells on sr, differing on gp/mc/cv/au/vo/lg) + Firefox
+	// must all link symmetrically without triggering a pairwise "two machines fit" abort.
+	eng3, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: memory.New()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	winChrome := with(laptopChrome, fingerprint.Features{"pf": "win", "sr": "google-chrome"})
+	winWeChat := with(winChrome, fingerprint.Features{
+		"sr": "google-wechat", "gp": "gp-w", "mc": "mc-w", "cv": "cv-w", "au": "au-w", "vo": "vo-w", "lg": "lg-w", "wg": "", "sv": "",
+	})
+	winFirefox := with(winChrome, fingerprint.Features{
+		"sr": "firefox", "gl": "gl-f", "gp": "gp-f", "mc": "mc-f", "cv": "cv-f", "au": "au-f", "vo": "vo-f", "lg": "lg-f", "dm": "", "sv": "",
+	})
+	if fingerprint.Same(winChrome, winWeChat) {
+		t.Fatal("precondition: Chrome and WeChat Chromium builds should differ below SameThreshold")
+	}
+	idC, idW, idF := opentivec.NewDeviceID(), opentivec.NewDeviceID(), opentivec.NewDeviceID()
+	_, _ = eng3.LinkMachines(t.Context(), reqWith(idW), "203.0.113.20", winWeChat)
+	gotC, err := eng3.LinkMachines(t.Context(), reqWith(idC), "203.0.113.20", winChrome)
+	if err != nil || !slices.Equal(gotC, []string{idW}) {
+		t.Fatalf("Chrome after WeChat: got=%v want [%s], err=%v", gotC, idW, err)
+	}
+	gotF, err := eng3.LinkMachines(t.Context(), reqWith(idF), "203.0.113.20", winFirefox)
+	if err != nil || len(gotF) != 2 || !slices.Contains(gotF, idC) || !slices.Contains(gotF, idW) {
+		t.Fatalf("Firefox after WeChat+Chrome: got=%v want both %s and %s, err=%v", gotF, idC, idW, err)
+	}
 }
 
 func TestLinkMachineToleratesSoftSettingChangesOnSameEngine(t *testing.T) {

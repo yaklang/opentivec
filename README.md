@@ -124,7 +124,7 @@ The Redis store also shares the client stack baselines behind `identity_drift` u
 | Weight | Features | Purpose |
 |---|---|---|
 | **3** (Hardware / OS) | `gl`, `gp`, `gx`, `ft`, `hc`, `dm`, `pf`, `mp`, `mc` | GPU vendor/renderer, WebGL params & shader precision, fonts, CPU cores, memory, platform, Math quirks, media codecs |
-| **2** (Settings / Runtime) | `cv`, `au`, `tz`, `to`, `it`, `vo`, `sr`, `wg`, `sv` | Canvas, OfflineAudioContext, timezone & DST offsets, Intl formatting, speech voices, vendor/productSub, WebGPU adapter, system major version & device model |
+| **2** (Settings / Runtime) | `cv`, `au`, `tz`, `to`, `it`, `vo`, `sr`, `wg`, `sv` | Canvas, OfflineAudioContext, timezone & DST offsets, Intl formatting, speech voices, browser vendor/shell, WebGPU adapter, system major version & device model |
 | **1** (Display / Window) | `sc`, `sa`, `cd`, `pr`, `tp`, `pt`, `lg`, `sq` | Screen size, available area, color depth, pixel ratio, touch points, pointer media queries, languages, storage quota |
 
 - **Same-machine match**: weighted similarity `>= 0.82`, at least `3` matching weight-3 features, and at least `10` common features.

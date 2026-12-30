@@ -460,3 +460,64 @@ func TestSimilaritySummaryAndPrivacy(t *testing.T) {
 		t.Fatalf("displaySimPct(40/49, false) = %d, want 81", got)
 	}
 }
+
+func TestOpenSkipsHeadAndPrefetchGhostVisits(t *testing.T) {
+	s, err := newServer("a-secret-that-is-long-enough-for-tests", func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, url := start(t, "", s.routes(), "")
+
+	// HEAD / must return 200 without recording a visit.
+	headReq, _ := http.NewRequest(http.MethodHead, url+"/", nil)
+	headResp, err := client.Do(headReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD / status = %d, want 200", headResp.StatusCode)
+	}
+
+	// Speculative prefetch / prerender requests must return 204 without recording a visit.
+	for _, hdr := range [][2]string{
+		{"Sec-Purpose", "prefetch"},
+		{"Sec-Purpose", "prefetch;prerender"},
+		{"Purpose", "prefetch"},
+		{"X-Moz", "prefetch"},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, url+"/", nil)
+		req.Header.Set(hdr[0], hdr[1])
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("%s: %s status = %d, want 204", hdr[0], hdr[1], resp.StatusCode)
+		}
+	}
+
+	s.mu.Lock()
+	ghosts := len(s.visits)
+	s.mu.Unlock()
+	if ghosts != 0 {
+		t.Fatalf("HEAD and prefetch recorded %d ghost visits", ghosts)
+	}
+
+	// A real GET / records exactly one visit.
+	resp, err := client.Get(url + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
+	}
+	s.mu.Lock()
+	realVisits := len(s.visits)
+	s.mu.Unlock()
+	if realVisits != 1 {
+		t.Fatalf("real GET / recorded %d visits, want 1", realVisits)
+	}
+}
