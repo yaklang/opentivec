@@ -40,7 +40,7 @@ func CheckHTTPMetaConsistency(h HTTPMeta, ua UATraits) (mismatch bool, reason st
 		return true, "sec_ch_ua_mobile_mismatch"
 	}
 
-	if secCHUA := strings.TrimSpace(h.SecCHUA); secCHUA != "" && (ua.BrowserChrome || ua.BrowserEdge) && !ua.IsGoodBot {
+	if secCHUA := strings.TrimSpace(h.SecCHUA); secCHUA != "" && (ua.BrowserChrome || ua.BrowserEdge) && !ua.IsGoodBot && !ua.OSAndroid {
 		var buf [384]byte
 		lu := lowerASCII(buf[:0], ua.Raw)
 		if !isDualCoreShellUALower(lu) {
@@ -228,38 +228,42 @@ func isValidSecFetchMode(mode string) bool {
 // checkSecCHUABrandAndVersion detects Chromium brand and major-version contradictions between
 // Sec-CH-UA and User-Agent (e.g. scripts bumping the UA Chrome version while leaving a stale
 // hardcoded Sec-CH-UA header, or pairing an Edge UA with a Google Chrome Client Hint).
+// Chromium/Google Chrome brands are compared against the UA's Chrome/Chromium major version and
+// Microsoft Edge against Edg/EdgA/EdgIOS, so Chromium forks with their own version numbering
+// (such as Opera's OPR/117 on Chromium 132) are not misclassified. Android WebView is skipped
+// because host apps frequently override User-Agent with setUserAgentString while WebView keeps
+// sending its real Client Hints.
 func checkSecCHUABrandAndVersion(secCHUA string, ua UATraits, uaLower string) string {
-	uaMajor := ua.BrowserMajor
-	if uaMajor <= 0 {
-		switch {
-		case ua.BrowserEdge:
-			for _, m := range []string{"edg/", "edga/", "edgios/"} {
-				if v, ok := extractMajorVerLower(uaLower, m); ok {
-					uaMajor = v
-					break
-				}
-			}
-		case ua.BrowserChrome:
-			for _, m := range []string{"chrome/", "chromium/", "crios/"} {
-				if v, ok := extractMajorVerLower(uaLower, m); ok {
-					uaMajor = v
-					break
-				}
-			}
+	var chromeMajor, edgeMajor int
+	for _, m := range []string{"chrome/", "chromium/", "crios/"} {
+		if v, ok := extractMajorVerLower(uaLower, m); ok {
+			chromeMajor = v
+			break
+		}
+	}
+	for _, m := range []string{"edg/", "edga/", "edgios/"} {
+		if v, ok := extractMajorVerLower(uaLower, m); ok {
+			edgeMajor = v
+			break
 		}
 	}
 
 	var (
 		hasGoogleChrome bool
 		hasEdgeBrand    bool
-		knownVersions   [4]int
-		knownCount      int
+		chromeVersions  [4]int
+		chromeCount     int
+		edgeVersions    [4]int
+		edgeCount       int
 	)
 	for entry := range strings.SplitSeq(secCHUA, ",") {
 		brandPart, verPart, hasSemi := strings.Cut(entry, ";")
 		brand := strings.Trim(strings.TrimSpace(brandPart), `"'`)
 		if brand == "" {
 			continue
+		}
+		if equalFoldASCII(brand, "Android WebView") {
+			return ""
 		}
 		isGoogleChrome := equalFoldASCII(brand, "Google Chrome")
 		isEdge := equalFoldASCII(brand, "Microsoft Edge")
@@ -273,9 +277,18 @@ func checkSecCHUABrandAndVersion(secCHUA string, ua UATraits, uaLower string) st
 		if !hasSemi || (!isGoogleChrome && !isEdge && !isChromium) {
 			continue
 		}
-		if v, ok := parseSecCHUAVersion(verPart); ok && v > 0 && knownCount < len(knownVersions) {
-			knownVersions[knownCount] = v
-			knownCount++
+		v, ok := parseSecCHUAVersion(verPart)
+		if !ok || v <= 0 {
+			continue
+		}
+		if isEdge {
+			if edgeCount < len(edgeVersions) {
+				edgeVersions[edgeCount] = v
+				edgeCount++
+			}
+		} else if chromeCount < len(chromeVersions) {
+			chromeVersions[chromeCount] = v
+			chromeCount++
 		}
 	}
 
@@ -285,23 +298,30 @@ func checkSecCHUABrandAndVersion(secCHUA string, ua UATraits, uaLower string) st
 	if ua.BrowserChrome && !ua.BrowserEdge && hasEdgeBrand && !hasGoogleChrome {
 		return "sec_ch_ua_brand_mismatch"
 	}
-	if uaMajor >= 90 && knownCount > 0 {
-		matched := false
-		for i := range knownCount {
-			diff := knownVersions[i] - uaMajor
-			if diff < 0 {
-				diff = -diff
-			}
-			if diff <= 2 {
-				matched = true
-				break
-			}
+	if chromeMajor >= 90 && chromeCount > 0 {
+		if !anyMajorWithin(chromeVersions[:chromeCount], chromeMajor, 2) {
+			return "sec_ch_ua_version_mismatch"
 		}
-		if !matched {
+	}
+	if edgeMajor >= 90 && edgeCount > 0 {
+		if !anyMajorWithin(edgeVersions[:edgeCount], edgeMajor, 2) {
 			return "sec_ch_ua_version_mismatch"
 		}
 	}
 	return ""
+}
+
+func anyMajorWithin(versions []int, target, tol int) bool {
+	for _, v := range versions {
+		diff := v - target
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= tol {
+			return true
+		}
+	}
+	return false
 }
 
 func parseSecCHUAVersion(params string) (int, bool) {

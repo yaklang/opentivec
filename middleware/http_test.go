@@ -418,11 +418,18 @@ func TestReportHandlerFingerAndAbnormal(t *testing.T) {
 
 func TestReportHandlerFailsWhenFingerprintStoreFails(t *testing.T) {
 	st := &testStore{fpErr: errors.New("store down")}
-	eng, err := opentivec.NewEngine(opentivec.Config{Secret: "secret", Store: st})
+	var signals []opentivec.Signal
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "secret",
+		Store:  st,
+		SignalHandler: func(_ context.Context, _ *http.Request, s opentivec.Signal) {
+			signals = append(signals, s)
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := `{"type":"finger","data":{"f":"gl:a1b2c3d4,gp:11223344","restore":""}}`
+	body := `{"type":"finger","data":{"f":"gl:a1b2c3d4,gp:11223344","restore":""},"signals":["webdriver"]}`
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
@@ -433,6 +440,9 @@ func TestReportHandlerFailsWhenFingerprintStoreFails(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), `"d"`) {
 		t.Fatalf("failed report leaked a token body: %q", rec.Body.String())
+	}
+	if len(signals) != 1 || signals[0].Name != opentivec.SignalWebDriver {
+		t.Fatalf("bundled signals dropped on StoreFingerprint error: %+v", signals)
 	}
 }
 
@@ -693,14 +703,22 @@ func TestReportHandlerChallengeAndEmbeddedSignals(t *testing.T) {
 		t.Fatalf("expected trust veto from embedded signal, got %+v", dec.Trust)
 	}
 
-	// 6. Replaying the same challenge/nonce must fail 403.
+	// 6. Replaying the same challenge/nonce must fail 403 and return a fresh retryable challenge.
 	replayReq := httptest.NewRequest(http.MethodPost, "http://example.com/otv/report", strings.NewReader(validBody))
 	replayReq.Header.Set("Content-Type", "application/json")
 	replayReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0")
 	replayRec := httptest.NewRecorder()
 	h.ReportHandler()(replayRec, replayReq)
-	if replayRec.Code != http.StatusForbidden {
-		t.Fatalf("replayed challenge: code=%d, want 403", replayRec.Code)
+	if replayRec.Code != http.StatusForbidden || len(replayRec.Result().Cookies()) != 0 {
+		t.Fatalf("replayed challenge: code=%d cookies=%d, want 403 and 0 cookies", replayRec.Code, len(replayRec.Result().Cookies()))
+	}
+	var retryResp struct {
+		Error string `json:"error"`
+		C     string `json:"c"`
+		D     int    `json:"d"`
+	}
+	if err := json.Unmarshal(replayRec.Body.Bytes(), &retryResp); err != nil || retryResp.C == "" || retryResp.C == chResp.C {
+		t.Fatalf("expected fresh retryable challenge on 403: body=%q err=%v", replayRec.Body.String(), err)
 	}
 }
 

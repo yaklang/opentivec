@@ -1413,4 +1413,58 @@ test("collector.js solves PoW challenges covering features and embedded signals 
   assert.equal(retried.data.c, challengeToken);
   verifyPoW(challengeToken, retried.data.f, retried.signals, retried.data.n, difficulty);
   assert.equal(env428.localMap.get("_otv_k"), "tok-428");
+
+  // Mode 3: 403 with a fresh challenge retries once and succeeds; plain 403 without "c" does not retry
+  const freshToken = "abcdef0123456789abcdef0123456789.1800000001.10.0123456789abcdef0123456789abcdef";
+  let attempts403 = 0;
+  const env403Retry = createMockEnv({
+    onFetch: async (_url, body) => {
+      if (body.type === "challenge") {
+        return { ok: true, status: 200, async json() { return { c: challengeToken, d: difficulty }; } };
+      }
+      if (body.type === "finger") {
+        attempts403++;
+        if (attempts403 === 1) {
+          return { ok: false, status: 403, async json() { return { error: "invalid report challenge", c: freshToken, d: difficulty }; } };
+        }
+        return { ok: true, status: 200, async json() { return { d: "tok-403-recovered" }; } };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    },
+  });
+  await runInEnv(source.replace("__OTV_CHALLENGE__", "1"), env403Retry);
+  assert.equal(attempts403, 2);
+  const recovered = env403Retry.posts[2].body;
+  assert.equal(recovered.data.c, freshToken);
+  verifyPoW(freshToken, recovered.data.f, recovered.signals, recovered.data.n, difficulty);
+  assert.equal(env403Retry.localMap.get("_otv_k"), "tok-403-recovered");
+
+  let plain403Attempts = 0;
+  const envPlain403 = createMockEnv({
+    onFetch: async (_url, body) => {
+      if (body.type === "finger") {
+        plain403Attempts++;
+        return { ok: false, status: 403, async json() { return { error: "forbidden" }; } };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    },
+  });
+  await runInEnv(source, envPlain403);
+  assert.equal(plain403Attempts, 1);
+
+  // Mode 4: Incremental SHA-256 prefix boundary check (tail lengths spanning 55/56/63/64 bytes)
+  for (const padLen of [0, 1, 7, 52, 55, 56, 62, 63, 64, 65, 119, 127]) {
+    const tok = "a".repeat(padLen) + ".1800000000.8.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const envPad = createMockEnv({
+      onFetch: async (_url, body) => {
+        if (body.type === "challenge") {
+          return { ok: true, status: 200, async json() { return { c: tok, d: 8 }; } };
+        }
+        return { ok: true, status: 200, async json() { return { d: "tok-pad" }; } };
+      },
+    });
+    await runInEnv(source.replace("__OTV_CHALLENGE__", "1"), envPad);
+    const fb = envPad.posts[1].body;
+    verifyPoW(tok, fb.data.f, fb.signals, fb.data.n, 8);
+  }
 });

@@ -52,13 +52,15 @@ type Handler struct {
 	STUNVerifier *collect.STUNVerifier
 	// ReportVerifier, when set, requires every finger report to carry a valid one-time, context-bound
 	// challenge and proof-of-work covering both the reported features and embedded anomaly signals.
-	// Missing challenges receive HTTP 428 with a fresh challenge so collector.js can retry automatically;
-	// invalid or replayed proofs receive HTTP 403 without issuing a device credential.
+	// Missing challenges receive HTTP 428 and invalid or expired proofs receive HTTP 403, both carrying
+	// a fresh challenge so collector.js can retry at most once without issuing a device credential.
 	ReportVerifier *collect.ReportVerifier
 	// AllowedHosts optionally restricts which HTTP Host values (exact "host", "host:port", or
 	// wildcard "*.example.com" / "*.example.com:8443") this handler serves. Requests with any other
 	// Host receive HTTP 421 Misdirected Request across Middleware, ScriptHandler, and ReportHandler,
-	// preventing untrusted Host headers from bypassing site-scoped bans or saturating owner namespaces.
+	// preventing untrusted Host headers from bypassing site-scoped bans. Exact hostnames also bound
+	// owner namespaces; wildcard entries still admit arbitrary subdomains and should be paired with
+	// TenantResolver when bounding owner cardinality.
 	AllowedHosts []string
 	OnBlock      func(w http.ResponseWriter, r *http.Request, d opentivec.Decision)
 	// OnError observes errors returned by Engine.Evaluate, such as a store timeout.
@@ -197,18 +199,22 @@ func (h *Handler) ReportHandler() http.HandlerFunc {
 					return
 				}
 				if !h.ReportVerifier.Verify(ctx, rep.Challenge, rep.Nonce, rep.RawFeatures, collect.CanonicalSignals(rep.Signals)) {
-					writeError(w, http.StatusForbidden, "invalid report challenge")
+					tok, diff := h.ReportVerifier.Issue(ctx)
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-store")
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid report challenge", "c": tok, "d": diff})
 					return
 				}
 			}
 
 			token, claims, _, _, err := h.Engine.ProcessFingerReport(w, r, rep.RestoreToken, rep.Features)
+			for _, sig := range rep.Signals {
+				h.Engine.ReportSignalClaims(r.Context(), r, claims, sig.Action, sig.Detail)
+			}
 			if err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
-			}
-			for _, sig := range rep.Signals {
-				h.Engine.ReportSignalClaims(r.Context(), r, claims, sig.Action, sig.Detail)
 			}
 			// An empty "d" clears the browser's copy, so omit it when no token was issued.
 			resp := map[string]string{}

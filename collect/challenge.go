@@ -16,7 +16,8 @@ import (
 const (
 	defaultChallengeTTL                 = time.Minute
 	defaultChallengeBaseDifficulty      = 12
-	defaultChallengeMaxDifficulty       = 20
+	defaultChallengeMaxDifficulty       = 16
+	maxChallengeDifficulty              = 20
 	defaultChallengeEscalationThreshold = 3
 	defaultChallengeRateWindow          = 10 * time.Minute
 	defaultMaxReportChallenges          = 10000
@@ -34,7 +35,7 @@ type ReportContext struct {
 }
 
 // ReportVerifierOptions configures ReportVerifier challenge lifetime, PoW difficulty scaling,
-// bounded memory, and request-context bindings.
+// bounded replay tracking, and request-context bindings.
 type ReportVerifierOptions struct {
 	// TTL is how long an issued challenge remains valid. Defaults to 1 minute.
 	TTL time.Duration
@@ -42,21 +43,26 @@ type ReportVerifierOptions struct {
 	// Defaults to 12 (~4096 hashes; a few milliseconds in a browser).
 	// Set to a negative value to disable PoW while keeping one-time context-bound challenges.
 	BaseDifficulty int
-	// MaxDifficulty caps adaptive difficulty escalation for repeated challenges from one IP.
-	// Defaults to 20.
+	// MaxDifficulty caps adaptive difficulty escalation for repeated unsolved challenges from one IP.
+	// Defaults to 16 and is capped at 20 to stay within collector.js's attempt budget.
 	MaxDifficulty int
-	// EscalationThreshold is how many challenges a single IP may request within RateWindow
-	// before difficulty starts escalating (+1 bit every 2 extra requests). Defaults to 3.
+	// EscalationThreshold is how many unsolved challenges a single IP may accumulate within
+	// RateWindow before difficulty starts escalating (+1 bit every 2 extra requests). Defaults to 3.
+	// Verified challenges credit back the IP's counter so shared NATs stay at BaseDifficulty.
 	EscalationThreshold int
 	// RateWindow is the sliding window for per-IP difficulty escalation. Defaults to 10 minutes.
 	RateWindow time.Duration
-	// MaxChallenges bounds active challenge entries per generation (two generations are kept).
+	// MaxChallenges bounds unexpired consumed challenge IDs kept for replay protection.
+	// When full of unexpired IDs, Verify fails closed rather than evicting unexpired entries.
 	// Defaults to 10000.
 	MaxChallenges int
-	// BindIP, BindUA, and BindJA4 control whether those ReportContext dimensions are bound
-	// into the challenge signature. Nil defaults to true.
-	BindIP  *bool
-	BindUA  *bool
+	// BindIP and BindUA control whether ClientIP and UserAgent are bound into the challenge
+	// signature. Nil defaults to true.
+	BindIP *bool
+	BindUA *bool
+	// BindJA4 binds the TLS cipher-suite fingerprint (JA4b on TCP, or normalized JA4 otherwise).
+	// Nil defaults to false because TLS session resumption and HTTP/2->HTTP/3 migration can change
+	// JA4 extension counts and transport markers between requests.
 	BindJA4 *bool
 	// Now provides the current time. Defaults to time.Now.
 	Now func() time.Time
@@ -65,8 +71,10 @@ type ReportVerifierOptions struct {
 // ReportVerifier issues and verifies one-time, context-bound challenges with adaptive
 // proof-of-work over the reported features and embedded anomaly signals.
 //
-// Challenge state lives in process memory; multi-instance deployments should route a session's
-// challenge and finger reports to the same instance.
+// Challenge issuance is stateless (signed by secret), so unverified challenge floods cannot evict
+// legitimate in-flight challenges. Replay tracking lives in process memory; multi-instance
+// deployments sharing secret can issue and verify across instances, though sticky routing is
+// recommended so one-time replay state stays local to the handling instance.
 type ReportVerifier struct {
 	secret              []byte
 	ttl                 time.Duration
@@ -81,15 +89,10 @@ type ReportVerifier struct {
 	now                 func() time.Time
 
 	mu         sync.Mutex
-	active     map[string]reportChallengeEntry
-	old        map[string]reportChallengeEntry
+	consumed   map[string]time.Time
+	lastSweep  time.Time
 	rateActive map[string]*ipRateEntry
 	rateOld    map[string]*ipRateEntry
-}
-
-type reportChallengeEntry struct {
-	issuedAt   time.Time
-	difficulty int
 }
 
 type ipRateEntry struct {
@@ -128,8 +131,8 @@ func NewReportVerifier(secret string, opts ...ReportVerifierOptions) *ReportVeri
 	if maxDiff <= 0 {
 		maxDiff = defaultChallengeMaxDifficulty
 	}
-	if maxDiff > 32 {
-		maxDiff = 32
+	if maxDiff > maxChallengeDifficulty {
+		maxDiff = maxChallengeDifficulty
 	}
 	if baseDiff > maxDiff {
 		baseDiff = maxDiff
@@ -148,7 +151,7 @@ func NewReportVerifier(secret string, opts ...ReportVerifierOptions) *ReportVeri
 	}
 	bindIP := cfg.BindIP == nil || *cfg.BindIP
 	bindUA := cfg.BindUA == nil || *cfg.BindUA
-	bindJA4 := cfg.BindJA4 == nil || *cfg.BindJA4
+	bindJA4 := cfg.BindJA4 != nil && *cfg.BindJA4
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -169,8 +172,9 @@ func NewReportVerifier(secret string, opts ...ReportVerifierOptions) *ReportVeri
 	}
 }
 
-// Issue creates a one-time challenge bound to ctx and returns (token, difficulty).
-// Repeated requests from the same ClientIP within RateWindow escalate difficulty up to MaxDifficulty.
+// Issue creates a stateless, signed one-time challenge bound to ctx and returns (token, difficulty).
+// Repeated unsolved requests from the same ClientIP within RateWindow escalate difficulty up to
+// MaxDifficulty without writing to the replay map.
 func (v *ReportVerifier) Issue(ctx ReportContext) (token string, difficulty int) {
 	if v == nil {
 		return "", 0
@@ -182,33 +186,27 @@ func (v *ReportVerifier) Issue(ctx ReportContext) (token string, difficulty int)
 
 	v.mu.Lock()
 	difficulty = v.nextDifficultyLocked(ctx.ClientIP, now)
-	if v.active == nil || len(v.active) >= v.maxChallenges {
-		v.active, v.old = make(map[string]reportChallengeEntry), v.active
-	}
-	v.active[idHex] = reportChallengeEntry{
-		issuedAt:   now,
-		difficulty: difficulty,
-	}
 	v.mu.Unlock()
 
-	payload := idHex + "." + strconv.FormatInt(now.Unix(), 10) + "." + strconv.Itoa(difficulty)
+	payload := idHex + "." + strconv.FormatInt(now.UnixMilli(), 10) + "." + strconv.Itoa(difficulty)
 	sig := v.signChallenge(payload, v.contextBinding(ctx))
 	return payload + "." + sig, difficulty
 }
 
 // Verify validates that token was issued by v for ctx, has not expired or been consumed yet,
 // and that nonce satisfies the PoW target over (token, rawFeatures, canonicalSignals).
-// On success, the challenge is atomically consumed so it cannot be replayed.
+// On success, the challenge ID is atomically recorded in the consumed set until TTL expiry and
+// the client IP's escalation counter is credited back.
 func (v *ReportVerifier) Verify(ctx ReportContext, token, nonce, rawFeatures, canonicalSignals string) bool {
 	if v == nil || token == "" || len(nonce) > maxChallengeNonceLen {
 		return false
 	}
-	idHex, issuedUnix, difficulty, sig, ok := parseChallengeToken(token)
+	idHex, issuedMs, difficulty, sig, ok := parseChallengeToken(token)
 	if !ok {
 		return false
 	}
 	now := v.now()
-	issuedAt := time.Unix(issuedUnix, 0)
+	issuedAt := time.UnixMilli(issuedMs)
 	if now.Sub(issuedAt) > v.ttl || issuedAt.Sub(now) > challengeClockSkew {
 		return false
 	}
@@ -225,15 +223,28 @@ func (v *ReportVerifier) Verify(ctx ReportContext, token, nonce, rawFeatures, ca
 
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if entry, found := v.active[idHex]; found {
-		delete(v.active, idHex)
-		return now.Sub(entry.issuedAt) <= v.ttl && entry.difficulty == difficulty
+	if v.consumed == nil {
+		v.consumed = make(map[string]time.Time)
 	}
-	if entry, found := v.old[idHex]; found {
-		delete(v.old, idHex)
-		return now.Sub(entry.issuedAt) <= v.ttl && entry.difficulty == difficulty
+	if _, replayed := v.consumed[idHex]; replayed {
+		return false
 	}
-	return false
+	if len(v.consumed) >= v.maxChallenges || (!v.lastSweep.IsZero() && now.Sub(v.lastSweep) >= v.ttl) {
+		for k, ts := range v.consumed {
+			if now.Sub(ts) > v.ttl {
+				delete(v.consumed, k)
+			}
+		}
+		v.lastSweep = now
+	} else if v.lastSweep.IsZero() {
+		v.lastSweep = now
+	}
+	if len(v.consumed) >= v.maxChallenges {
+		return false
+	}
+	v.consumed[idHex] = issuedAt
+	v.creditIPRateLocked(ctx.ClientIP, now)
+	return true
 }
 
 // SolveReportChallenge finds a hex nonce satisfying the SHA-256 leading-zero-bit difficulty
@@ -256,7 +267,8 @@ func SolveReportChallenge(token, rawFeatures, canonicalSignals string, difficult
 }
 
 // CanonicalSignals produces the deterministic canonical representation of embedded signals
-// covered by the challenge proof-of-work. Both Go and collector.js implement this exact format:
+// covered by the challenge proof-of-work. Both Go and collector.js implement this exact format
+// (detail keys must be ASCII so Go UTF-8 and JS UTF-16 sorting match):
 //   - empty slice -> ""
 //   - each signal -> "action" or "action?k1=v1&k2=v2" (detail keys sorted lexicographically)
 //   - entries joined by "\n"
@@ -323,6 +335,24 @@ func (v *ReportVerifier) nextDifficultyLocked(clientIP string, now time.Time) in
 	return min(v.baseDifficulty+extra, v.maxDifficulty)
 }
 
+func (v *ReportVerifier) creditIPRateLocked(clientIP string, now time.Time) {
+	ipKey := strings.TrimSpace(clientIP)
+	if ipKey == "" {
+		return
+	}
+	if entry := v.rateActive[ipKey]; entry != nil && now.Sub(entry.windowStart) < v.rateWindow {
+		if entry.count > 0 {
+			entry.count--
+		}
+		return
+	}
+	if entry := v.rateOld[ipKey]; entry != nil && now.Sub(entry.windowStart) < v.rateWindow {
+		if entry.count > 0 {
+			entry.count--
+		}
+	}
+}
+
 func (v *ReportVerifier) contextBinding(ctx ReportContext) string {
 	var b strings.Builder
 	b.WriteString(strings.ToLower(strings.TrimSpace(ctx.Owner)))
@@ -336,9 +366,24 @@ func (v *ReportVerifier) contextBinding(ctx ReportContext) string {
 	}
 	b.WriteByte(0)
 	if v.bindJA4 {
-		b.WriteString(NormalizeJA4Stable(ctx.JA4))
+		b.WriteString(ja4ChallengeBinding(ctx.JA4))
 	}
 	return b.String()
+}
+
+// ja4ChallengeBinding extracts the TLS cipher-suite hash ("t_<ja4b>") for TCP JA4 fingerprints so
+// TLS 1.3 session resumption (which changes extension counts, e.g. 1516->1517) and ALPN changes do
+// not break verification, falling back to NormalizeJA4Stable for non-TCP/unusual formats.
+func ja4ChallengeBinding(ja4 string) string {
+	ja4 = strings.ToLower(strings.TrimSpace(ja4))
+	if ja4 == "" {
+		return ""
+	}
+	parts := strings.Split(ja4, "_")
+	if len(parts) >= 2 && len(parts[0]) >= 1 && parts[0][0] == 't' && len(parts[1]) == 12 {
+		return "t_" + parts[1]
+	}
+	return NormalizeJA4Stable(ja4)
 }
 
 func (v *ReportVerifier) signChallenge(payload, binding string) string {
@@ -349,7 +394,7 @@ func (v *ReportVerifier) signChallenge(payload, binding string) string {
 	return hex.EncodeToString(mac.Sum(nil)[:16])
 }
 
-func parseChallengeToken(token string) (idHex string, issuedUnix int64, difficulty int, sig string, ok bool) {
+func parseChallengeToken(token string) (idHex string, issuedMs int64, difficulty int, sig string, ok bool) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 4 || len(parts[0]) != 32 || len(parts[3]) != 32 {
 		return "", 0, 0, "", false
@@ -359,7 +404,7 @@ func parseChallengeToken(token string) (idHex string, issuedUnix int64, difficul
 	}
 	issued, err1 := strconv.ParseInt(parts[1], 10, 64)
 	diff, err2 := strconv.Atoi(parts[2])
-	if err1 != nil || err2 != nil || diff < 0 || diff > 32 {
+	if err1 != nil || err2 != nil || diff < 0 || diff > maxChallengeDifficulty {
 		return "", 0, 0, "", false
 	}
 	return parts[0], issued, diff, parts[3], true

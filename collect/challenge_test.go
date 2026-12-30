@@ -7,9 +7,11 @@ import (
 
 func TestReportVerifierLifecycleAndBindings(t *testing.T) {
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	bindJA4 := true
 	v := NewReportVerifier("verifier-secret", ReportVerifierOptions{
 		BaseDifficulty: 8,
 		MaxDifficulty:  12,
+		BindJA4:        &bindJA4,
 		Now:            func() time.Time { return now },
 	})
 
@@ -65,16 +67,99 @@ func TestReportVerifierLifecycleAndBindings(t *testing.T) {
 		t.Fatal("mismatched JA4 cipher hash accepted")
 	}
 
-	// Changing only JA4c (extension permutation) or ALPN stays valid via NormalizeJA4Stable.
-	sameStableJA4 := ctx
-	sameStableJA4.JA4 = "t13d1516h1_8daaf6152771_bbbbbbbbbbbb"
-	if !v.Verify(sameStableJA4, tok, nonce, rawF, canon) {
-		t.Fatal("valid proof with matching stable JA4 rejected")
+	// TLS 1.3 session resumption (extension count 1516->1517) and ALPN changes keep the same TCP cipher hash.
+	resumedJA4 := ctx
+	resumedJA4.JA4 = "t13d1517h1_8daaf6152771_bbbbbbbbbbbb"
+	if !v.Verify(resumedJA4, tok, nonce, rawF, canon) {
+		t.Fatal("valid proof with TLS session resumption JA4 rejected")
 	}
 
 	// Replay of the same token must fail.
 	if v.Verify(ctx, tok, nonce, rawF, canon) {
 		t.Fatal("replayed challenge accepted")
+	}
+
+	// Default verifier leaves BindJA4 off so TCP->QUIC/h3 migration never causes false rejections.
+	vDefault := NewReportVerifier("verifier-secret", ReportVerifierOptions{
+		BaseDifficulty: 8,
+		Now:            func() time.Time { return now },
+	})
+	tokDef, diffDef := vDefault.Issue(ctx)
+	nonceDef := SolveReportChallenge(tokDef, rawF, "", diffDef)
+	quicCtx := ctx
+	quicCtx.JA4 = "q13d0311h3_55b375c5d22e_cccccccccccc"
+	if !vDefault.Verify(quicCtx, tokDef, nonceDef, rawF, "") {
+		t.Fatal("default verifier unexpectedly rejected TCP->QUIC JA4 change")
+	}
+}
+
+func TestReportVerifierStatelessIssueFloodAndFailClosedConsumedCap(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	v := NewReportVerifier("flood-secret", ReportVerifierOptions{
+		BaseDifficulty: 8,
+		MaxDifficulty:  32, // must be capped to maxChallengeDifficulty (20)
+		MaxChallenges:  2,
+		Now:            func() time.Time { return now },
+	})
+	if v.maxDifficulty != maxChallengeDifficulty {
+		t.Fatalf("maxDifficulty = %d, want capped %d", v.maxDifficulty, maxChallengeDifficulty)
+	}
+
+	victimCtx := ReportContext{Owner: "example.com", ClientIP: "198.51.100.1", UserAgent: "UA"}
+	victimTok, victimDiff := v.Issue(victimCtx)
+	victimNonce := SolveReportChallenge(victimTok, "gl:11111111", "", victimDiff)
+
+	// Unauthenticated flood of Issue calls must never evict the victim's in-flight challenge.
+	attackerCtx := ReportContext{Owner: "example.com", ClientIP: "203.0.113.99", UserAgent: "Bot"}
+	for range 5000 {
+		v.Issue(attackerCtx)
+	}
+	if !v.Verify(victimCtx, victimTok, victimNonce, "gl:11111111", "") {
+		t.Fatal("victim challenge evicted by unverified Issue flood")
+	}
+
+	// Fill remaining consumed capacity (MaxChallenges = 2), then verify fail-closed without reopening replay.
+	t2, d2 := v.Issue(victimCtx)
+	n2 := SolveReportChallenge(t2, "gl:22222222", "", d2)
+	if !v.Verify(victimCtx, t2, n2, "gl:22222222", "") {
+		t.Fatal("second challenge failed before capacity")
+	}
+	t3, d3 := v.Issue(victimCtx)
+	n3 := SolveReportChallenge(t3, "gl:33333333", "", d3)
+	if v.Verify(victimCtx, t3, n3, "gl:33333333", "") {
+		t.Fatal("expected fail-closed when consumed map is full of unexpired IDs")
+	}
+	if v.Verify(victimCtx, victimTok, victimNonce, "gl:11111111", "") {
+		t.Fatal("replay reopened while consumed map is full")
+	}
+
+	// Once earlier consumed entries expire, sweeping frees capacity for fresh challenges.
+	now = now.Add(2 * time.Minute)
+	t4, d4 := v.Issue(victimCtx)
+	n4 := SolveReportChallenge(t4, "gl:44444444", "", d4)
+	if !v.Verify(victimCtx, t4, n4, "gl:44444444", "") {
+		t.Fatal("expected verification to recover after expired consumed entries are swept")
+	}
+}
+
+func TestReportVerifierSharedNATVerifiedSolvesStayAtBaseDifficulty(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	v := NewReportVerifier("nat-secret", ReportVerifierOptions{
+		BaseDifficulty:      8,
+		MaxDifficulty:       16,
+		EscalationThreshold: 3,
+		Now:                 func() time.Time { return now },
+	})
+	natCtx := ReportContext{Owner: "example.com", ClientIP: "198.51.100.77", UserAgent: "Chrome"}
+	for i := range 20 {
+		tok, diff := v.Issue(natCtx)
+		if diff != 8 {
+			t.Fatalf("legitimate NAT request %d escalated to difficulty %d, want 8", i, diff)
+		}
+		nonce := SolveReportChallenge(tok, "gl:a1b2c3d4", "", diff)
+		if !v.Verify(natCtx, tok, nonce, "gl:a1b2c3d4", "") {
+			t.Fatalf("legitimate NAT request %d failed Verify", i)
+		}
 	}
 }
 

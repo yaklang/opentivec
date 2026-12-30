@@ -569,6 +569,39 @@ func TestCheckHTTPHeaderConsistency(t *testing.T) {
 			wantMatch: false,
 		},
 		{
+			name: "valid desktop opera sec-ch-ua matches chromium major despite lower OPR version",
+			headers: map[string]string{
+				"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 OPR/117.0.0.0",
+				"Sec-CH-UA":  `"Not A(Brand";v="8", "Chromium";v="132", "Opera";v="117"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "stale chromium version in opera sec-ch-ua is still caught",
+			headers: map[string]string{
+				"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 OPR/117.0.0.0",
+				"Sec-CH-UA":  `"Not A(Brand";v="8", "Chromium";v="110", "Opera";v="96"`,
+			},
+			wantMatch:  true,
+			wantReason: "sec_ch_ua_version_mismatch",
+		},
+		{
+			name: "android app with fixed old chrome UA and newer webview client hints is allowed",
+			headers: map[string]string{
+				"User-Agent": "Mozilla/5.0 (Linux; Android 10; Pixel 4) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/95.0.0.0 Mobile Safari/537.36",
+				"Sec-CH-UA":  `"Android WebView";v="140", "Chromium";v="140", "Not?A_Brand";v="24"`,
+			},
+			wantMatch: false,
+		},
+		{
+			name: "android webview spoofing desktop UA keeps real webview client hints without false positive",
+			headers: map[string]string{
+				"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/95.0.0.0 Safari/537.36",
+				"Sec-CH-UA":  `"Android WebView";v="140", "Chromium";v="140", "Not?A_Brand";v="24"`,
+			},
+			wantMatch: false,
+		},
+		{
 			name: "invalid sec-fetch-mode value",
 			headers: map[string]string{
 				"User-Agent":     chromeWinUA,

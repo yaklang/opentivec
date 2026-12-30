@@ -60,9 +60,10 @@
 
     const encoder = new TextEncoder();
 
-    // Pure-JS SHA-256 for PoW solving: avoids per-iteration WebCrypto IPC overhead and never
-    // pollutes pages that wrap crypto.subtle.digest for diagnostics.
-    const SHA256_K = [
+    // Pure-JS incremental SHA-256 for PoW solving: pre-compresses all full 64-byte blocks of the
+    // fixed prefix once so each nonce attempt hashes only 1-2 blocks with zero per-attempt heap
+    // allocations and never touches crypto.subtle.digest.
+    const SHA256_K = new Int32Array([
       0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
       0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
       0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
@@ -71,74 +72,51 @@
       0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
       0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
       0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    const sha256W = new Array(64);
+    ]);
+    const SHA256_IV = new Int32Array([
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    const HEX_BYTES = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+    const sha256W = new Int32Array(64);
 
-    function sha256Bytes(bytes) {
-      const len = bytes.length;
-      const bitLen = len * 8;
-      const total = ((len + 9 + 63) >> 6) << 6;
-      const buf = new Uint8Array(total);
-      buf.set(bytes);
-      buf[len] = 0x80;
-      const hi = Math.floor(bitLen / 0x100000000);
-      const lo = bitLen >>> 0;
-      buf[total - 8] = (hi >>> 24) & 0xff;
-      buf[total - 7] = (hi >>> 16) & 0xff;
-      buf[total - 6] = (hi >>> 8) & 0xff;
-      buf[total - 5] = hi & 0xff;
-      buf[total - 4] = (lo >>> 24) & 0xff;
-      buf[total - 3] = (lo >>> 16) & 0xff;
-      buf[total - 2] = (lo >>> 8) & 0xff;
-      buf[total - 1] = lo & 0xff;
-
-      let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-      let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-
-      for (let off = 0; off < total; off += 64) {
-        for (let i = 0; i < 16; i++) {
-          const j = off + i * 4;
-          sha256W[i] = (buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3];
-        }
-        for (let i = 16; i < 64; i++) {
-          const w15 = sha256W[i - 15];
-          const w2 = sha256W[i - 2];
-          const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
-          const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
-          sha256W[i] = (sha256W[i - 16] + s0 + sha256W[i - 7] + s1) | 0;
-        }
-        let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-        for (let i = 0; i < 64; i++) {
-          const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
-          const ch = (e & f) ^ (~e & g);
-          const t1 = (h + S1 + ch + SHA256_K[i] + sha256W[i]) | 0;
-          const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
-          const maj = (a & b) ^ (a & c) ^ (b & c);
-          const t2 = (S0 + maj) | 0;
-          h = g; g = f; f = e; e = (d + t1) | 0;
-          d = c; c = b; b = a; a = (t1 + t2) | 0;
-        }
-        h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
-        h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
+    function compressSHA256Block(state, buf, off) {
+      for (let i = 0; i < 16; i++) {
+        const j = off + i * 4;
+        sha256W[i] = (buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3];
       }
-      const out = new Uint8Array(32);
-      const words = [h0, h1, h2, h3, h4, h5, h6, h7];
-      for (let i = 0; i < 8; i++) {
-        out[i * 4] = (words[i] >>> 24) & 0xff;
-        out[i * 4 + 1] = (words[i] >>> 16) & 0xff;
-        out[i * 4 + 2] = (words[i] >>> 8) & 0xff;
-        out[i * 4 + 3] = words[i] & 0xff;
+      for (let i = 16; i < 64; i++) {
+        const w15 = sha256W[i - 15];
+        const w2 = sha256W[i - 2];
+        const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+        const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+        sha256W[i] = (sha256W[i - 16] + s0 + sha256W[i - 7] + s1) | 0;
       }
-      return out;
+      let a = state[0], b = state[1], c = state[2], d = state[3];
+      let e = state[4], f = state[5], g = state[6], h = state[7];
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + SHA256_K[i] + sha256W[i]) | 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + t1) | 0;
+        d = c; c = b; b = a; a = (t1 + t2) | 0;
+      }
+      state[0] = (state[0] + a) | 0; state[1] = (state[1] + b) | 0;
+      state[2] = (state[2] + c) | 0; state[3] = (state[3] + d) | 0;
+      state[4] = (state[4] + e) | 0; state[5] = (state[5] + f) | 0;
+      state[6] = (state[6] + g) | 0; state[7] = (state[7] + h) | 0;
     }
 
-    function hasZeroBits(hash, bits) {
-      const full = bits >> 3;
-      const rem = bits & 7;
+    function hasZeroBitsWords(state, bits) {
+      const full = bits >> 5;
+      const rem = bits & 31;
       for (let i = 0; i < full; i++) {
-        if (hash[i] !== 0) return false;
+        if (state[i] !== 0) return false;
       }
-      return rem === 0 || (hash[full] >>> (8 - rem)) === 0;
+      return rem === 0 || (state[full] >>> (32 - rem)) === 0;
     }
 
     // Matches collect.CanonicalSignals in Go byte-for-byte so challenge proofs cover embedded signals.
@@ -158,17 +136,65 @@
     async function solveChallenge(token, rawFeatures, signals, difficulty) {
       if (!token) return "";
       if (!difficulty || difficulty <= 0) return "0";
+      if (difficulty > 20) return "";
       const prefix = encoder.encode(`${token}\x00${rawFeatures || ""}\x00${canonicalSignals(signals)}\x00`);
-      const maxAttempts = Math.min(1 << 22, Math.max(1 << 16, 1 << Math.min(difficulty + 6, 22)));
+      const fullBytes = prefix.length & ~63;
+      const tailLen = prefix.length - fullBytes;
+      const baseState = new Int32Array(SHA256_IV);
+      for (let off = 0; off < fullBytes; off += 64) {
+        compressSHA256Block(baseState, prefix, off);
+      }
+      const tailBuf = new Uint8Array(128);
+      if (tailLen > 0) tailBuf.set(prefix.subarray(fullBytes), 0);
+      const workState = new Int32Array(8);
+      const maxAttempts = Math.min(1 << 24, Math.max(1 << 16, 1 << Math.min(difficulty + 4, 24)));
+      const nowMs = () =>
+        typeof performance === "object" && performance && typeof performance.now === "function"
+          ? performance.now()
+          : Date.now();
+      let sliceStart = nowMs();
+
       for (let n = 0; n < maxAttempts; n++) {
-        const nonce = n.toString(16);
-        const nb = encoder.encode(nonce);
-        const input = new Uint8Array(prefix.length + nb.length);
-        input.set(prefix);
-        input.set(nb, prefix.length);
-        if (hasZeroBits(sha256Bytes(input), difficulty)) return nonce;
-        if ((n & 511) === 511) {
+        let nonceLen = 0;
+        if (n === 0) {
+          tailBuf[tailLen] = 48;
+          nonceLen = 1;
+        } else {
+          let v = n;
+          while (v > 0) {
+            tailBuf[tailLen + nonceLen++] = HEX_BYTES[v & 15];
+            v >>>= 4;
+          }
+          for (let l = tailLen, r = tailLen + nonceLen - 1; l < r; l++, r--) {
+            const tmp = tailBuf[l];
+            tailBuf[l] = tailBuf[r];
+            tailBuf[r] = tmp;
+          }
+        }
+        const remLen = tailLen + nonceLen;
+        const paddedLen = ((remLen + 9 + 63) >> 6) << 6;
+        tailBuf[remLen] = 0x80;
+        tailBuf.fill(0, remLen + 1, paddedLen - 8);
+        const bitLen = (prefix.length + nonceLen) * 8;
+        const hi = Math.floor(bitLen / 0x100000000);
+        const lo = bitLen >>> 0;
+        tailBuf[paddedLen - 8] = (hi >>> 24) & 0xff;
+        tailBuf[paddedLen - 7] = (hi >>> 16) & 0xff;
+        tailBuf[paddedLen - 6] = (hi >>> 8) & 0xff;
+        tailBuf[paddedLen - 5] = hi & 0xff;
+        tailBuf[paddedLen - 4] = (lo >>> 24) & 0xff;
+        tailBuf[paddedLen - 3] = (lo >>> 16) & 0xff;
+        tailBuf[paddedLen - 2] = (lo >>> 8) & 0xff;
+        tailBuf[paddedLen - 1] = lo & 0xff;
+
+        workState.set(baseState);
+        compressSHA256Block(workState, tailBuf, 0);
+        if (paddedLen === 128) compressSHA256Block(workState, tailBuf, 64);
+        if (hasZeroBitsWords(workState, difficulty)) return n.toString(16);
+
+        if ((n & 255) === 255 && nowMs() - sliceStart >= 12) {
           await new Promise((resolve) => setTimeout(resolve, 0));
+          sliceStart = nowMs();
         }
       }
       return "";
@@ -1055,7 +1081,7 @@
       };
 
       let answer = await post(await buildFingerPayload(initialChallenge));
-      if (answer && answer.status === 428) {
+      if (answer && (answer.status === 428 || answer.status === 403)) {
         try {
           const chBody = await answer.json();
           if (chBody && typeof chBody.c === "string" && chBody.c) {
