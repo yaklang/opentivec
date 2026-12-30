@@ -1869,6 +1869,32 @@ func TestMovedIdentifierShortensEntityItLeft(t *testing.T) {
 	}
 }
 
+func TestMachineNetworkLimit(t *testing.T) {
+	s := memory.NewWithMachineNetworkLimit(2)
+	now := time.Unix(1800000000, 0)
+	record := func(owner, network, device string, sec int) int {
+		t.Helper()
+		got, err := s.RecordMachine(t.Context(), owner, network, opentivec.MachineSighting{
+			DeviceID: device, SeenAt: now.Add(time.Duration(sec) * time.Second),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(got)
+	}
+	record("b", "one", "first", 0)
+	record("a", "one", "first", 1)
+	record("a", "two", "first", 2)
+	record("a", "one", "first", 3)
+	record("a", "three", "first", 4)
+	if record("a", "one", "next", 5) != 2 || record("b", "one", "next", 6) != 2 {
+		t.Fatal("lost a refreshed network or another owner's sightings")
+	}
+	if record("a", "two", "next", 7) != 1 {
+		t.Fatal("least recently seen network survived eviction")
+	}
+}
+
 func TestRecordMachine(t *testing.T) {
 	s := memory.New()
 	ctx, now := context.Background(), time.UnixMilli(1_800_000_000_000)

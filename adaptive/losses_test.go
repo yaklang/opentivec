@@ -385,3 +385,41 @@ func TestDroppedCredentialEventsDoNotTaintRiskSamples(t *testing.T) {
 		})
 	}
 }
+
+func TestCandidateLossBudgetAcrossOwners(t *testing.T) {
+	w := newRollingWindow(normalizeConfig(nil, Config{}))
+	at := time.Unix(1800000000, 0)
+	drop := w.channelDropHandler()
+	// Fill the shared budget with separate owners. Two keys per owner
+	// are reserved even when no shared space remains.
+	const extra = maxScopedExactKeys - reservedCandidateKeys
+	for i, remaining := 0, maxSharedCandidateKeys; remaining > 0; i, remaining = i+1, remaining-extra {
+		n := reservedCandidateKeys + min(extra, remaining)
+		for j := range n {
+			drop(telemetry.Event{Owner: fmt.Sprint(i), Kind: telemetry.KindDecision, Time: at,
+				Decision: &telemetry.DecisionEvent{DeviceDigest: fmt.Sprint(j)}})
+		}
+		w.drainDecisionDrops()
+	}
+	record := func(window *rollingWindow, owner, device string, ts time.Time) {
+		window.recordCandidateLoss(telemetry.Event{Owner: owner, Time: ts, Decision: &telemetry.DecisionEvent{DeviceDigest: device}})
+	}
+	record(w, "site", "a", at)
+	record(w, "site", "b", at)
+	record(w, "site", "overflow", at)
+	record(w, "other", "first", at)
+	for _, window := range []*rollingWindow{w, restoredWindow(t, w)} {
+		record(window, "site", "next", at.Add(time.Second))
+		got := window.snapshot().ScopedCandidateLosses
+		if len(got["site"+ownerWildcard]) != 2 || got["site\x00device\x00next"] != nil {
+			t.Fatal("new keys did not coalesce within their owner")
+		}
+		if got["site\x00device\x00a"] == nil || got["other\x00device\x00first"] == nil || got["other"+ownerWildcard] != nil {
+			t.Fatal("lost an existing key or another owner's precision")
+		}
+		window.compact(at.Add(window.lossRetentionHorizon() + time.Minute))
+		if len(window.scopedCandidateLosses) != 0 || window.sharedCandidateKeys != 0 {
+			t.Fatal("expired losses still occupy the budget")
+		}
+	}
+}
