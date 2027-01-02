@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -263,7 +262,7 @@ func TestStrictDriftLanguageFallback(t *testing.T) {
 	}
 }
 
-func TestEngineIdentityDriftChecksAllStrongIdentifiers(t *testing.T) {
+func TestEngineIdentityDriftChecksSubjectAndDevice(t *testing.T) {
 	const (
 		secret    = "drift-all-strong-ids"
 		host      = "app.example.com"
@@ -373,7 +372,7 @@ func TestEngineIdentityDriftChecksAllStrongIdentifiers(t *testing.T) {
 		eng := newEng(&now, nil)
 		devCookie := issueDeviceCookie(now.Add(-2 * time.Hour))
 
-		// Each strong identifier keeps its own client-stack baseline across authenticated and anonymous requests.
+		// The subject and the device each keep their own client-stack baseline across authenticated and anonymous requests.
 		dec1, err := eng.Evaluate(httptest.NewRecorder(), newReq("alice", "", chromeJA4, chromeUA, devCookie))
 		if err != nil || dec1.Entity.DriftDetected {
 			t.Fatalf("authenticated request: drift=%t err=%v", dec1.Entity.DriftDetected, err)
@@ -398,25 +397,25 @@ func TestEngineIdentityDriftChecksAllStrongIdentifiers(t *testing.T) {
 		}
 	})
 
-	t.Run("custom strong identifier drift detected alongside subject", func(t *testing.T) {
+	t.Run("identifier shared by several accounts has no baseline of its own", func(t *testing.T) {
 		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 		eng := newEng(&now, nil)
+		alice, bob := issueDeviceCookie(now.Add(-2*time.Hour)), issueDeviceCookie(now.Add(-2*time.Hour))
 
-		dec1, err := eng.Evaluate(httptest.NewRecorder(), newReq("", "key-1", chromeJA4, chromeUA, nil))
-		if err != nil || dec1.Entity.DriftDetected {
-			t.Fatalf("baseline request: drift=%t err=%v", dec1.Entity.DriftDetected, err)
-		}
-
-		now = now.Add(time.Minute)
-		dec2, err := eng.Evaluate(httptest.NewRecorder(), newReq("other-user", "key-1", curlJA4, curlUA, nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.HasPrefix(dec2.Entity.EntityKey, "strong:"+opentivec.KindSubject+":") {
-			t.Fatalf("unexpected EntityKey %q", dec2.Entity.EntityKey)
-		}
-		if !dec2.Entity.DriftDetected || dec2.Entity.DriftReason != "drift_ja4" || dec2.Trust.Level != opentivec.TrustNone {
-			t.Fatalf("expected custom strong ID drift, got entity=%+v trust=%+v", dec2.Entity, dec2.Trust)
+		for range 2 {
+			for _, r := range []*http.Request{
+				newReq("alice", "key-1", chromeJA4, chromeUA, alice),
+				newReq("bob", "key-1", curlJA4, curlUA, bob),
+			} {
+				dec, err := eng.Evaluate(httptest.NewRecorder(), r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if dec.Entity.DriftDetected || dec.Trust.Level == opentivec.TrustNone {
+					t.Fatalf("%s with a shared key: entity=%+v trust=%+v", r.Header.Get("X-User"), dec.Entity, dec.Trust)
+				}
+				now = now.Add(time.Minute)
+			}
 		}
 	})
 }

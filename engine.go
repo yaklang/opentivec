@@ -1523,9 +1523,15 @@ func (e *Engine) resolveRequestEntity(ctx context.Context, r *http.Request, owne
 	}
 	profile := ExtractClientProfile(r, ja4, h2fp)
 
+	// The first strong identifier anchors the entity and the device is checked next to it. Other
+	// identifiers, such as an API key or a JA4, can belong to many clients with different stacks,
+	// so they have a baseline only when they are the anchor.
 	var strongIDs []string
 	for _, id := range ids {
-		if id.Kind != KindIP && id.Kind != KindSession {
+		if id.Kind == KindIP || id.Kind == KindSession {
+			continue
+		}
+		if len(strongIDs) == 0 || id.Kind == KindDevice {
 			strongIDs = append(strongIDs, id.Kind+":"+id.Digest)
 		}
 	}

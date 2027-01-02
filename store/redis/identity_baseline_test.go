@@ -242,7 +242,7 @@ func TestSharedBaselineKeysAcrossVersions(t *testing.T) {
 	}
 }
 
-func TestIdentityBaselineChecksSecondaryStrongIdentifiersAcrossEngines(t *testing.T) {
+func TestIdentityBaselineChecksSubjectAndDeviceAcrossEngines(t *testing.T) {
 	mr := miniredis.RunT(t)
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	a, b := newReplica(t, mr, &now, 1), newReplica(t, mr, &now, 1)
