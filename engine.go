@@ -608,6 +608,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	dec.FeatureMissingRate = e.featureMissingRate(risk)
 	if len(risk.Features) == 0 && e.isSharedCredential(r, token, now) {
 		// The age was earned on another subdomain, and recovery has not run on this site yet.
+		issued = time.Time{}
 		dec.DeviceIssued = time.Time{}
 	}
 	for _, sig := range e.rememberedSignals(risk) {
