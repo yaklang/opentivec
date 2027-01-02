@@ -376,3 +376,76 @@ func TestBanVisitorFailsClosedWhenTwinCheckFails(t *testing.T) {
 		t.Fatalf("original device affected by failed BanVisitor: allowed=%v err=%v", dec.Allowed, err)
 	}
 }
+
+func TestBusyEgressDoesNotSpareTwinCredential(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	st := memory.New()
+	eng := newHardeningEngine(t, st, &now, nil)
+	original, twin, _ := twinCredentials(t, eng, &now)
+
+	now = now.Add(2 * time.Hour)
+	markBusyEgress(t, st, now)
+	if _, err := st.PutBan(t.Context(), opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{busyEgressIPRef()}, now); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+
+	// The original established credential is still spared from the IP ban.
+	origDec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", original))
+	if err != nil || !origDec.Allowed || !origDec.BusyEgress || len(origDec.Hits) != 0 || origDec.TwinSplit {
+		t.Fatalf("original credential: allowed=%v busy=%v hits=%d twinSplit=%v err=%v",
+			origDec.Allowed, origDec.BusyEgress, len(origDec.Hits), origDec.TwinSplit, err)
+	}
+
+	// A conflicted twin credential must not be spared on busy egress, including on repeated requests.
+	var replCookie *http.Cookie
+	for i := range 2 {
+		rec := httptest.NewRecorder()
+		dec, err := eng.Evaluate(rec, hardeningRequest("", twin))
+		if err != nil || dec.Allowed || !dec.BusyEgress || !dec.TwinSplit || len(dec.Hits) != 1 || dec.Hits[0].MatchedKind != opentivec.KindIP || dec.Trust.Level != opentivec.TrustNone {
+			t.Fatalf("twin request %d: allowed=%v busy=%v twinSplit=%v hits=%+v trust=%+v err=%v",
+				i+1, dec.Allowed, dec.BusyEgress, dec.TwinSplit, dec.Hits, dec.Trust, err)
+		}
+		if i == 0 {
+			replCookie = deviceCookie(rec)
+			if replCookie == nil {
+				t.Fatal("expected replacement cookie on twin split")
+			}
+		}
+	}
+
+	replDec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", replCookie))
+	if err != nil || replDec.Allowed || !replDec.BusyEgress || len(replDec.Hits) != 1 || replDec.Hits[0].MatchedKind != opentivec.KindIP {
+		t.Fatalf("replacement credential: allowed=%v busy=%v hits=%+v err=%v",
+			replDec.Allowed, replDec.BusyEgress, replDec.Hits, err)
+	}
+}
+
+func TestBusyEgressDoesNotSpareWhenTwinCheckFails(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	st := &twinCheckStore{Store: memory.New()}
+	eng := newHardeningEngine(t, st, &now, nil)
+
+	established := issuedDeviceCookie(t, opentivec.NewDeviceID(), now)
+	now = now.Add(2 * time.Hour)
+	markBusyEgress(t, st, now)
+	if _, err := st.PutBan(t.Context(), opentivec.Ban{Host: hardeningHost}, []opentivec.Identifier{busyEgressIPRef()}, now); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+
+	// Confirm the established credential is spared when CheckTwin succeeds.
+	okDec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", established))
+	if err != nil || !okDec.Allowed || !okDec.BusyEgress || len(okDec.Hits) != 0 {
+		t.Fatalf("baseline established credential: allowed=%v busy=%v hits=%d err=%v",
+			okDec.Allowed, okDec.BusyEgress, len(okDec.Hits), err)
+	}
+
+	// When CheckTwin fails, the IP ban must still hold rather than being cleared.
+	st.failing = true
+	dec, err := eng.Evaluate(httptest.NewRecorder(), hardeningRequest("", established))
+	if err != nil || dec.Allowed || !dec.BusyEgress || len(dec.Hits) != 1 || dec.Hits[0].MatchedKind != opentivec.KindIP || dec.Trust.Level != opentivec.TrustNone {
+		t.Fatalf("failed twin check on busy egress: allowed=%v busy=%v hits=%+v trust=%+v err=%v",
+			dec.Allowed, dec.BusyEgress, dec.Hits, dec.Trust, err)
+	}
+}
