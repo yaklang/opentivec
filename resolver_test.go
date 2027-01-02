@@ -340,13 +340,11 @@ func TestEngineIdentityDriftChecksAllStrongIdentifiers(t *testing.T) {
 		eng := newEng(&now, &signals)
 		devCookie := issueDeviceCookie(now.Add(-2 * time.Hour))
 
-		// Establish baseline on the device anonymously.
 		dec1, err := eng.Evaluate(httptest.NewRecorder(), newReq("", "", chromeJA4, chromeUA, devCookie))
 		if err != nil || dec1.Entity.DriftDetected {
 			t.Fatalf("baseline request: drift=%t err=%v", dec1.Entity.DriftDetected, err)
 		}
 
-		// Present the same device with a different subject from a mismatched client stack.
 		now = now.Add(time.Minute)
 		dec2, err := eng.Evaluate(httptest.NewRecorder(), newReq("other-user", "", curlJA4, curlUA, devCookie))
 		if err != nil {
@@ -375,14 +373,12 @@ func TestEngineIdentityDriftChecksAllStrongIdentifiers(t *testing.T) {
 		eng := newEng(&now, nil)
 		devCookie := issueDeviceCookie(now.Add(-2 * time.Hour))
 
-		// Authenticated request establishes baselines for both subject and device.
+		// Each strong identifier keeps its own client-stack baseline across authenticated and anonymous requests.
 		dec1, err := eng.Evaluate(httptest.NewRecorder(), newReq("alice", "", chromeJA4, chromeUA, devCookie))
 		if err != nil || dec1.Entity.DriftDetected {
 			t.Fatalf("authenticated request: drift=%t err=%v", dec1.Entity.DriftDetected, err)
 		}
 
-		// Anonymous request carrying the device from a different stack must detect drift
-		// without overwriting the device baseline.
 		now = now.Add(time.Minute)
 		dec2, err := eng.Evaluate(httptest.NewRecorder(), newReq("", "", curlJA4, curlUA, devCookie))
 		if err != nil {
@@ -392,7 +388,6 @@ func TestEngineIdentityDriftChecksAllStrongIdentifiers(t *testing.T) {
 			t.Fatalf("expected drift on mismatched anonymous device request, got entity=%+v trust=%+v", dec2.Entity, dec2.Trust)
 		}
 
-		// Original browser visiting anonymously stays clean.
 		now = now.Add(time.Minute)
 		dec3, err := eng.Evaluate(httptest.NewRecorder(), newReq("", "", chromeJA4, chromeUA, devCookie))
 		if err != nil {

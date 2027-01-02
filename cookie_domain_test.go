@@ -638,7 +638,7 @@ func TestNestedCookieDomainsAcceptParentDomainToken(t *testing.T) {
 	})
 }
 
-func TestSharedDeviceDoesNotBypassIPBanOrActivateBusyEgressBeforeReport(t *testing.T) {
+func TestSharedDeviceLocalAgeRequiresSiteReport(t *testing.T) {
 	const (
 		secret = "secret"
 		siteA  = "a.example.com"
@@ -677,7 +677,7 @@ func TestSharedDeviceDoesNotBypassIPBanOrActivateBusyEgressBeforeReport(t *testi
 		return b
 	}
 
-	t.Run("not spared from busy-egress IP ban before first report on site", func(t *testing.T) {
+	t.Run("unreported shared device keeps zero local age", func(t *testing.T) {
 		for _, requireFP := range []bool{false, true} {
 			t.Run(fmt.Sprintf("require_fp=%t", requireFP), func(t *testing.T) {
 				now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -686,13 +686,11 @@ func TestSharedDeviceDoesNotBypassIPBanOrActivateBusyEgressBeforeReport(t *testi
 
 				browser := issueOnSiteB(t, eng, "shared-1", ip)
 
-				// Age the credential past BusyEgressDeviceAge and ban the IP on siteA after issuance.
 				now = now.Add(2 * time.Hour)
 				ipID := opentivec.Identifier{Kind: opentivec.KindIP, Digest: opentivec.IdentityDigest(secret, opentivec.KindIP, opentivec.ClientNetwork(ip))}
 				if _, err := eng.BanIdentifiers(t.Context(), opentivec.Ban{Host: siteA}, []opentivec.Identifier{ipID}, false, false, time.Hour); err != nil {
 					t.Fatal(err)
 				}
-				// Mark the IP as busy egress on siteA.
 				ownerA := opentivec.Owner(siteA, "")
 				for i := range 5 {
 					if _, err := st.RecordEgressDevice(t.Context(), ownerA, ipID.Digest, fmt.Sprintf("other-dev-%d", i), time.Hour, 5, now); err != nil {
@@ -716,7 +714,7 @@ func TestSharedDeviceDoesNotBypassIPBanOrActivateBusyEgressBeforeReport(t *testi
 		}
 	})
 
-	t.Run("cannot activate busy egress on banned or clean IP before first report on site", func(t *testing.T) {
+	t.Run("unreported shared devices do not count toward busy egress", func(t *testing.T) {
 		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 		eng, _ := newEngine(false, &now)
 		const bannedIP = "198.51.100.20"
@@ -769,13 +767,12 @@ func TestSharedDeviceDoesNotBypassIPBanOrActivateBusyEgressBeforeReport(t *testi
 		}
 	})
 
-	t.Run("spared once device reports fingerprint on site", func(t *testing.T) {
+	t.Run("reported shared device uses local age on busy egress", func(t *testing.T) {
 		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 		eng, st := newEngine(false, &now)
 		const ip = "198.51.100.30"
 
 		browser := issueOnSiteB(t, eng, "shared-known", ip)
-		// Report fingerprint on siteA before the IP ban.
 		now = now.Add(time.Minute)
 		repReq := browser.request(siteA)
 		repReq.RemoteAddr = ip + ":1234"
