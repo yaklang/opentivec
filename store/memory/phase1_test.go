@@ -705,3 +705,154 @@ func TestEgressActivityConcurrentSaturation(t *testing.T) {
 		}
 	}
 }
+
+func TestExternalBanSurvivesNetworkIndexEviction(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	const host, net = "a.com", "203.0.113.0"
+
+	t.Run("anchor and baseline survive 205 neighbors while externally banned", func(t *testing.T) {
+		extActive := false
+		checker := func(_ context.Context, _, _, dev string, _ time.Time) ([]opentivec.ActiveBanRef, error) {
+			if !extActive || dev != "d-ext-evict" {
+				return nil, nil
+			}
+			return []opentivec.ActiveBanRef{{
+				Scope:     "scored:a.com",
+				Entity:    "ext-ent-1",
+				SinceMs:   now.Add(time.Minute).UnixMilli(),
+				ExpiresMs: now.Add(2 * time.Hour).UnixMilli(),
+			}}, nil
+		}
+		s := memory.New(memory.WithExternalBanChecker(checker))
+		f0 := makeFeatures("ext-evict-f0")
+		f1 := makeFeatures("ext-evict-f1")
+		devID := "4444444444444444444444444444444444444444444444444444444444444444"
+
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", "d-ext-evict", devID, "tok", f0, net, nil, true, now); err != nil {
+			t.Fatal(err)
+		}
+		extActive = true
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", "d-ext-evict", devID, "tok", f1, net, nil, true, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Push d-ext-evict out of the regular 200-entry network index.
+		tFill := now.Add(3 * time.Minute)
+		for i := range 205 {
+			d := fmt.Sprintf("neighbor-%03d", i)
+			id := fmt.Sprintf("%064x", i+100)
+			if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", d, id, "tok", makeFeatures(d), net, nil, true, tFill.Add(time.Duration(i)*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		tCheck := now.Add(10 * time.Minute)
+		resAnchor, err := s.RecoverFingerprintViews(ctx, host, "", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, tCheck)
+		if err != nil || resAnchor.Status != opentivec.RecoveryMatched || resAnchor.Match.ID != devID || resAnchor.Match.View != opentivec.RecoverViewAnchor || resAnchor.FlaggedCandidates != 1 {
+			t.Fatalf("anchor recovery after 205 neighbors: res=%+v err=%v", resAnchor, err)
+		}
+		resBase, err := s.RecoverFingerprintViews(ctx, host, "", f1, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, tCheck)
+		if err != nil || resBase.Status != opentivec.RecoveryMatched || resBase.Match.ID != devID || resBase.Match.View != opentivec.RecoverViewBaseline || resBase.FlaggedCandidates != 1 {
+			t.Fatalf("baseline recovery after 205 neighbors: res=%+v err=%v", resBase, err)
+		}
+		matchBanned, err := s.RecoverBannedFingerprint(ctx, host, "", f1, net, nil, nil, tCheck)
+		if err != nil || matchBanned.ID != devID {
+			t.Fatalf("RecoverBannedFingerprint after 205 neighbors: match=%+v err=%v", matchBanned, err)
+		}
+
+		// Once the external ban is lifted, neither anchor nor evicted baseline matches.
+		extActive = false
+		resLiftedAnchor, err := s.RecoverFingerprintViews(ctx, host, "", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, tCheck.Add(time.Minute))
+		if err != nil || resLiftedAnchor.Status != opentivec.RecoveryTruncated {
+			t.Fatalf("lifted external anchor after eviction: res=%+v err=%v, want truncated", resLiftedAnchor, err)
+		}
+		resLiftedBase, err := s.RecoverFingerprintViews(ctx, host, "", f1, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, tCheck.Add(time.Minute))
+		if err != nil || resLiftedBase.Status != opentivec.RecoveryTruncated {
+			t.Fatalf("lifted external baseline after eviction: res=%+v err=%v, want truncated", resLiftedBase, err)
+		}
+	})
+
+	t.Run("existing flagged network entry remains readable under external ban after builtin lift", func(t *testing.T) {
+		extActive := true
+		checker := func(_ context.Context, _, _, dev string, _ time.Time) ([]opentivec.ActiveBanRef, error) {
+			if !extActive || dev != "d-ext-read" {
+				return nil, nil
+			}
+			return []opentivec.ActiveBanRef{{
+				Scope:     "scored:a.com",
+				Entity:    "ext-ent-2",
+				SinceMs:   now.Add(time.Minute).UnixMilli(),
+				ExpiresMs: now.Add(2 * time.Hour).UnixMilli(),
+			}}, nil
+		}
+		s := memory.New(memory.WithExternalBanChecker(checker))
+		f0 := makeFeatures("ext-read-f0")
+		devID := "5555555555555555555555555555555555555555555555555555555555555555"
+
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", "d-ext-read", devID, "tok", f0, net, nil, false, now); err != nil {
+			t.Fatal(err)
+		}
+		// Built-in ban places the device into flaggedNetworks, then is lifted while the external ban stays active.
+		ent, err := s.PutBan(ctx, opentivec.Ban{Host: host}, []opentivec.Identifier{{Kind: opentivec.KindDevice, Digest: "d-ext-read", TTLMs: time.Hour.Milliseconds()}}, now.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.LiftEntity(ctx, opentivec.SiteScope(host), ent, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		tFill := now.Add(3 * time.Minute)
+		for i := range 205 {
+			d := fmt.Sprintf("nbr2-%03d", i)
+			id := fmt.Sprintf("%064x", i+500)
+			if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", d, id, "tok", makeFeatures(d), net, nil, false, tFill.Add(time.Duration(i)*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		res, err := s.RecoverFingerprintViews(ctx, host, "", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(10*time.Minute))
+		if err != nil || res.Status != opentivec.RecoveryMatched || res.Match.ID != devID || res.FlaggedCandidates != 1 {
+			t.Fatalf("external-only flagged recovery after builtin lift: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("external ban report without network indexes prior network into flagged index", func(t *testing.T) {
+		extActive := false
+		checker := func(_ context.Context, _, _, dev string, _ time.Time) ([]opentivec.ActiveBanRef, error) {
+			if !extActive || dev != "d-ext-nonet" {
+				return nil, nil
+			}
+			return []opentivec.ActiveBanRef{{
+				Scope:     "scored:a.com",
+				Entity:    "ext-ent-3",
+				SinceMs:   now.Add(time.Minute).UnixMilli(),
+				ExpiresMs: now.Add(2 * time.Hour).UnixMilli(),
+			}}, nil
+		}
+		s := memory.New(memory.WithExternalBanChecker(checker))
+		f0 := makeFeatures("ext-nonet-f0")
+		f1 := makeFeatures("ext-nonet-f1")
+		devID := "6666666666666666666666666666666666666666666666666666666666666666"
+
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", "d-ext-nonet", devID, "tok", f0, net, nil, true, now); err != nil {
+			t.Fatal(err)
+		}
+		extActive = true
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", "d-ext-nonet", devID, "tok", f1, "", nil, true, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		tFill := now.Add(3 * time.Minute)
+		for i := range 205 {
+			d := fmt.Sprintf("nbr3-%03d", i)
+			id := fmt.Sprintf("%064x", i+900)
+			if _, _, err := s.StoreFingerprintWithAnchor(ctx, host, "", d, id, "tok", makeFeatures(d), net, nil, true, tFill.Add(time.Duration(i)*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		res, err := s.RecoverFingerprintViews(ctx, host, "", f0, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(10*time.Minute))
+		if err != nil || res.Status != opentivec.RecoveryMatched || res.Match.ID != devID || res.Match.View != opentivec.RecoverViewAnchor {
+			t.Fatalf("anchor recovery when post-ban report omitted network: res=%+v err=%v", res, err)
+		}
+	})
+}

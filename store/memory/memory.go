@@ -1093,6 +1093,16 @@ func (s *Store) preserveAnchorLocked(fk, host, tenant, owner, deviceDigest, devi
 	}
 }
 
+func hasActiveExternalBan(external []opentivec.ActiveBanRef, now time.Time) bool {
+	nowMs := now.UnixMilli()
+	for _, ext := range external {
+		if ext.ExpiresMs > nowMs {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) storeFingerprint(ctx context.Context, host, tenant, owner, deviceDigest, deviceID, tokenDigest string, features fingerprint.Features, network string, matcher fingerprint.Matcher, preserveAnchor bool, now time.Time) (int, bool, error) {
 	if deviceDigest == "" || len(features) == 0 {
 		return 0, false, nil
@@ -1102,13 +1112,14 @@ func (s *Store) storeFingerprint(ctx context.Context, host, tenant, owner, devic
 	}
 
 	var external []opentivec.ActiveBanRef
-	if preserveAnchor && s.externalBanChecker != nil {
+	if (preserveAnchor || host != "" || tenant != "") && s.externalBanChecker != nil {
 		var err error
 		external, err = s.externalBanChecker(ctx, host, tenant, deviceDigest, now)
 		if err != nil {
 			return 0, false, err
 		}
 	}
+	externalFlagged := hasActiveExternalBan(external, now)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1137,7 +1148,9 @@ func (s *Store) storeFingerprint(ctx context.Context, host, tenant, owner, devic
 							s.fingerprints[fk] = base
 						}
 					}
-					s.recordNetworkObservationLocked(owner, deviceDigest, network, now)
+					s.recordNetworkObservationLocked(owner, deviceDigest, network, externalFlagged, now)
+				} else if externalFlagged {
+					s.recordFlaggedNetworkLocked(owner, deviceDigest, now)
 				}
 				return churn, true, nil
 			}
@@ -1190,17 +1203,20 @@ func (s *Store) storeFingerprint(ctx context.Context, host, tenant, owner, devic
 	}
 	addToSet(s.deviceOwners, deviceDigest, owner)
 
-	s.recordNetworkObservationLocked(owner, deviceDigest, network, now)
+	s.recordNetworkObservationLocked(owner, deviceDigest, network, externalFlagged, now)
+	if externalFlagged && network == "" {
+		s.recordFlaggedNetworkLocked(owner, deviceDigest, now)
+	}
 
 	return churn, false, nil
 }
 
-func (s *Store) recordNetworkObservationLocked(owner, deviceDigest, network string, now time.Time) {
+func (s *Store) recordNetworkObservationLocked(owner, deviceDigest, network string, externalFlagged bool, now time.Time) {
 	if network == "" {
 		return
 	}
 	s.addNetworkDeviceLocked(s.networks, owner, network, deviceDigest, now, now)
-	if s.deviceFlaggedLocked(owner, deviceDigest, now) {
+	if externalFlagged || s.deviceFlaggedLocked(owner, deviceDigest, now) {
 		s.addNetworkDeviceLocked(s.flaggedNetworks, owner, network, deviceDigest, now, now)
 	}
 }
@@ -1320,7 +1336,7 @@ func recentNetwork(m map[string]*netSet, owner, network string, now time.Time) [
 func (s *Store) RecoverFingerprint(_ context.Context, owner string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, now time.Time) (opentivec.RecoverMatch, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	matches, _, _, _ := s.matchFingerprintsLocked(owner, nil, features, network, accountDevices, matcher, false, now)
+	matches, _, _, _ := s.matchFingerprintsLocked(owner, nil, features, network, accountDevices, matcher, false, false, now)
 	if len(matches) != 1 {
 		return opentivec.RecoverMatch{}, nil
 	}
@@ -1336,9 +1352,9 @@ func (s *Store) RecoverBannedFingerprint(ctx context.Context, host, tenant strin
 	return res.Match, nil
 }
 
-type pendingExternalAnchor struct {
+type pendingExternalMatch struct {
 	match    opentivec.RecoverMatch
-	bindings []anchorBinding
+	bindings []anchorBinding // non-empty for anchor matches; empty for flaggedNetworks-only baseline matches
 }
 
 // RecoverFingerprintViews implements opentivec.FingerprintViewStore.
@@ -1350,10 +1366,11 @@ func (s *Store) RecoverFingerprintViews(ctx context.Context, host, tenant string
 	scopes := banScopes(host, tenant)
 
 	s.mu.RLock()
-	matches, pendingExt, seenAt, truncated := s.matchFingerprintsLocked(owner, scopes, features, network, accountDevices, matcher, opts.IncludeBannedAnchors, now)
+	matches, pendingExt, seenAt, truncated := s.matchFingerprintsLocked(owner, scopes, features, network, accountDevices, matcher, opts.IncludeBannedAnchors, s.externalBanChecker != nil, now)
 	s.mu.RUnlock()
 
 	nowMs := now.UnixMilli()
+	extVerified := make(map[string]bool)
 	if len(pendingExt) > 0 && s.externalBanChecker != nil {
 		for _, pa := range pendingExt {
 			known := func(m opentivec.RecoverMatch) bool { return m.ID == pa.match.ID }
@@ -1365,19 +1382,24 @@ func (s *Store) RecoverFingerprintViews(ctx context.Context, host, tenant string
 				return opentivec.RecoveryResult{}, err
 			}
 			active := false
-			for _, b := range pa.bindings {
-				for _, eb := range extBans {
-					if eb.Scope == b.Scope && eb.Entity == b.Entity && eb.ExpiresMs > nowMs {
-						active = true
+			if len(pa.bindings) == 0 {
+				active = hasActiveExternalBan(extBans, now)
+			} else {
+				for _, b := range pa.bindings {
+					for _, eb := range extBans {
+						if eb.Scope == b.Scope && eb.Entity == b.Entity && eb.ExpiresMs > nowMs {
+							active = true
+							break
+						}
+					}
+					if active {
 						break
 					}
-				}
-				if active {
-					break
 				}
 			}
 			if active {
 				matches = append(matches, pa.match)
+				extVerified[pa.match.Device] = true
 			}
 		}
 	}
@@ -1396,6 +1418,11 @@ func (s *Store) RecoverFingerprintViews(ctx context.Context, host, tenant string
 
 	s.mu.RLock()
 	for _, m := range matches {
+		if extVerified[m.Device] {
+			banned[m.Device] = true
+			flagged[m.Device] = true
+			continue
+		}
 		id := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: m.Device}
 		isBanned := m.View == opentivec.RecoverViewAnchor || slices.ContainsFunc(scopes, func(scope string) bool {
 			ent, _ := s.activeBanLocked(scope, id, now)
@@ -1495,9 +1522,9 @@ func (s *Store) anchorBuiltInActiveLocked(a fpAnchorEntry, scopes []string, devi
 
 // matchFingerprintsLocked returns the devices among accountDevices and the recent ones on network
 // whose baseline (or live active-ban anchor when includeAnchors is true) matches features,
-// any anchor matches awaiting externalBanChecker validation, when each device was last seen on
+// any matches awaiting externalBanChecker validation, when each device was last seen on
 // network, and whether a network index hit maxPerNetwork.
-func (s *Store) matchFingerprintsLocked(owner string, scopes []string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, includeAnchors bool, now time.Time) ([]opentivec.RecoverMatch, []pendingExternalAnchor, map[string]int64, bool) {
+func (s *Store) matchFingerprintsLocked(owner string, scopes []string, features fingerprint.Features, network string, accountDevices []string, matcher fingerprint.Matcher, includeAnchors, allowExternalFlagged bool, now time.Time) ([]opentivec.RecoverMatch, []pendingExternalMatch, map[string]int64, bool) {
 	if len(features) == 0 {
 		return nil, nil, nil, false
 	}
@@ -1506,6 +1533,10 @@ func (s *Store) matchFingerprintsLocked(owner string, scopes []string, features 
 	}
 
 	candidates := append([]string(nil), accountDevices...)
+	trusted := make(map[string]bool, len(accountDevices))
+	for _, dev := range accountDevices {
+		trusted[dev] = true
+	}
 	seenAt := make(map[string]int64)
 	truncated := false
 	if network != "" {
@@ -1517,6 +1548,10 @@ func (s *Store) matchFingerprintsLocked(owner string, scopes []string, features 
 		for _, item := range flaggedRecent {
 			if s.deviceFlaggedLocked(owner, item.device, now) {
 				candidates = append(candidates, item.device)
+				trusted[item.device] = true
+				seenAt[item.device] = item.ts
+			} else if allowExternalFlagged {
+				candidates = append(candidates, item.device)
 				seenAt[item.device] = item.ts
 			}
 		}
@@ -1526,6 +1561,7 @@ func (s *Store) matchFingerprintsLocked(owner string, scopes []string, features 
 		}
 		for _, item := range netRecent {
 			candidates = append(candidates, item.device)
+			trusted[item.device] = true
 			seenAt[item.device] = max(seenAt[item.device], item.ts)
 		}
 	}
@@ -1541,7 +1577,7 @@ func (s *Store) matchFingerprintsLocked(owner string, scopes []string, features 
 	}
 
 	var matches []opentivec.RecoverMatch
-	var pendingExt []pendingExternalAnchor
+	var pendingExt []pendingExternalMatch
 	for _, dev := range unique {
 		fk := fpKey(owner, dev)
 		entry, ok := s.fingerprints[fk]
@@ -1549,13 +1585,18 @@ func (s *Store) matchFingerprintsLocked(owner string, scopes []string, features 
 		if hasBase && entry.deviceID != "" && matcher.Same(entry.features, features) {
 			known := func(m opentivec.RecoverMatch) bool { return m.ID == entry.deviceID }
 			if !slices.ContainsFunc(matches, known) {
-				matches = append(matches, opentivec.RecoverMatch{
+				m := opentivec.RecoverMatch{
 					ID:        entry.deviceID,
 					Device:    dev,
 					Account:   slices.Contains(accountDevices, dev),
 					Candidate: maps.Clone(entry.features),
 					View:      opentivec.RecoverViewBaseline,
-				})
+				}
+				if trusted[dev] {
+					matches = append(matches, m)
+				} else {
+					pendingExt = append(pendingExt, pendingExternalMatch{match: m})
+				}
 			}
 			continue
 		}
@@ -1583,7 +1624,7 @@ func (s *Store) matchFingerprintsLocked(owner string, scopes []string, features 
 		if s.anchorBuiltInActiveLocked(a, scopes, dev, now) {
 			matches = append(matches, m)
 		} else if s.externalBanChecker != nil {
-			pendingExt = append(pendingExt, pendingExternalAnchor{
+			pendingExt = append(pendingExt, pendingExternalMatch{
 				match:    m,
 				bindings: slices.Clone(a.bindings),
 			})
