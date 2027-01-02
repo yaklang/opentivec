@@ -34,6 +34,7 @@ const (
 	maxProbationsPerDevice  = 16
 	minEgressTracked        = 64
 	minEgressBucketsTracked = 1024
+	maxEgressBucketsPerSlot = 2
 	maxChurnEvents          = 64
 	maxAnchorBytes          = 8192
 	maxEgressIntervals      = 64
@@ -148,9 +149,65 @@ type egressSet struct {
 }
 
 type egressBucketSet struct {
-	buckets     map[string]map[int64]int64 // deviceDigest -> bucketID -> latest obsMs
-	lastSweepMs int64
-	expiresAt   time.Time
+	buckets      map[string]map[int64]int64     // deviceDigest -> bucketID -> latest obsMs
+	devSlot      map[string]string              // deviceDigest -> deduplication slot
+	slotDevs     map[string]map[string]struct{} // deduplication slot -> tracked deviceDigests
+	minBucketMs  int64                          // lower bound on minimum live bucket obsMs; 0 if unknown
+	allQualified bool                           // true when last sweep found maxBktKeep live qualified entries
+	lastMinInt   int                            // minIntervals used when allQualified was set
+	expiresAt    time.Time
+}
+
+func (bs *egressBucketSet) removeDevice(dev string) {
+	delete(bs.buckets, dev)
+	if oldSlot, ok := bs.devSlot[dev]; ok {
+		delete(bs.devSlot, dev)
+		if devs := bs.slotDevs[oldSlot]; devs != nil {
+			delete(devs, dev)
+			if len(devs) == 0 {
+				delete(bs.slotDevs, oldSlot)
+			}
+		}
+	}
+}
+
+func (bs *egressBucketSet) setSlot(dev, slot string) {
+	if bs.devSlot == nil {
+		bs.devSlot = make(map[string]string)
+	}
+	if bs.slotDevs == nil {
+		bs.slotDevs = make(map[string]map[string]struct{})
+	}
+	if oldSlot, ok := bs.devSlot[dev]; ok && oldSlot != slot {
+		if devs := bs.slotDevs[oldSlot]; devs != nil {
+			delete(devs, dev)
+			if len(devs) == 0 {
+				delete(bs.slotDevs, oldSlot)
+			}
+		}
+	}
+	bs.devSlot[dev] = slot
+	if bs.slotDevs[slot] == nil {
+		bs.slotDevs[slot] = make(map[string]struct{})
+	}
+	bs.slotDevs[slot][dev] = struct{}{}
+}
+
+func (bs *egressBucketSet) pruneSlot(slot string, cutoffMs int64) int {
+	devs := bs.slotDevs[slot]
+	for dev := range devs {
+		bmap := bs.buckets[dev]
+		for b, ts := range bmap {
+			if ts <= cutoffMs {
+				delete(bmap, b)
+			}
+		}
+		if len(bmap) == 0 {
+			bs.removeDevice(dev)
+			bs.allQualified = false
+		}
+	}
+	return len(bs.slotDevs[slot])
 }
 
 type egressSlotSet struct {
@@ -1996,27 +2053,62 @@ func (s *Store) recordEgressActivity(owner, ipDigest, deviceDigest, slot string,
 		devBuckets, exists := bs.buckets[deviceDigest]
 		tracked = exists
 		if !tracked {
-			if len(bs.buckets) >= maxBktKeep && (bs.lastSweepMs == 0 || nowMs-bs.lastSweepMs >= stepMs) {
-				bs.lastSweepMs = nowMs
-				for dev, bmap := range bs.buckets {
-					hasLive := false
-					for b, ts := range bmap {
-						if ts <= cutoffMs {
-							delete(bmap, b)
-						} else {
-							hasLive = true
+			slotBlocked := dedup && bs.pruneSlot(slot, cutoffMs) >= maxEgressBucketsPerSlot
+			if !slotBlocked {
+				if len(bs.buckets) >= maxBktKeep && !(bs.allQualified && bs.lastMinInt == minIntervals && bs.minBucketMs > 0 && cutoffMs < bs.minBucketMs) {
+					var (
+						minBkt       int64
+						victimDev    string
+						victimCount  int
+						victimLatest int64
+					)
+					for dev, bmap := range bs.buckets {
+						var latest int64
+						for b, ts := range bmap {
+							if ts <= cutoffMs {
+								delete(bmap, b)
+								continue
+							}
+							if minBkt == 0 || ts < minBkt {
+								minBkt = ts
+							}
+							if ts > latest {
+								latest = ts
+							}
+						}
+						if len(bmap) == 0 {
+							bs.removeDevice(dev)
+							continue
+						}
+						if len(bmap) < minIntervals {
+							if victimDev == "" || len(bmap) < victimCount ||
+								(len(bmap) == victimCount && (latest < victimLatest || (latest == victimLatest && dev < victimDev))) {
+								victimDev = dev
+								victimCount = len(bmap)
+								victimLatest = latest
+							}
 						}
 					}
-					if !hasLive {
-						delete(bs.buckets, dev)
+					bs.minBucketMs = minBkt
+					bs.lastMinInt = minIntervals
+					if len(bs.buckets) >= maxBktKeep && victimDev != "" {
+						bs.removeDevice(victimDev)
+						bs.allQualified = false
+					} else {
+						bs.allQualified = victimDev == "" && len(bs.buckets) >= maxBktKeep
 					}
 				}
+				if len(bs.buckets) < maxBktKeep {
+					devBuckets = make(map[int64]int64)
+					bs.buckets[deviceDigest] = devBuckets
+					if dedup {
+						bs.setSlot(deviceDigest, slot)
+					}
+					tracked = true
+				}
 			}
-			if len(bs.buckets) < maxBktKeep {
-				devBuckets = make(map[int64]int64)
-				bs.buckets[deviceDigest] = devBuckets
-				tracked = true
-			}
+		} else if dedup {
+			bs.setSlot(deviceDigest, slot)
 		}
 		if tracked {
 			for b, ts := range devBuckets {
@@ -2047,9 +2139,19 @@ func (s *Store) recordEgressActivity(owner, ipDigest, deviceDigest, slot string,
 			if len(all) >= minIntervals {
 				deviceActive = true
 				qualScore = all[minIntervals-1].ts
+			} else {
+				bs.allQualified = false
+			}
+			if len(all) > 0 {
+				oldestTs := all[len(all)-1].ts
+				if bs.minBucketMs == 0 || oldestTs < bs.minBucketMs {
+					bs.minBucketMs = oldestTs
+				}
+			}
+			if exp := now.Add(window); exp.After(bs.expiresAt) {
+				bs.expiresAt = exp
 			}
 		}
-		bs.expiresAt = now.Add(window)
 	}
 
 	act := s.egressAct[k]

@@ -469,3 +469,239 @@ func TestAnchorRenewalTakeoverDualScopeLegacyAndExternal(t *testing.T) {
 		}
 	})
 }
+
+func TestEgressActivityEvictsUnqualifiedWhenFull(t *testing.T) {
+	ctx := context.Background()
+	s := memory.New()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	window := 24 * time.Hour
+	step := 30 * time.Minute
+
+	// Fill the bucket table with 1024 single-interval transient devices.
+	for i := range 1024 {
+		st, err := s.RecordEgressActivity(ctx, "a.com", "ip-full", fmt.Sprintf("transient-%04d", i), window, 5, 2, step, now.Add(time.Duration(i)*time.Millisecond))
+		if err != nil || st.ActiveDevices != 0 || st.Busy {
+			t.Fatalf("transient %d: st=%+v err=%v", i, st, err)
+		}
+	}
+
+	// Five recurring devices arriving in bucket 0 should evict oldest unqualified entries and
+	// qualify when they return in bucket 1.
+	t1 := now.Add(5 * time.Minute)
+	for i := range 5 {
+		st, err := s.RecordEgressActivity(ctx, "a.com", "ip-full", fmt.Sprintf("recurring-%d", i), window, 5, 2, step, t1.Add(time.Duration(i)*time.Second))
+		if err != nil || st.DeviceActive || st.Busy {
+			t.Fatalf("recurring bucket 0 dev %d: st=%+v err=%v", i, st, err)
+		}
+	}
+
+	t2 := now.Add(35 * time.Minute)
+	for i := range 5 {
+		st, err := s.RecordEgressActivity(ctx, "a.com", "ip-full", fmt.Sprintf("recurring-%d", i), window, 5, 2, step, t2.Add(time.Duration(i)*time.Second))
+		if err != nil {
+			t.Fatalf("recurring bucket 1 dev %d: %v", i, err)
+		}
+		if !st.DeviceActive || st.ActiveDevices != i+1 || st.Busy != (i == 4) {
+			t.Fatalf("recurring bucket 1 dev %d: got %+v, want active=%d deviceActive=true busy=%t", i, st, i+1, i == 4)
+		}
+	}
+
+	// Additional single-interval transient devices must not evict already-qualified entries.
+	t3 := t2.Add(time.Minute)
+	for i := range 1024 {
+		if _, err := s.RecordEgressActivity(ctx, "a.com", "ip-full", fmt.Sprintf("late-transient-%04d", i), window, 5, 2, step, t3.Add(time.Duration(i)*time.Millisecond)); err != nil {
+			t.Fatalf("late transient %d: %v", i, err)
+		}
+	}
+	st, err := s.RecordEgressActivity(ctx, "a.com", "ip-full", "recurring-0", window, 5, 2, step, t3.Add(35*time.Minute))
+	if err != nil || !st.DeviceActive || !st.Busy {
+		t.Fatalf("qualified device lost after transient traffic: st=%+v err=%v", st, err)
+	}
+}
+
+func TestEgressDedupActivityBoundsPerSlotBuckets(t *testing.T) {
+	ctx := context.Background()
+	s := memory.New()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	window := 24 * time.Hour
+	step := 30 * time.Minute
+
+	// Two devices sharing one slot across two intervals still deduplicate to one active slot.
+	for _, dev := range []string{"dup-a", "dup-b"} {
+		st, err := s.RecordEgressDedupActivity(ctx, "a.com", "ip-pair", dev, "fp:pair", window, 2, 2, step, now)
+		if err != nil || st.DeviceActive || st.ActiveDevices != 0 || st.Busy {
+			t.Fatalf("pair bucket 0 %s: st=%+v err=%v", dev, st, err)
+		}
+	}
+	tPair := now.Add(step + time.Minute)
+	for _, dev := range []string{"dup-a", "dup-b"} {
+		st, err := s.RecordEgressDedupActivity(ctx, "a.com", "ip-pair", dev, "fp:pair", window, 2, 2, step, tPair)
+		if err != nil || !st.DeviceActive || st.ActiveDevices != 1 || st.Busy {
+			t.Fatalf("pair bucket 1 %s: st=%+v err=%v", dev, st, err)
+		}
+	}
+
+	// Many devices sharing one slot must not saturate the bucket table for distinct slots.
+	for i := range 1024 {
+		st, err := s.RecordEgressDedupActivity(ctx, "a.com", "ip-dedup", fmt.Sprintf("same-slot-%04d", i), "fp:shared", window, 5, 2, step, now.Add(time.Duration(i)*time.Millisecond))
+		if err != nil || st.ActiveDevices != 0 || st.Busy {
+			t.Fatalf("shared-slot %d: st=%+v err=%v", i, st, err)
+		}
+	}
+
+	t1 := now.Add(5 * time.Minute)
+	for i := range 5 {
+		st, err := s.RecordEgressDedupActivity(ctx, "a.com", "ip-dedup", fmt.Sprintf("distinct-%d", i), fmt.Sprintf("fp:distinct-%d", i), window, 5, 2, step, t1.Add(time.Duration(i)*time.Second))
+		if err != nil || st.DeviceActive || st.Busy {
+			t.Fatalf("distinct bucket 0 dev %d: st=%+v err=%v", i, st, err)
+		}
+	}
+
+	t2 := now.Add(35 * time.Minute)
+	for i := range 5 {
+		st, err := s.RecordEgressDedupActivity(ctx, "a.com", "ip-dedup", fmt.Sprintf("distinct-%d", i), fmt.Sprintf("fp:distinct-%d", i), window, 5, 2, step, t2.Add(time.Duration(i)*time.Second))
+		if err != nil {
+			t.Fatalf("distinct bucket 1 dev %d: %v", i, err)
+		}
+		if !st.DeviceActive || st.ActiveDevices != i+1 || st.Busy != (i == 4) {
+			t.Fatalf("distinct bucket 1 dev %d: got %+v, want active=%d deviceActive=true busy=%t", i, st, i+1, i == 4)
+		}
+	}
+}
+
+func TestEgressActivityExpiryDoesNotStayLockedAfterSweep(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	window := 24 * time.Hour
+
+	for _, tc := range []struct {
+		name string
+		step time.Duration
+	}{
+		{"explicit_30m", 30 * time.Minute},
+		{"default_fallback_step", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := memory.New()
+			effStep := tc.step
+			if effStep <= 0 {
+				effStep = window / 3 // 8h fallback for minIntervals=2
+			}
+			// Fill 1024 qualified devices across buckets 0 and 1 so all entries are active.
+			for i := range 1024 {
+				dev := fmt.Sprintf("qual-%04d", i)
+				if _, err := s.RecordEgressActivity(ctx, "a.com", "ip-exp", dev, window, 5, 2, tc.step, now.Add(time.Duration(i)*time.Millisecond)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tSecond := now.Add(effStep + time.Minute)
+			for i := range 1024 {
+				dev := fmt.Sprintf("qual-%04d", i)
+				if _, err := s.RecordEgressActivity(ctx, "a.com", "ip-exp", dev, window, 5, 2, tc.step, tSecond.Add(time.Duration(i)*time.Millisecond)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Probe just before bucket 0 expires: all 1024 are still live and qualified,
+			// so this probe is untracked and must not extend table expiry or block post-expiry admission.
+			tBeforeExp := now.Add(window - time.Minute)
+			if _, err := s.RecordEgressActivity(ctx, "a.com", "ip-exp", "probe-before-exp", window, 5, 2, tc.step, tBeforeExp); err != nil {
+				t.Fatal(err)
+			}
+
+			// Immediately after bucket 0 expires (only 2 minutes after the pre-expiry probe,
+			// well inside effStep), the older bucket has aged out so all 1024 drop to 1 live bucket.
+			// New recurring devices must be admitted immediately without waiting for effStep.
+			tAfterB0 := now.Add(window + time.Minute)
+			for i := range 5 {
+				st, err := s.RecordEgressActivity(ctx, "a.com", "ip-exp", fmt.Sprintf("fresh-%d", i), window, 5, 2, tc.step, tAfterB0.Add(time.Duration(i)*time.Second))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if st.DeviceActive {
+					t.Fatalf("fresh-%d bucket 0 unexpectedly active: %+v", i, st)
+				}
+			}
+			tAfterB0Next := tAfterB0.Add(effStep + time.Minute)
+			for i := range 5 {
+				st, err := s.RecordEgressActivity(ctx, "a.com", "ip-exp", fmt.Sprintf("fresh-%d", i), window, 5, 2, tc.step, tAfterB0Next.Add(time.Duration(i)*time.Second))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !st.DeviceActive {
+					t.Fatalf("fresh-%d bucket 1 not admitted after expiry: %+v", i, st)
+				}
+			}
+
+			// Separately verify rejected probes do not extend bucket-set expiry across a full window.
+			s2 := memory.New()
+			for i := range 1024 {
+				dev := fmt.Sprintf("q2-%04d", i)
+				if _, err := s2.RecordEgressActivity(ctx, "a.com", "ip-exp2", dev, window, 5, 2, tc.step, now.Add(time.Duration(i)*time.Millisecond)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := range 1024 {
+				dev := fmt.Sprintf("q2-%04d", i)
+				if _, err := s2.RecordEgressActivity(ctx, "a.com", "ip-exp2", dev, window, 5, 2, tc.step, tSecond.Add(time.Duration(i)*time.Millisecond)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for m := 1; m <= 3; m++ {
+				probeAt := now.Add(window - time.Duration(4-m)*time.Minute)
+				if _, err := s2.RecordEgressActivity(ctx, "a.com", "ip-exp2", fmt.Sprintf("rejected-%d", m), window, 5, 2, tc.step, probeAt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tFullExp := tSecond.Add(window + time.Minute)
+			st, err := s2.RecordEgressActivity(ctx, "a.com", "ip-exp2", "post-exp", window, 5, 2, tc.step, tFullExp)
+			if err != nil || st.DeviceActive {
+				t.Fatalf("post-exp bucket 0: st=%+v err=%v", st, err)
+			}
+			st, err = s2.RecordEgressActivity(ctx, "a.com", "ip-exp2", "post-exp", window, 5, 2, tc.step, tFullExp.Add(effStep+time.Minute))
+			if err != nil || !st.DeviceActive || st.ActiveDevices != 1 {
+				t.Fatalf("post-exp bucket 1: st=%+v err=%v", st, err)
+			}
+		})
+	}
+}
+
+func TestEgressActivityConcurrentSaturation(t *testing.T) {
+	ctx := context.Background()
+	s := memory.New()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	window := 24 * time.Hour
+	step := 30 * time.Minute
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 150 {
+				dev := fmt.Sprintf("w%d-tr-%03d", worker, i)
+				if _, err := s.RecordEgressActivity(ctx, "a.com", "ip-conc", dev, window, 5, 2, step, now.Add(time.Duration(worker*150+i)*time.Millisecond)); err != nil {
+					t.Errorf("worker %d iter %d: %v", worker, i, err)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	t1 := now.Add(5 * time.Minute)
+	for i := range 5 {
+		if _, err := s.RecordEgressActivity(ctx, "a.com", "ip-conc", fmt.Sprintf("steady-%d", i), window, 5, 2, step, t1.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t2 := now.Add(35 * time.Minute)
+	for i := range 5 {
+		st, err := s.RecordEgressActivity(ctx, "a.com", "ip-conc", fmt.Sprintf("steady-%d", i), window, 5, 2, step, t2.Add(time.Duration(i)*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.DeviceActive || st.ActiveDevices != i+1 || st.Busy != (i == 4) {
+			t.Fatalf("steady-%d bucket 1: got %+v, want active=%d deviceActive=true busy=%t", i, st, i+1, i == 4)
+		}
+	}
+}
