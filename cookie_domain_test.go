@@ -637,3 +637,171 @@ func TestNestedCookieDomainsAcceptParentDomainToken(t *testing.T) {
 		}
 	})
 }
+
+func TestSharedDeviceLocalAgeRequiresSiteReport(t *testing.T) {
+	const (
+		secret = "secret"
+		siteA  = "a.example.com"
+		siteB  = "b.example.com"
+	)
+
+	newEngine := func(requireFP bool, now *time.Time) (*opentivec.Engine, *memory.Store) {
+		t.Helper()
+		st := memory.New()
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:                       secret,
+			Store:                        st,
+			CookieDomains:                []string{"example.com"},
+			BusyEgressDeviceAge:          time.Hour,
+			BusyEgressThreshold:          5,
+			BusyEgressWindow:             time.Hour,
+			BusyEgressRequireFingerprint: requireFP,
+			Now:                          func() time.Time { return *now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return eng, st
+	}
+
+	issueOnSiteB := func(t *testing.T, eng *opentivec.Engine, label string, ip string) deviceBrowser {
+		t.Helper()
+		var b deviceBrowser
+		req := b.request(siteB)
+		req.RemoteAddr = ip + ":1234"
+		rec := httptest.NewRecorder()
+		if _, _, _, _, err := eng.ProcessFingerReport(rec, req, "", reportFeatures(t, eng, req, label, nil)); err != nil {
+			t.Fatal(err)
+		}
+		b.store(siteB, rec.Result().Cookies())
+		return b
+	}
+
+	t.Run("unreported shared device keeps zero local age", func(t *testing.T) {
+		for _, requireFP := range []bool{false, true} {
+			t.Run(fmt.Sprintf("require_fp=%t", requireFP), func(t *testing.T) {
+				now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+				eng, st := newEngine(requireFP, &now)
+				const ip = "198.51.100.10"
+
+				browser := issueOnSiteB(t, eng, "shared-1", ip)
+
+				now = now.Add(2 * time.Hour)
+				ipID := opentivec.Identifier{Kind: opentivec.KindIP, Digest: opentivec.IdentityDigest(secret, opentivec.KindIP, opentivec.ClientNetwork(ip))}
+				if _, err := eng.BanIdentifiers(t.Context(), opentivec.Ban{Host: siteA}, []opentivec.Identifier{ipID}, false, false, time.Hour); err != nil {
+					t.Fatal(err)
+				}
+				ownerA := opentivec.Owner(siteA, "")
+				for i := range 5 {
+					if _, err := st.RecordEgressDevice(t.Context(), ownerA, ipID.Digest, fmt.Sprintf("other-dev-%d", i), time.Hour, 5, now); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				req := browser.request(siteA)
+				req.RemoteAddr = ip + ":4321"
+				dec, err := eng.Evaluate(httptest.NewRecorder(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !dec.DeviceIssued.IsZero() {
+					t.Fatalf("expected zero DeviceIssued before site report, got %v", dec.DeviceIssued)
+				}
+				if dec.Allowed || len(dec.Hits) == 0 {
+					t.Fatalf("expected IP ban to apply before first site report, got allowed=%t hits=%+v", dec.Allowed, dec.Hits)
+				}
+			})
+		}
+	})
+
+	t.Run("unreported shared devices do not count toward busy egress", func(t *testing.T) {
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		eng, _ := newEngine(false, &now)
+		const bannedIP = "198.51.100.20"
+		const cleanIP = "198.51.100.21"
+
+		var browsers [5]deviceBrowser
+		for i := range browsers {
+			browsers[i] = issueOnSiteB(t, eng, fmt.Sprintf("shared-egress-%d", i), bannedIP)
+		}
+
+		now = now.Add(2 * time.Hour)
+		bannedIPID := opentivec.Identifier{Kind: opentivec.KindIP, Digest: opentivec.IdentityDigest(secret, opentivec.KindIP, opentivec.ClientNetwork(bannedIP))}
+		if _, err := eng.BanIdentifiers(t.Context(), opentivec.Ban{Host: siteA}, []opentivec.Identifier{bannedIPID}, false, false, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+
+		for i := range browsers {
+			now = now.Add(time.Second)
+			req := browsers[i].request(siteA)
+			req.RemoteAddr = bannedIP + ":4321"
+			dec, err := eng.Evaluate(httptest.NewRecorder(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec.BusyEgress || dec.Allowed {
+				t.Fatalf("banned IP request %d: got busyEgress=%t allowed=%t, want false/false", i, dec.BusyEgress, dec.Allowed)
+			}
+		}
+
+		for i := range browsers {
+			now = now.Add(time.Second)
+			req := browsers[i].request(siteA)
+			req.RemoteAddr = cleanIP + ":4321"
+			dec, err := eng.Evaluate(httptest.NewRecorder(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec.BusyEgress {
+				t.Fatalf("clean IP request %d: unexpected busyEgress=true", i)
+			}
+		}
+		checkReq := browsers[0].request(siteA)
+		checkReq.RemoteAddr = cleanIP + ":4321"
+		dec, err := eng.Evaluate(httptest.NewRecorder(), checkReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec.BusyEgress {
+			t.Fatal("clean IP became busy egress from shared credentials without site fingerprints")
+		}
+	})
+
+	t.Run("reported shared device uses local age on busy egress", func(t *testing.T) {
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		eng, st := newEngine(false, &now)
+		const ip = "198.51.100.30"
+
+		browser := issueOnSiteB(t, eng, "shared-known", ip)
+		now = now.Add(time.Minute)
+		repReq := browser.request(siteA)
+		repReq.RemoteAddr = ip + ":1234"
+		repRec := httptest.NewRecorder()
+		if _, _, src, _, err := eng.ProcessFingerReport(repRec, repReq, "", reportFeatures(t, eng, repReq, "shared-known", nil)); err != nil || src != opentivec.SourceCookie {
+			t.Fatalf("siteA report: src=%q err=%v", src, err)
+		}
+		browser.store(siteA, repRec.Result().Cookies())
+
+		now = now.Add(2 * time.Hour)
+		ipID := opentivec.Identifier{Kind: opentivec.KindIP, Digest: opentivec.IdentityDigest(secret, opentivec.KindIP, opentivec.ClientNetwork(ip))}
+		if _, err := eng.BanIdentifiers(t.Context(), opentivec.Ban{Host: siteA}, []opentivec.Identifier{ipID}, false, false, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		ownerA := opentivec.Owner(siteA, "")
+		for i := range 5 {
+			if _, err := st.RecordEgressDevice(t.Context(), ownerA, ipID.Digest, fmt.Sprintf("other-dev-%d", i), time.Hour, 5, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		req := browser.request(siteA)
+		req.RemoteAddr = ip + ":4321"
+		dec, err := eng.Evaluate(httptest.NewRecorder(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !dec.Allowed || dec.DeviceIssued.IsZero() {
+			t.Fatalf("expected known shared device to be spared on busy egress, got allowed=%t issued=%v", dec.Allowed, dec.DeviceIssued)
+		}
+	})
+}

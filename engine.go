@@ -608,6 +608,7 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 	dec.FeatureMissingRate = e.featureMissingRate(risk)
 	if len(risk.Features) == 0 && e.isSharedCredential(r, token, now) {
 		// The age was earned on another subdomain, and recovery has not run on this site yet.
+		issued = time.Time{}
 		dec.DeviceIssued = time.Time{}
 	}
 	for _, sig := range e.rememberedSignals(risk) {
@@ -1522,26 +1523,47 @@ func (e *Engine) resolveRequestEntity(ctx context.Context, r *http.Request, owne
 	}
 	profile := ExtractClientProfile(r, ja4, h2fp)
 
-	strongID := ""
+	// The first strong identifier anchors the entity and the device is checked next to it. Other
+	// identifiers, such as an API key or a JA4, can belong to many clients with different stacks,
+	// so they have a baseline only when they are the anchor.
+	var strongIDs []string
 	for _, id := range ids {
-		if id.Kind != KindIP && id.Kind != KindSession {
-			strongID = id.Kind + ":" + id.Digest
-			break
+		if id.Kind == KindIP || id.Kind == KindSession {
+			continue
+		}
+		if len(strongIDs) == 0 || id.Kind == KindDevice {
+			strongIDs = append(strongIDs, id.Kind+":"+id.Digest)
 		}
 	}
 
 	var res ResolvedEntity
-	err := errors.ErrUnsupported
-	if shared, ok := e.store.(IdentityBaselineStore); ok && strongID != "" {
-		res, err = e.resolver.resolveStrongShared(ctx, shared, owner, strongID, profile, now)
-	}
-	// Without a shared baseline, drift is judged by what this engine has seen.
-	if err != nil {
-		res = e.resolver.Resolve(owner, ip, sharedIP, strongID, profile, now)
+	if len(strongIDs) == 0 {
+		res = e.resolver.Resolve(owner, ip, sharedIP, "", profile, now)
+	} else {
+		shared, hasShared := e.store.(IdentityBaselineStore)
+		for i, strongID := range strongIDs {
+			var cur ResolvedEntity
+			err := errors.ErrUnsupported
+			if hasShared {
+				cur, err = e.resolver.resolveStrongShared(ctx, shared, owner, strongID, profile, now)
+			}
+			// Without a shared baseline, drift is judged by what this engine has seen.
+			if err != nil {
+				cur = e.resolver.Resolve(owner, ip, sharedIP, strongID, profile, now)
+			}
+			if i == 0 {
+				res = cur
+			} else if cur.DriftDetected && !res.DriftDetected {
+				res.DriftDetected = true
+				res.DriftReason = cur.DriftReason
+			}
+		}
 	}
 	dec.Entity = res
 	if res.DriftDetected {
-		dec.Signals = append(dec.Signals, SignalIdentityDrift)
+		if !slices.Contains(dec.Signals, SignalIdentityDrift) {
+			dec.Signals = append(dec.Signals, SignalIdentityDrift)
+		}
 		if e.signalHandler != nil {
 			e.signalHandler(ctx, r, Signal{
 				Name:       SignalIdentityDrift,

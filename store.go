@@ -37,8 +37,9 @@ type Store interface {
 	// its other entity and keeps the longer remaining time.
 	InheritBan(ctx context.Context, host, tenant string, from, to Identifier, now time.Time) error
 
-	// LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
-	// and writes a short-lived release mark for its identifiers in the scope of the ban.
+	// LiftEntity removes a ban entity in scope, its identifier pointers, co-occurrence edges,
+	// repeat history, and writes a short-lived release mark for its identifiers in the scope of
+	// the ban. It returns an error without modifying state when the entity belongs to a different scope.
 	LiftEntity(ctx context.Context, scope, entityID string, now time.Time) error
 
 	// ListBans returns all active ban entities in scope.
