@@ -856,3 +856,98 @@ func TestExternalBanSurvivesNetworkIndexEviction(t *testing.T) {
 		}
 	})
 }
+
+func TestAnchorIsolationAcrossTenantsAndEmptyTombstones(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	const net = "203.0.113.0"
+
+	for _, tc := range []struct {
+		name        string
+		alphaTenant string
+		liftAlpha   bool
+	}{
+		{"other_tenant_site_ban_kept", "alpha", false},
+		{"other_tenant_site_ban_lifted", "alpha", true},
+		{"unrelated_anonymous_site_ban", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := memory.New()
+			devDigest := "d-xtenant"
+			devID := "7777777777777777777777777777777777777777777777777777777777777777"
+			devRef := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: devDigest, TTLMs: (2 * time.Hour).Milliseconds()}
+			fReal := makeFeatures("beta-real")
+			fAlt := makeFeatures("beta-alt")
+
+			entAlpha, err := s.PutBan(ctx, opentivec.Ban{Host: "alpha.example.com", Tenant: tc.alphaTenant}, []opentivec.Identifier{devRef}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// First report on beta.example.com under tenant beta establishes a clean pre-ban baseline.
+			if _, _, err := s.StoreFingerprintWithAnchor(ctx, "beta.example.com", "beta", devDigest, devID, "tok", fReal, net, nil, true, now.Add(time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			// Beta later bans the device.
+			if _, err := s.PutBan(ctx, opentivec.Ban{Host: "beta.example.com", Tenant: "beta"}, []opentivec.Identifier{devRef}, now.Add(2*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.liftAlpha {
+				if err := s.LiftEntity(ctx, opentivec.SiteScope("alpha.example.com"), entAlpha, now.Add(2*time.Minute+30*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Post-ban drift on beta must preserve fReal as beta's pre-ban anchor.
+			if _, _, err := s.StoreFingerprintWithAnchor(ctx, "beta.example.com", "beta", devDigest, devID, "tok", fAlt, net, nil, true, now.Add(3*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+
+			resBeta, err := s.RecoverFingerprintViews(ctx, "beta.example.com", "beta", fReal, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(4*time.Minute))
+			if err != nil || resBeta.Status != opentivec.RecoveryMatched || resBeta.Match.ID != devID || resBeta.Match.View != opentivec.RecoverViewAnchor {
+				t.Fatalf("beta anchor recovery: res=%+v err=%v", resBeta, err)
+			}
+			resAlpha, err := s.RecoverFingerprintViews(ctx, "alpha.example.com", tc.alphaTenant, fReal, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(4*time.Minute))
+			if err != nil || resAlpha.Status != opentivec.RecoveryNone {
+				t.Fatalf("alpha must not recover beta anchor: res=%+v err=%v", resAlpha, err)
+			}
+		})
+	}
+
+	t.Run("same-tenant earlier empty tombstone does not block later site ban anchor", func(t *testing.T) {
+		s := memory.New()
+		devDigest := "d-tombstone"
+		devID := "8888888888888888888888888888888888888888888888888888888888888888"
+		devRef := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: devDigest, TTLMs: (2 * time.Hour).Milliseconds()}
+		fReal := makeFeatures("same-t1-real")
+		fAlt1 := makeFeatures("same-t1-alt1")
+		fAlt2 := makeFeatures("same-t1-alt2")
+
+		// Site A bans before any report under tenant t1.
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: "a.example.com", Tenant: "t1"}, []opentivec.Identifier{devRef}, now); err != nil {
+			t.Fatal(err)
+		}
+		// Device reports fReal on sister site B under t1 (post-ban for A, pre-ban for B).
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, "b.example.com", "t1", devDigest, devID, "tok", fReal, net, nil, true, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		// Site B later bans the device at T+2m (strictly after fReal at T+1m).
+		if _, err := s.PutBan(ctx, opentivec.Ban{Host: "b.example.com", Tenant: "t1"}, []opentivec.Identifier{devRef}, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		// Two post-ban drifts on B while A's earlier ban is still active.
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, "b.example.com", "t1", devDigest, devID, "tok", fAlt1, net, nil, true, now.Add(3*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.StoreFingerprintWithAnchor(ctx, "b.example.com", "t1", devDigest, devID, "tok", fAlt2, net, nil, true, now.Add(4*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+
+		resB, err := s.RecoverFingerprintViews(ctx, "b.example.com", "t1", fReal, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(5*time.Minute))
+		if err != nil || resB.Status != opentivec.RecoveryMatched || resB.Match.ID != devID || resB.Match.View != opentivec.RecoverViewAnchor {
+			t.Fatalf("site B anchor recovery: res=%+v err=%v", resB, err)
+		}
+		resA, err := s.RecoverFingerprintViews(ctx, "a.example.com", "t1", fReal, net, nil, nil, opentivec.RecoveryOptions{IncludeBannedAnchors: true}, now.Add(5*time.Minute))
+		if err != nil || resA.Status != opentivec.RecoveryNone {
+			t.Fatalf("site A (banned before fReal) must not recover fReal as anchor: res=%+v err=%v", resA, err)
+		}
+	})
+}
