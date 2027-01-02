@@ -6040,3 +6040,111 @@ func TestRecordEgressDedupActivity(t *testing.T) {
 		})
 	}
 }
+
+func TestLiftEntityRejectsMismatchedScope(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1_800_000_000, 0)
+
+	for _, tags := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cluster_tags=%t", tags), func(t *testing.T) {
+			for _, tc := range []struct {
+				name        string
+				ban         opentivec.Ban
+				wrongScopes []string
+			}{
+				{
+					name:        "tenant scope",
+					ban:         opentivec.Ban{Host: "app.example.com", Tenant: "tenant-a", TenantScope: true},
+					wrongScopes: []string{opentivec.TenantScope("tenant-b"), opentivec.Owner("app.example.com", ""), ""},
+				},
+				{
+					name:        "site scope",
+					ban:         opentivec.Ban{Host: "a.example.com"},
+					wrongScopes: []string{opentivec.Owner("b.example.com", ""), opentivec.TenantScope("tenant-a"), ""},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					s, mr := newTestStore(t, redis.WithClusterHashTags(tags))
+					dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev-1", TTLMs: time.Hour.Milliseconds()}
+					sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "sub-1", TTLMs: time.Hour.Milliseconds()}
+					owner := opentivec.Owner(tc.ban.Host, tc.ban.Tenant)
+					if err := s.Link(ctx, owner, dev, sub, time.Hour, true, now); err != nil {
+						t.Fatal(err)
+					}
+					ent, err := s.PutBan(ctx, tc.ban, []opentivec.Identifier{dev, sub}, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					for _, wrong := range tc.wrongScopes {
+						if err := s.LiftEntity(ctx, wrong, ent, now.Add(time.Minute)); err == nil {
+							t.Fatalf("LiftEntity(%q, %q) = nil, want error", wrong, ent)
+						}
+					}
+
+					hits, releasedMs, err := s.LookupBans(ctx, tc.ban.Host, tc.ban.Tenant, []opentivec.Identifier{dev}, now.Add(time.Minute))
+					if err != nil || len(hits) != 1 || hits[0].Entity != ent || releasedMs != 0 {
+						t.Fatalf("LookupBans after rejected lifts: hits=%+v releasedMs=%d err=%v", hits, releasedMs, err)
+					}
+					if flagged, err := s.Flagged(ctx, tc.ban.Host, tc.ban.Tenant, dev, now.Add(time.Minute)); err != nil || !flagged {
+						t.Fatalf("Flagged after rejected lifts: flagged=%t err=%v", flagged, err)
+					}
+					if linked, err := s.Linked(ctx, owner, []opentivec.Identifier{dev}, nil, now.Add(time.Minute)); err != nil || len(linked) != 1 {
+						t.Fatalf("Linked after rejected lifts: linked=%+v err=%v", linked, err)
+					}
+					if !mr.Exists(s.EntityKey(ent)) {
+						t.Fatal("entity key deleted on wrong-scope lift")
+					}
+
+					// Own scope succeeds.
+					if err := s.LiftEntity(ctx, tc.ban.Scope(), ent, now.Add(2*time.Minute)); err != nil {
+						t.Fatalf("own-scope LiftEntity: %v", err)
+					}
+					hits, releasedMs, err = s.LookupBans(ctx, tc.ban.Host, tc.ban.Tenant, []opentivec.Identifier{dev}, now.Add(2*time.Minute))
+					if err != nil || len(hits) != 0 || releasedMs == 0 {
+						t.Fatalf("LookupBans after own-scope lift: hits=%+v releasedMs=%d err=%v", hits, releasedMs, err)
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("cluster lift retry rejects mismatched scope", func(t *testing.T) {
+		opt := redis.WithClusterHashTags(true)
+		s, mr := newTestStore(t, opt)
+		ban := opentivec.Ban{Host: "app.example.com", Tenant: "tenant-a", TenantScope: true}
+		dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev-retry", TTLMs: time.Hour.Milliseconds()}
+		ent, err := s.PutBan(ctx, ban, []opentivec.Identifier{dev}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate an interrupted cluster lift that committed the lift journal (liftKey)
+		// before finishing cross-slot history/release cleanup.
+		client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = client.Close() })
+		client.AddHook(&failOnce{match: func(name, key string) bool {
+			return name == "del" && strings.Contains(key, "ban:n:")
+		}})
+		failing := redis.New(client, opt)
+		if err := failing.LiftEntity(ctx, ban.Scope(), ent, now); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("first lift: err=%v, want %v", err, context.DeadlineExceeded)
+		}
+
+		// A different scope must not finish or delete the lift journal.
+		if err := s.LiftEntity(ctx, opentivec.TenantScope("tenant-b"), ent, now); err == nil {
+			t.Fatal("expected error on wrong-scope retry of interrupted cluster lift")
+		}
+		if mr.Exists(s.ReleaseKey(ban.Scope(), dev)) {
+			t.Fatal("wrong-scope retry wrote release mark for target scope")
+		}
+
+		// The owning scope can still complete the retry cleanly.
+		if err := s.LiftEntity(ctx, ban.Scope(), ent, now); err != nil {
+			t.Fatalf("own-scope retry: %v", err)
+		}
+		if !mr.Exists(s.ReleaseKey(ban.Scope(), dev)) {
+			t.Fatal("own-scope retry did not write release mark")
+		}
+	})
+}

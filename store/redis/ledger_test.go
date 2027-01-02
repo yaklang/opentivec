@@ -1070,6 +1070,29 @@ func TestLiftEntityKeepsOtherTenantIsolatedBan(t *testing.T) {
 	}
 }
 
+func TestLiftEntityRejectsMismatchedScopeForIsolatedBan(t *testing.T) {
+	s, _ := newTestStore(t)
+	ctx, now := t.Context(), time.Now()
+	const host = "a.example.com"
+	dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "d1"}
+	hit, err := s.PutIsolatedBan(ctx, redis.IsolatedBanRequest{Host: host, ID: dev, Revision: "0:0", Now: now})
+	if err != nil || hit.Entity == "" {
+		t.Fatalf("PutIsolatedBan = %+v, err=%v", hit, err)
+	}
+	for _, wrong := range []string{"b.example.com", opentivec.TenantScope("other"), ""} {
+		if err := s.LiftEntity(ctx, wrong, hit.Entity, now); err == nil {
+			t.Fatalf("LiftEntity(%q, %q) = nil, want error", wrong, hit.Entity)
+		}
+	}
+	still, err := s.IsIsolatedBanned(ctx, redis.IsolatedBanQuery{Host: host, ID: dev, Now: now})
+	if err != nil || still.Entity != hit.Entity {
+		t.Fatalf("IsIsolatedBanned after wrong-scope lifts = %+v, err=%v, want %s", still, err, hit.Entity)
+	}
+	if err := s.LiftEntity(ctx, opentivec.Owner(host, ""), hit.Entity, now); err != nil {
+		t.Fatalf("own-scope LiftEntity: %v", err)
+	}
+}
+
 func TestIsolatedBanProfileExpires(t *testing.T) {
 	const profileTTL = 5 * time.Minute
 	for _, tc := range []struct {

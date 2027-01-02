@@ -2628,3 +2628,65 @@ func TestProbationReportRefreshesNetworkIndex(t *testing.T) {
 		t.Fatalf("RecoverFingerprint after probation refresh = %+v, want id=%q with baseline preserved", match, id)
 	}
 }
+
+func TestLiftEntityRejectsMismatchedScope(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name        string
+		ban         opentivec.Ban
+		wrongScopes []string
+	}{
+		{
+			name:        "tenant scope",
+			ban:         opentivec.Ban{Host: "app.example.com", Tenant: "tenant-a", TenantScope: true},
+			wrongScopes: []string{opentivec.TenantScope("tenant-b"), opentivec.Owner("app.example.com", ""), ""},
+		},
+		{
+			name:        "site scope",
+			ban:         opentivec.Ban{Host: "a.example.com"},
+			wrongScopes: []string{opentivec.Owner("b.example.com", ""), opentivec.TenantScope("tenant-a"), ""},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := memory.New()
+			dev := opentivec.Identifier{Kind: opentivec.KindDevice, Digest: "dev-1", TTLMs: time.Hour.Milliseconds()}
+			sub := opentivec.Identifier{Kind: opentivec.KindSubject, Digest: "sub-1", TTLMs: time.Hour.Milliseconds()}
+			owner := opentivec.Owner(tc.ban.Host, tc.ban.Tenant)
+			if err := s.Link(ctx, owner, dev, sub, time.Hour, true, now); err != nil {
+				t.Fatal(err)
+			}
+			ent, err := s.PutBan(ctx, tc.ban, []opentivec.Identifier{dev, sub}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, wrong := range tc.wrongScopes {
+				if err := s.LiftEntity(ctx, wrong, ent, now.Add(time.Minute)); err == nil {
+					t.Fatalf("LiftEntity(%q, %q) = nil, want error", wrong, ent)
+				}
+			}
+
+			hits, releasedMs, err := s.LookupBans(ctx, tc.ban.Host, tc.ban.Tenant, []opentivec.Identifier{dev}, now.Add(time.Minute))
+			if err != nil || len(hits) != 1 || hits[0].Entity != ent || releasedMs != 0 {
+				t.Fatalf("LookupBans after rejected lifts: hits=%+v releasedMs=%d err=%v", hits, releasedMs, err)
+			}
+			if flagged, err := s.Flagged(ctx, tc.ban.Host, tc.ban.Tenant, dev, now.Add(time.Minute)); err != nil || !flagged {
+				t.Fatalf("Flagged after rejected lifts: flagged=%t err=%v", flagged, err)
+			}
+			if linked, err := s.Linked(ctx, owner, []opentivec.Identifier{dev}, nil, now.Add(time.Minute)); err != nil || len(linked) != 1 {
+				t.Fatalf("Linked after rejected lifts: linked=%+v err=%v", linked, err)
+			}
+
+			// Lifting with the entity's own scope still succeeds.
+			if err := s.LiftEntity(ctx, tc.ban.Scope(), ent, now.Add(2*time.Minute)); err != nil {
+				t.Fatalf("LiftEntity(%q, %q): %v", tc.ban.Scope(), ent, err)
+			}
+			hits, releasedMs, err = s.LookupBans(ctx, tc.ban.Host, tc.ban.Tenant, []opentivec.Identifier{dev}, now.Add(2*time.Minute))
+			if err != nil || len(hits) != 0 || releasedMs == 0 {
+				t.Fatalf("LookupBans after own-scope lift: hits=%+v releasedMs=%d err=%v", hits, releasedMs, err)
+			}
+		})
+	}
+}

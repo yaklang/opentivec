@@ -2,6 +2,7 @@ package opentivec_test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -530,5 +531,73 @@ func TestProbationReportKeepsDeviceRecoverableAfterInitialNetworkTTL(t *testing.
 	dec, err := eng.Evaluate(httptest.NewRecorder(), newReq(rec4.Result().Cookies()[0]))
 	if err != nil || dec.Allowed || len(dec.Hits) == 0 {
 		t.Fatalf("Evaluate after recovery: allowed=%t hits=%+v err=%v, want banned", dec.Allowed, dec.Hits, err)
+	}
+}
+
+func TestEngineLiftEntityRejectsMismatchedScope(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	st := memory.New()
+	var logBuf bytes.Buffer
+	sink := telemetry.NewJSONLWriter(&logBuf)
+	var onLiftCalls []string
+
+	eng, err := opentivec.NewEngine(opentivec.Config{
+		Secret: "lift-scope-secret",
+		Store:  st,
+		TenantResolver: func(r *http.Request) string {
+			return r.Header.Get("X-Tenant")
+		},
+		OnLift: func(_ context.Context, scope, entityID string) {
+			onLiftCalls = append(onLiftCalls, scope+":"+entityID)
+		},
+		Telemetry: sink,
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	devID := opentivec.Identifier{
+		Kind:   opentivec.KindDevice,
+		Digest: opentivec.IdentityDigest("lift-scope-secret", opentivec.KindDevice, "dev-tenant-a"),
+	}
+	ent, err := eng.BanIdentifiers(
+		t.Context(),
+		opentivec.Ban{Host: "app.example.com", Tenant: "tenant-a", TenantScope: true},
+		[]opentivec.Identifier{devID},
+		false, false, time.Hour,
+	)
+	if err != nil || ent == "" {
+		t.Fatalf("BanIdentifiers: ent=%q err=%v", ent, err)
+	}
+
+	if err := eng.LiftEntityWithReason(t.Context(), opentivec.TenantScope("tenant-b"), ent, "wrong-tenant", true); err == nil {
+		t.Fatal("expected error when lifting entity with another tenant scope")
+	}
+	if len(onLiftCalls) != 0 {
+		t.Fatalf("OnLift called on rejected lift: %v", onLiftCalls)
+	}
+	events, err := telemetry.ReadJSONL(&logBuf)
+	if err != nil {
+		t.Fatalf("ReadJSONL: %v", err)
+	}
+	for _, ev := range events {
+		if ev.Kind == telemetry.KindLift {
+			t.Fatalf("unexpected lift telemetry event on rejected lift: %+v", ev.Lift)
+		}
+	}
+
+	// Target tenant ban remains active.
+	hits, _, err := st.LookupBans(t.Context(), "app.example.com", "tenant-a", []opentivec.Identifier{devID}, now)
+	if err != nil || len(hits) != 1 || hits[0].Entity != ent {
+		t.Fatalf("ban was modified by wrong-scope lift: hits=%+v err=%v", hits, err)
+	}
+
+	// Own tenant scope succeeds and emits telemetry + callback.
+	if err := eng.LiftEntityWithReason(t.Context(), opentivec.TenantScope("tenant-a"), ent, "verified", true); err != nil {
+		t.Fatalf("own-scope LiftEntityWithReason: %v", err)
+	}
+	if len(onLiftCalls) != 1 || onLiftCalls[0] != opentivec.TenantScope("tenant-a")+":"+ent {
+		t.Fatalf("unexpected OnLift calls: %v", onLiftCalls)
 	}
 }

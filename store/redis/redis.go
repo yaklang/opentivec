@@ -1995,11 +1995,13 @@ func (s *Store) reassignedToActiveEntity(ctx context.Context, scope, entityID st
 	return skipped, nil
 }
 
-// LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
-// and writes a 10-minute release mark for its identifiers in the ban's scope. History and edges
-// of an identifier are removed for every owner that banned it. Identifiers that a later ban
-// reassigned to another entity are left untouched. If it fails, repeating it completes the
-// lift.
+var errLiftScopeMismatch = errors.New("opentivec/redis: entity does not belong to scope")
+
+// LiftEntity removes a ban entity in scope, its identifier pointers, co-occurrence edges, repeat
+// history, and writes a 10-minute release mark for its identifiers in the ban's scope. History and
+// edges of an identifier are removed for every owner that banned it. Identifiers that a later ban
+// reassigned to another entity are left untouched. Entities belonging to a different scope are
+// rejected. If it fails, repeating it completes the lift.
 func (s *Store) LiftEntity(ctx context.Context, scope, entityID string, now time.Time) error {
 	if s.client == nil {
 		return opentivec.ErrStoreUnavailable
@@ -2033,6 +2035,9 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 	}
 
 	entScope := fields["scope"]
+	if entScope != "" && entScope != scope {
+		return nil, errLiftScopeMismatch
+	}
 	if entScope == "" {
 		entScope = scope
 	}
@@ -2091,9 +2096,6 @@ func (s *Store) tryLiftEntity(ctx context.Context, scope, entityID string, now t
 				strconv.FormatInt(claimedMs, 10), historyWindow.Milliseconds())
 		}
 		refs.ZRem(ctx, s.indexKey(entScope), entityID)
-		if scope != entScope {
-			refs.ZRem(ctx, s.indexKey(scope), entityID)
-		}
 	}
 	if lifted {
 		pipe := s.client.Pipeline()

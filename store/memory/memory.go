@@ -607,10 +607,12 @@ func (s *Store) InheritBan(_ context.Context, host, tenant string, from, to open
 	return nil
 }
 
-// LiftEntity removes a ban entity, its identifier pointers, co-occurrence edges, repeat history,
-// and writes a 10-minute release mark for its identifiers in the ban's scope. History and edges
-// of an identifier are removed for every owner that banned it. Identifiers that a later ban
-// reassigned to another entity are left untouched.
+var errLiftScopeMismatch = errors.New("opentivec/memory: entity does not belong to scope")
+
+// LiftEntity removes a ban entity in scope, its identifier pointers, co-occurrence edges, repeat
+// history, and writes a 10-minute release mark for its identifiers in the ban's scope. History and
+// edges of an identifier are removed for every owner that banned it. Identifiers that a later ban
+// reassigned to another entity are left untouched. Entities belonging to a different scope are rejected.
 func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -624,6 +626,9 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 	}
 
 	entScope := ent.Scope
+	if entScope != "" && entScope != scope {
+		return errLiftScopeMismatch
+	}
 	if entScope == "" {
 		entScope = scope
 	}
@@ -654,11 +659,6 @@ func (s *Store) LiftEntity(_ context.Context, scope, entityID string, now time.T
 	delete(s.entities, entityID)
 	if set := s.index[entScope]; set != nil {
 		delete(set, entityID)
-	}
-	if scope != entScope {
-		if set := s.index[scope]; set != nil {
-			delete(set, entityID)
-		}
 	}
 	return nil
 }
