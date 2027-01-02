@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -259,4 +261,167 @@ func TestStrictDriftLanguageFallback(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestEngineIdentityDriftChecksAllStrongIdentifiers(t *testing.T) {
+	const (
+		secret    = "drift-all-strong-ids"
+		host      = "app.example.com"
+		chromeJA4 = "t13d1516h2_8daaf6152771_111111111111"
+		chromeUA  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+		curlJA4   = "t13d3110h2_e8a523a41297_aaaaaaaaaaaa"
+		curlUA    = "curl/8.7.1"
+	)
+
+	newReq := func(user, apiKey, ja4, ua string, cookie *http.Cookie) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "https://"+host+"/", nil)
+		r.RemoteAddr = "198.51.100.10:1234"
+		if user != "" {
+			r.Header.Set("X-User", user)
+		}
+		if apiKey != "" {
+			r.Header.Set("X-API-Key", apiKey)
+		}
+		if ja4 != "" {
+			r.Header.Set("X-JA4", ja4)
+		}
+		if ua != "" {
+			r.Header.Set("User-Agent", ua)
+		}
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		return r
+	}
+
+	newEng := func(now *time.Time, signals *[]opentivec.Signal) *opentivec.Engine {
+		t.Helper()
+		eng, err := opentivec.NewEngine(opentivec.Config{
+			Secret:          secret,
+			Store:           memory.New(),
+			JA4Resolver:     opentivec.JA4HeaderResolver("X-JA4"),
+			SubjectResolver: func(r *http.Request) string { return r.Header.Get("X-User") },
+			IdentifierExtractors: []opentivec.IdentifierExtractor{
+				func(r *http.Request) []opentivec.Identifier {
+					if key := r.Header.Get("X-API-Key"); key != "" {
+						return []opentivec.Identifier{{
+							Kind:   "api_key",
+							Digest: opentivec.IdentityDigest(secret, "api_key", key),
+						}}
+					}
+					return nil
+				},
+			},
+			SignalHandler: func(_ context.Context, _ *http.Request, sig opentivec.Signal) {
+				if signals != nil {
+					*signals = append(*signals, sig)
+				}
+			},
+			Now: func() time.Time { return *now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return eng
+	}
+
+	issueDeviceCookie := func(issued time.Time) *http.Cookie {
+		tok, _ := opentivec.SealDeviceTokenClaims(secret, opentivec.SiteScope(host), opentivec.DeviceTokenClaims{
+			DeviceID:  opentivec.NewDeviceID(),
+			IssuedAt:  issued,
+			ExpiresAt: issued.Add(24 * time.Hour),
+		})
+		return &http.Cookie{Name: opentivec.DefaultDeviceCookieName, Value: tok}
+	}
+
+	t.Run("secondary device drift detected alongside another subject", func(t *testing.T) {
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		var signals []opentivec.Signal
+		eng := newEng(&now, &signals)
+		devCookie := issueDeviceCookie(now.Add(-2 * time.Hour))
+
+		// Establish baseline on the device anonymously.
+		dec1, err := eng.Evaluate(httptest.NewRecorder(), newReq("", "", chromeJA4, chromeUA, devCookie))
+		if err != nil || dec1.Entity.DriftDetected {
+			t.Fatalf("baseline request: drift=%t err=%v", dec1.Entity.DriftDetected, err)
+		}
+
+		// Present the same device with a different subject from a mismatched client stack.
+		now = now.Add(time.Minute)
+		dec2, err := eng.Evaluate(httptest.NewRecorder(), newReq("other-user", "", curlJA4, curlUA, devCookie))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantKey := "strong:" + opentivec.KindSubject + ":" + opentivec.IdentityDigest(secret, opentivec.KindSubject, "other-user")
+		if dec2.Entity.EntityKey != wantKey {
+			t.Fatalf("EntityKey = %q, want %q", dec2.Entity.EntityKey, wantKey)
+		}
+		if !dec2.Entity.DriftDetected || dec2.Entity.DriftReason != "drift_ja4" {
+			t.Fatalf("expected device drift alongside subject, got entity=%+v", dec2.Entity)
+		}
+		if !slices.Contains(dec2.Signals, opentivec.SignalIdentityDrift) {
+			t.Fatalf("expected SignalIdentityDrift in dec.Signals, got %v", dec2.Signals)
+		}
+		if dec2.Trust.Level != opentivec.TrustNone {
+			t.Fatalf("expected TrustNone on identity drift, got %+v", dec2.Trust)
+		}
+		if !slices.ContainsFunc(signals, func(s opentivec.Signal) bool { return s.Name == opentivec.SignalIdentityDrift }) {
+			t.Fatalf("expected SignalIdentityDrift callback, got %+v", signals)
+		}
+	})
+
+	t.Run("logged-in request establishes baseline for device identifier", func(t *testing.T) {
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		eng := newEng(&now, nil)
+		devCookie := issueDeviceCookie(now.Add(-2 * time.Hour))
+
+		// Authenticated request establishes baselines for both subject and device.
+		dec1, err := eng.Evaluate(httptest.NewRecorder(), newReq("alice", "", chromeJA4, chromeUA, devCookie))
+		if err != nil || dec1.Entity.DriftDetected {
+			t.Fatalf("authenticated request: drift=%t err=%v", dec1.Entity.DriftDetected, err)
+		}
+
+		// Anonymous request carrying the device from a different stack must detect drift
+		// without overwriting the device baseline.
+		now = now.Add(time.Minute)
+		dec2, err := eng.Evaluate(httptest.NewRecorder(), newReq("", "", curlJA4, curlUA, devCookie))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !dec2.Entity.DriftDetected || dec2.Trust.Level != opentivec.TrustNone {
+			t.Fatalf("expected drift on mismatched anonymous device request, got entity=%+v trust=%+v", dec2.Entity, dec2.Trust)
+		}
+
+		// Original browser visiting anonymously stays clean.
+		now = now.Add(time.Minute)
+		dec3, err := eng.Evaluate(httptest.NewRecorder(), newReq("", "", chromeJA4, chromeUA, devCookie))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dec3.Entity.DriftDetected {
+			t.Fatalf("original stack reported as drift after rejected mismatch: %+v", dec3.Entity)
+		}
+	})
+
+	t.Run("custom strong identifier drift detected alongside subject", func(t *testing.T) {
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		eng := newEng(&now, nil)
+
+		dec1, err := eng.Evaluate(httptest.NewRecorder(), newReq("", "key-1", chromeJA4, chromeUA, nil))
+		if err != nil || dec1.Entity.DriftDetected {
+			t.Fatalf("baseline request: drift=%t err=%v", dec1.Entity.DriftDetected, err)
+		}
+
+		now = now.Add(time.Minute)
+		dec2, err := eng.Evaluate(httptest.NewRecorder(), newReq("other-user", "key-1", curlJA4, curlUA, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(dec2.Entity.EntityKey, "strong:"+opentivec.KindSubject+":") {
+			t.Fatalf("unexpected EntityKey %q", dec2.Entity.EntityKey)
+		}
+		if !dec2.Entity.DriftDetected || dec2.Entity.DriftReason != "drift_ja4" || dec2.Trust.Level != opentivec.TrustNone {
+			t.Fatalf("expected custom strong ID drift, got entity=%+v trust=%+v", dec2.Entity, dec2.Trust)
+		}
+	})
 }

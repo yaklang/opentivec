@@ -241,3 +241,41 @@ func TestSharedBaselineKeysAcrossVersions(t *testing.T) {
 		})
 	}
 }
+
+func TestIdentityBaselineChecksSecondaryStrongIdentifiersAcrossEngines(t *testing.T) {
+	mr := miniredis.RunT(t)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	a, b := newReplica(t, mr, &now, 1), newReplica(t, mr, &now, 1)
+
+	tok, _ := opentivec.SealDeviceTokenClaims("replica-secret", opentivec.SiteScope("app.example.com"), opentivec.DeviceTokenClaims{
+		DeviceID:  opentivec.NewDeviceID(),
+		IssuedAt:  now.Add(-2 * time.Hour),
+		ExpiresAt: now.Add(24 * time.Hour),
+	})
+	cookie := &http.Cookie{Name: opentivec.DefaultDeviceCookieName, Value: tok}
+
+	eval := func(eng *opentivec.Engine, user, ua string) opentivec.Decision {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "https://app.example.com/", nil)
+		if user != "" {
+			r.Header.Set("X-User", user)
+		}
+		r.Header.Set("User-Agent", ua)
+		r.AddCookie(cookie)
+		dec, err := eng.Evaluate(httptest.NewRecorder(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dec
+	}
+
+	if dec := eval(a, "alice", macChrome); dec.Entity.DriftDetected {
+		t.Fatalf("initial authenticated request: entity=%+v", dec.Entity)
+	}
+	if dec := eval(b, "bob", winFirefox); !dec.Entity.DriftDetected || dec.Trust.Level != opentivec.TrustNone {
+		t.Fatalf("mismatched stack with other subject on replica b: entity=%+v trust=%+v", dec.Entity, dec.Trust)
+	}
+	if dec := eval(b, "", macChrome); dec.Entity.DriftDetected {
+		t.Fatalf("original stack anonymously on replica b: entity=%+v", dec.Entity)
+	}
+}
