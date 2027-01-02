@@ -654,7 +654,9 @@ func (e *Engine) Evaluate(w http.ResponseWriter, r *http.Request) (Decision, err
 		}
 	}
 
-	hits = e.spareEstablishedDevices(busyEgress, deviceID, issued, hits, now)
+	if !twin && twinErr == nil {
+		hits = e.spareEstablishedDevices(busyEgress, deviceID, issued, hits, now)
+	}
 	if len(hits) > 0 {
 		dec.Allowed = false
 		dec.Hits = hits
